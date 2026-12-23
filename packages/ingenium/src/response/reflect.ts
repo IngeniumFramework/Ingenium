@@ -40,7 +40,9 @@ export function reflectReturn(ctx: IngeniumContext, value: unknown): void {
   if (ctx._written) return
 
   if (value === undefined || value === null) {
-    ctx.status(204)
+    // A status the handler chose stands: `ctx.status(403)` without a return used
+    // to answer 204, which reads as success to a client.
+    if (ctx._statusCode === 200) ctx.status(204)
     return
   }
 

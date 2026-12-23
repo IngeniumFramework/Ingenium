@@ -32,6 +32,8 @@ import {
  */
 const IS_DEV = process.env.NODE_ENV !== 'production'
 
+const NO_SECRETS: readonly string[] = Object.freeze([])
+
 /**
  * @internal Test-only flag for the trust-proxy / XFF mismatch warning. Once
  * per process — read-once UX. Exposed via `_resetFootgunWarnings()` for tests.
@@ -275,7 +277,12 @@ function makeIngeniumQuery(raw: string): IngeniumQuery {
       try {
         return (schema as ParseSchema<T>).parse(input)
       } catch (err) {
-        throw new IngeniumValidationError({ _: (err as Error).message ?? 'validation failed' })
+        // What a schema throws is its validation message and meant for the
+        // client. A TypeError or ReferenceError is a bug inside the schema, and
+        // its text describes our code, so production keeps that one back.
+        const bug = err instanceof TypeError || err instanceof ReferenceError
+        const message = bug && !IS_DEV ? undefined : (err as Error | undefined)?.message
+        throw new IngeniumValidationError({ _: message || 'validation failed' })
       }
     },
   })
@@ -390,7 +397,20 @@ export class IngeniumContext<Params = Record<string, string>> {
    * stable across the app's lifetime. The first call to `handle()` after a
    * compose sets it; subsequent requests reuse the same array reference.
    */
-  _cookieSecrets: readonly string[] = []
+  get _cookieSecrets(): readonly string[] {
+    // The brand check keeps an object that merely inherits from a context
+    // (a throwaway copy made for a late writer) from throwing here.
+    return #cookieSecrets in this ? this.#cookieSecrets : NO_SECRETS
+  }
+  set _cookieSecrets(value: readonly string[]) {
+    if (#cookieSecrets in this) this.#cookieSecrets = value
+  }
+  /**
+   * A private field behind an accessor, not a plain one: `{ ...ctx }`,
+   * `Object.assign({}, ctx)` and `console.log(ctx)` copy or print own
+   * enumerable fields, which put the signing secrets into responses and logs.
+   */
+  #cookieSecrets: readonly string[] = NO_SECRETS
 
   // ───── Network info (trust-proxy aware) ────────────────────────────────
   /** Immediate socket peer address — populated by the adapter. */

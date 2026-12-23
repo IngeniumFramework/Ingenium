@@ -90,7 +90,16 @@ export function parseScopePrefixes(prefix: string): ScopePrefix[] {
 export function assertUsablePrefix(prefix: string): void {
   for (const seg of splitPattern(prefix)) {
     if (seg.length === 0 || seg[0] === '*') continue
-    const suspect = seg[0] === ':' ? parseParamSegment(seg).name : seg
+    let suspect = seg
+    if (seg[0] === ':') {
+      try {
+        suspect = parseParamSegment(seg).name
+      } catch {
+        // Text after a constraint group, as in `:id(\\d+)*`: same mistake, and
+        // the message below is the one that explains it for a prefix.
+        suspect = '*'
+      }
+    }
     if (!/[*?]/.test(suspect)) continue
     throw new TypeError(
       `Middleware prefix '${prefix}' would never match: '*' and '?' are not supported in '${seg}'. ` +
@@ -104,7 +113,9 @@ export function relateScope(routePath: string, scope: ScopePrefix): ScopeRelatio
   const route = splitPattern(routePath).filter((s) => s.length > 0)
   const wildcardAt = route.findIndex((s) => s[0] === '*')
   if (wildcardAt !== -1) route.length = wildcardAt + 1
-  const isDynamic = route.some((s) => s[0] === ':' || s[0] === '*')
+  // A literal pattern written with escapes or dot segments has other readings
+  // too, so it gets the runtime check that dynamic routes get.
+  const isDynamic = route.some((s) => s[0] === ':' || s[0] === '*') || isIrregularPath(routePath)
 
   let sawParam = false
   for (let i = 0; i < scope.segments.length; i++) {
@@ -125,7 +136,10 @@ export function relateScope(routePath: string, scope: ScopePrefix): ScopeRelatio
     }
 
     if (want.literal !== null) {
-      if (have === want.raw || decodeSegment(have) === decodeSegment(want.raw)) continue
+      // Folded like a request segment is. The router matches the route's own
+      // spelling exactly, but the promise is about the prefix: `/admin` covers
+      // `/Admin/panel` whichever kind of route serves it.
+      if (have === want.raw || foldSegment(decodeSegment(have)) === want.literal) continue
       if (!isDynamic) return 'never'
       return sawParam ? 'encoded' : 'dots'
     }
@@ -147,7 +161,9 @@ export function relateScope(routePath: string, scope: ScopePrefix): ScopeRelatio
 const IRREGULAR_RE = /[%\\#]|\/\/|\/\.|\.\.|\.(?:\/|$)|[^\x21-\x7e]/
 
 export function isIrregularPath(path: string): boolean {
-  return IRREGULAR_RE.test(path)
+  // 47 is '/'. Transports add a missing one; `inject()` and custom transports
+  // may not, and the router does not care either way.
+  return path.charCodeAt(0) !== 47 || IRREGULAR_RE.test(path)
 }
 
 /** Every reading of a request path that a handler or file system might adopt. */
@@ -216,12 +232,19 @@ function urlReading(text: string): { path: string; resolved: boolean } {
 }
 
 function addForms(path: string, forms: PathForms, alreadyResolved: boolean): void {
-  for (const text of new Set([path, decodeText(path)])) {
+  const decoded = decodeText(path)
+  for (const text of new Set([path, decoded])) {
     // A backslash separates segments for Windows file APIs and URL parsers, but
     // is an ordinary character in a POSIX file name. That matters once `..`
     // removes the segment it is in: `/x\\y/../admin` is `/admin` on Linux.
     const readings = [text.split(/\/+/)]
     if (text.indexOf('\\') !== -1) readings.push(text.split(/[/\\]+/))
+    // The router's own reading: split first, then decode each segment, so an
+    // escaped slash stays inside its segment. It is what a handler receives in
+    // `ctx.params`. Without it `/e%2Fn/%61dmin` reached the route `/:lang/:page`
+    // as page `admin`, past a guard on `/:lang/admin`: neither the raw text nor
+    // the fully decoded one has `admin` in second place.
+    if (text === path && decoded !== path) readings.push(path.split(/\/+/).map(decodeSegment))
     for (const segments of readings) {
       ;(alreadyResolved ? forms.resolved : forms.direct).push(segments.filter((s) => s.length > 0))
       if (segments.some((s) => s === '.' || s === '..')) {

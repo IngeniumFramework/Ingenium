@@ -39,6 +39,13 @@ export function applyRequestTarget(ctx: IngeniumContext, target: string): string
       const authorityPart = match[1] as string
       // Userinfo is not part of a host and must not reach `ctx.hostname`.
       authority = authorityPart.slice(authorityPart.lastIndexOf('@') + 1)
+    } else if (url !== '*') {
+      // Neither origin form nor absolute form. HTTP/1 parsers refuse it, but
+      // node:http2 lets `:path: admin/report` through when `:scheme` is not
+      // http(s). The router ignores a missing first slash, so the request was
+      // routed as `/admin/report` while prefix middleware saw a path that does
+      // not start with `/admin`: an auth bypass. One reading for everyone.
+      url = `/${url}`
     }
   }
   ctx.url = url
