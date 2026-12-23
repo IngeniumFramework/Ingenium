@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream'
+import { Buffer } from 'node:buffer'
 import type { IncomingHttpHeaders } from 'node:http'
-import type { IngeniumContext } from 'ingenium'
+import { IngeniumBadRequestError, type IngeniumContext } from 'ingenium'
 
 /**
  * A real `stream.Readable` that presents an Express/`IncomingMessage`-style
@@ -22,7 +23,10 @@ import type { IngeniumContext } from 'ingenium'
  * State mirroring: `ctx.state` keys are spread onto the shim so existing
  * middleware sees `req.user`, `req.session`, etc. Anything the middleware then
  * adds or mutates is mirrored back to `ctx.state` by `syncReqStateBack` (see
- * below) so downstream Ingenium middleware can read it.
+ * below) so downstream Ingenium middleware can read it. State keys that collide
+ * with the request surface itself (`on`, `pipe`, `headers`, `ip`, ...) are left
+ * out: copying them would break the stream, or let a stray state entry override
+ * what the middleware believes about the client.
  */
 export class IngeniumReqShim extends Readable {
   method: string
@@ -67,6 +71,8 @@ export class IngeniumReqShim extends Readable {
     this.protocol = ctx.protocol
     this.secure = ctx.secure
     this.hostname = ctx.hostname
+    // Linked by `expressCompat`. Declared here so it counts as scaffolding.
+    this.res = undefined
 
     // Snapshot the structural surface BEFORE spreading ctx.state. Everything
     // present now (these fields + the Readable's own internals) is scaffolding
@@ -74,11 +80,14 @@ export class IngeniumReqShim extends Readable {
     // output like req.body/req.cookies/req._passport) IS mirrored back.
     const baseline = new Set(Object.keys(this))
 
+    const copied: string[] = []
     for (const k of Object.keys(ctx.state)) {
+      if (k in this) continue
       this[k] = ctx.state[k]
+      copied.push(k)
     }
 
-    REQ_INTERNAL.set(this, { ctx, src: null, wired: false, baseline })
+    REQ_INTERNAL.set(this, { ctx, epoch: ctx._epoch, release: null, wired: false, src: null, baseline, copied })
   }
 
   override _read(): void {
@@ -90,31 +99,42 @@ export class IngeniumReqShim extends Readable {
 
     if (!internal.wired) {
       internal.wired = true
-      // `ctx.body._source` is the raw IncomingMessage (or a byte-limit
-      // Transform wrapping it). Claim it exactly once; mark the body consumed
-      // so a stray `ctx.body.json()` can't double-read the same stream.
-      const body = internal.ctx.body as unknown as {
-        _source: Readable | null
-        _consumed: boolean
-      }
-      const src = body._consumed ? null : body._source
-      if (!src) {
+      const src = openBody(internal)
+      if (src === null || Buffer.isBuffer(src)) {
         this.complete = true
+        if (src && src.length > 0) this.push(src)
         this.push(null)
         return
       }
-      body._consumed = true
+      if (src instanceof Error) {
+        this.destroy(src)
+        return
+      }
       internal.src = src
-      src.on('data', (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         // Honor backpressure: if the consumer's buffer is full, pause the
         // source and resume on the next `_read`.
         if (!this.push(chunk)) src.pause()
-      })
-      src.on('end', () => {
+      }
+      const onEnd = (): void => {
         this.complete = true
+        internal.release?.()
         this.push(null)
-      })
-      src.on('error', (err: Error) => this.destroy(err))
+      }
+      const onError = (err: Error): void => {
+        internal.release?.()
+        this.destroy(err)
+      }
+      // A client that disconnects mid-upload closes the source without 'end'.
+      // Without this the middleware waits for the rest of the body forever.
+      const onClose = (): void => onError(new IngeniumBadRequestError('Request aborted'))
+      internal.release = () => {
+        internal.release = null
+        internal.src = null
+        src.off('data', onData).off('end', onEnd).off('error', onError).off('close', onClose)
+        src.on('error', () => {}) // we were its only guaranteed error listener
+      }
+      src.on('data', onData).on('end', onEnd).on('error', onError).on('close', onClose)
       return
     }
 
@@ -130,14 +150,54 @@ export interface IngeniumReqShim { [key: string]: any }
 
 interface ReqInternal {
   ctx: IngeniumContext
+  /** `ctx._epoch` at creation. A different value means the context was recycled. */
+  epoch: number
   src: Readable | null
   wired: boolean
+  /** Detach from the body source. Null when not attached. */
+  release: (() => void) | null
   baseline: Set<string>
+  /** State keys copied onto the shim, to notice when a middleware deletes one. */
+  copied: string[]
 }
 
 // Internal state held off-instance so it never shows up in `Object.keys(req)`
 // (which would pollute the state mirror-back below).
 const REQ_INTERNAL = new WeakMap<IngeniumReqShim, ReqInternal>()
+
+/**
+ * Claim the request body.
+ *
+ * Goes through `ctx.body.stream()` because that is where the transport's size
+ * limit is enforced; reading the raw source would let every wrapped middleware
+ * accept unlimited uploads. A body that native code already buffered is served
+ * from that buffer, so `body-parser` after `ctx.body.json()` sees the same
+ * bytes instead of an empty stream.
+ */
+function openBody({ ctx, epoch }: ReqInternal): Readable | Buffer | Error | null {
+  // Recycled context: the body in there is somebody else's request.
+  if (ctx._epoch !== epoch) return null
+  const body = ctx.body
+  if (body._cached !== null) return body._cached
+  if (body._consumed || !body._source) return null
+  try {
+    return body.stream()
+  } catch (err) {
+    return err as Error
+  }
+}
+
+/**
+ * @internal The middleware is done with the request. Stop feeding the shim, and
+ * let what is left of the upload drain so the connection stays usable.
+ */
+export function releaseReqShim(req: IngeniumReqShim): void {
+  const internal = REQ_INTERNAL.get(req)
+  const src = internal?.src
+  if (!internal?.release || !src) return
+  internal.release()
+  src.resume()
+}
 
 function parseQuery(rawQuery: string): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = Object.create(null) as Record<string, string | string[]>
@@ -177,9 +237,17 @@ export function createReqShim(ctx: IngeniumContext): IngeniumReqShim {
  */
 export function syncReqStateBack(req: IngeniumReqShim, ctx: IngeniumContext): void {
   const internal = REQ_INTERNAL.get(req)
-  const baseline = internal?.baseline
+  // A middleware that finishes after its request ended (a slow user lookup that
+  // outlived the request timeout) must not hand `req.user` to the next request.
+  if (internal && internal.ctx === ctx && ctx._epoch !== internal.epoch) return
   for (const k of Object.keys(req)) {
-    if (baseline && baseline.has(k)) continue
+    // `k in prototype`: a patched stream method, not state. `__onFinished`:
+    // bookkeeping of the on-finished package, meaningful for this `req` only.
+    if (internal?.baseline.has(k) || k in IngeniumReqShim.prototype || k === '__onFinished') continue
     ctx.state[k] = req[k]
+  }
+  // `delete req.user` is how some middleware log a user out.
+  for (const k of internal?.copied ?? []) {
+    if (!(k in req)) delete ctx.state[k]
   }
 }

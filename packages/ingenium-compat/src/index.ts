@@ -1,8 +1,18 @@
-import { Writable } from 'node:stream'
+import { Writable, type Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import type { IngeniumContext, IngeniumMiddleware } from 'ingenium'
-import { createReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
-import { createResShim, IngeniumResShim } from './res-shim.ts'
+import { toIngeniumError } from './errors.ts'
+import { createReqShim, releaseReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
+import { abandon, currentDownstream, isOrphaned, runDownstream, type Downstream } from './orphan.ts'
+import {
+  configureResShim,
+  createResShim,
+  detachResShim,
+  isStreaming,
+  keepResShimUnwritten,
+  startStreaming,
+  IngeniumResShim,
+} from './res-shim.ts'
 
 /**
  * Express-style middleware signature. We use loose `any` here on purpose:
@@ -12,10 +22,10 @@ import { createResShim, IngeniumResShim } from './res-shim.ts'
  * without `as never` gymnastics in user code.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type ExpressMiddleware = (req: any, res: any, next: (err?: unknown) => void) => void
+export type ExpressMiddleware = (req: any, res: any, next: (err?: unknown) => void) => unknown
 
 /**
- * Options for `expressCompat`. Reserved for future use; currently empty.
+ * Options for `expressCompat`. None has an effect at the moment.
  */
 export interface ExpressCompatOptions {
   /**
@@ -52,14 +62,25 @@ const PRISTINE_END = Writable.prototype.end
  *    downstream response is replayed through `res` so the patch takes effect;
  *    otherwise the downstream response is left untouched (fast path) and we
  *    just emit `'finish'` for observers like `morgan`.
- *  - Middleware calls `next(err)` / throws / streams error: the wrapper
- *    rejects so the error reaches the global onError boundary.
+ *  - Middleware calls `next(err)` / throws / returns a promise that rejects /
+ *    streams error: the wrapper rejects so the error reaches the global onError
+ *    boundary. `http-errors` style 4xx errors keep their status.
+ *
+ * Whatever the outcome, once it is decided the shims are cut loose from the
+ * context, so a middleware that keeps running cannot touch a later request. If
+ * the downstream chain is what keeps running, see `orphan.ts`.
  */
 export function expressCompat(
   middleware: ExpressMiddleware,
   _options: ExpressCompatOptions = {},
 ): IngeniumMiddleware {
   return async (ctx: IngeniumContext, next: () => Promise<void>): Promise<void> => {
+    const epoch = ctx._epoch
+    const enclosing = currentDownstream()
+    const downstream: Downstream = { parent: enclosing, orphaned: false }
+    let pendingNexts = 0
+    /** The request ended without this wrapper; the context is not ours to touch. */
+    const isOver = (): boolean => ctx._epoch !== epoch || isOrphaned(enclosing)
     const req: IngeniumReqShim = createReqShim(ctx)
     const res: IngeniumResShim = createResShim(ctx)
     // Cross-link like Express does (some middleware read res.req / req.res).
@@ -68,55 +89,102 @@ export function expressCompat(
 
     await new Promise<void>((resolve, reject) => {
       let settled = false
+      const settle = (): void => {
+        settled = true
+        if (pendingNexts > 0) abandon(ctx, downstream)
+      }
       const ok = (): void => {
         if (settled) return
-        settled = true
+        settle()
+        detachResShim(res)
+        // A streaming middleware may still be reading the upload (a proxy).
+        if (isStreaming(res)) res.once('close', () => releaseReqShim(req))
+        else releaseReqShim(req)
         resolve()
       }
       const fail = (err: unknown): void => {
-        if (settled) return
-        settled = true
-        reject(err)
+        if (settled) {
+          // Headers are gone, so truncating the body is the only signal left.
+          if (isStreaming(res)) res.destroy()
+          return
+        }
+        settle()
+        detachResShim(res)
+        releaseReqShim(req)
+        // No 'finish' will come. Loggers built on `on-finished` also listen for
+        // the socket closing; without it, failed requests are never logged.
+        res.socket.emit('close')
+        res.destroy()
+        reject(toIngeniumError(err))
       }
 
-      // Resolve once the response is fully written — either by the middleware
-      // itself or by the downstream replay below. Fires after `_final`.
+      // Resolve once the response is fully written, either by the middleware
+      // itself or by the downstream replay below. Fires after `_final`. A
+      // response too large to collect resolves as soon as it starts streaming.
       res.once('finish', ok)
-      res.once('error', fail)
-      req.once('error', fail)
+      configureResShim(res, ok)
+      // `on`, not `once`: an error event without a listener kills the process.
+      res.on('error', fail)
+      req.on('error', fail)
+
+      const afterDownstream = (): void => {
+        if (settled) return
+        if (isOver()) {
+          ok()
+          return
+        }
+        const isTransformer = res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END
+        if (isTransformer && !res.writableEnded) {
+          // Replay the context response through `res` so the middleware's
+          // patched write/end (gzip, session save-on-end, …) runs.
+          replayResponseThroughRes(ctx, res)
+          // 'finish' (registered above) resolves once `_final` lands.
+          return
+        }
+        // Fast path: downstream already wrote ctx directly. `on-headers` users
+        // that patch only `writeHead` (response-time, cookie-session) still
+        // need their commit point, or their headers are silently missing.
+        if (!res.headersSent && res.writeHead !== IngeniumResShim.prototype.writeHead) {
+          res.writeHead(res.statusCode)
+        }
+        // Signal a synthetic 'finish' so observers (morgan/on-finished) fire,
+        // without round-tripping the body through `res`.
+        res.headersSent = true
+        if (!res.writableEnded) res.emit('finish')
+        ok()
+      }
 
       const onNext = (err?: unknown): void => {
-        if (err !== undefined && err !== null) {
+        // Truthiness, like Express: `next(null)`, `next(0)`, `next('')` go on.
+        if (err) {
           fail(err)
+          return
+        }
+        // The request is already answered, or its context belongs to another
+        // one by now. Running the chain would act on the wrong request.
+        if (settled || isOver()) {
+          ok()
           return
         }
         // Mirror req.* mutations (req.body from body-parser, req.session, …)
         // into ctx.state BEFORE the downstream chain reads them.
         syncReqStateBack(req, ctx)
-
-        const isTransformer = res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END
-
-        next()
-          .then(() => {
-            if (isTransformer && !res.writableEnded) {
-              // Replay the context response through `res` so the middleware's
-              // patched write/end (gzip, session save-on-end, …) runs.
-              replayResponseThroughRes(ctx, res)
-              // 'finish' (registered above) resolves once `_final` lands.
-            } else {
-              // Fast path: downstream already wrote ctx directly. Signal a
-              // synthetic 'finish' so observers (morgan/on-finished) fire,
-              // without round-tripping the body through `res`.
-              res.headersSent = true
-              res.emit('finish')
-              ok()
-            }
+        pendingNexts++
+        runDownstream(downstream, next)
+          .finally(() => pendingNexts--)
+          // Once settled, a rejection is the orphan's own. Passing it to `fail`
+          // would cut off a response the middleware is still streaming.
+          .then(afterDownstream, (err: unknown) => {
+            if (!settled) fail(err)
           })
           .catch(fail)
       }
 
       try {
-        middleware(req, res, onNext)
+        const returned = middleware(req, res, onNext) as Promise<unknown> | undefined
+        // An async middleware reports failure through its promise. Unobserved,
+        // it would hang the request and crash the process.
+        if (typeof returned?.then === 'function') returned.then(undefined, fail)
       } catch (err) {
         fail(err)
       }
@@ -126,16 +194,23 @@ export function expressCompat(
 
 /**
  * Drive the context's already-produced response back through the Express
- * `res` so a response-transforming middleware can act on it. `res.writeHead`
- * is invoked first so `on-headers` listeners (e.g. express-session's
+ * `res` so a response-transforming middleware can act on it. Headers are
+ * committed first so `on-headers` listeners (e.g. express-session's
  * Set-Cookie, compression's Content-Encoding negotiation) fire before any
  * bytes flow; then the body is written via the (patched) `res.write`/`res.end`.
  */
 function replayResponseThroughRes(ctx: IngeniumContext, res: IngeniumResShim): void {
-  if (!res.headersSent) res.writeHead(ctx._statusCode)
   const body = ctx._body
+  if (body.kind === 'stream') {
+    replayStream(ctx, body.data, res)
+    return
+  }
+  if (!res.headersSent) res.writeHead(ctx._statusCode)
   switch (body.kind) {
     case 'none':
+      // Session middleware still needs its save-on-end, but an unmatched route
+      // must stay a 404.
+      if (!ctx._written) keepResShimUnwritten(res)
       res.end()
       break
     case 'string':
@@ -144,10 +219,34 @@ function replayResponseThroughRes(ctx: IngeniumContext, res: IngeniumResShim): v
     case 'buffer':
       res.end(body.data)
       break
-    case 'stream':
-      body.data.pipe(res)
-      break
   }
+}
+
+/**
+ * Stream bodies are passed through as they arrive. Collecting them first means
+ * unbounded memory, and an event stream that never ends would never be sent.
+ */
+function replayStream(ctx: IngeniumContext, source: Readable, res: IngeniumResShim): void {
+  // `pipe()` forwards neither errors nor closes, in either direction.
+  const abort = (): void => {
+    res.destroy()
+  }
+  source.on('error', abort)
+  source.once('close', () => {
+    if (!source.readableEnded) abort()
+  })
+  res.once('close', () => source.destroy())
+
+  if (source.destroyed && !source.readableEnded) {
+    // Failed before anything was sent: a clean error is still possible.
+    throw source.errored ?? new Error('Response stream closed before it was sent')
+  }
+  const isEventStream = String(ctx._headers['content-type'] ?? '').startsWith('text/event-stream')
+  startStreaming(res)
+  source.pipe(res)
+  // gzip holds on to small writes. Express apps call `res.flush()` after each
+  // event; native handlers cannot reach it, so do it for them.
+  if (isEventStream) source.on('data', () => res.flush?.())
 }
 
 export { createReqShim, IngeniumReqShim, syncReqStateBack } from './req-shim.ts'
