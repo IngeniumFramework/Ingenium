@@ -34,7 +34,10 @@ export class CronRegistry {
     return this.jobs.map((j) => j.name)
   }
 
-  /** Start every registered job. Idempotent. */
+  /**
+   * Start every registered job. Idempotent while running, and works again
+   * after {@link stopAll} so an app can listen again after `close()`.
+   */
   startAll(): void {
     if (this.started) return
     this.started = true

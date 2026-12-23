@@ -1,15 +1,17 @@
 import type { IngeniumApp } from '../app.ts'
-import { isStandardSchema } from '../schema/standard.ts'
 import { Router, flattenRouter } from '../router/router.ts'
+import { pathStartsWith } from '../router/scope-match.ts'
 import type { HttpMethod } from '../router/types.ts'
 import { descriptorKey, mergeDescriptor, type RouteDescriptor } from './describe.ts'
-import { extractPathParams } from './extract-params.ts'
+import { extractPathParams, parsePathSegments, type PathSegment } from './extract-params.ts'
+import { toJsonSchema, type SchemaConverter, type SchemaDirection } from './convert-schema.ts'
 import type {
   Components,
   Info,
   MediaType,
   OpenApiSpec,
   Operation,
+  Parameter,
   PathItem,
   RequestBody,
   Response,
@@ -27,8 +29,9 @@ export interface GenerateOpenApiOptions {
   tags?: Tag[]
   security?: SecurityRequirement[]
   /**
-   * Auto-tag generated operations by path prefix. The longest matching
-   * prefix wins. Routes that already have `tags` in their descriptor are
+   * Auto-tag generated operations by path prefix. Prefixes match whole
+   * segments (`/users` covers `/users/:id` but not `/users-export`) and the
+   * longest match wins. Routes that already have `tags` in their descriptor are
    * left alone.
    *
    * @example { '/users': 'users', '/auth': 'auth' }
@@ -46,18 +49,22 @@ export interface GenerateOpenApiOptions {
    * when you reference shared models via `$ref: '#/components/schemas/X'`.
    */
   componentSchemas?: Record<string, Schema>
+  /**
+   * Convert validators the generator can't read on its own. Needed for Zod
+   * 3.25's `zod/v4` and Zod 4.0/4.1, whose converter is a standalone function
+   * rather than a method on the schema:
+   *
+   * @example { toJsonSchema: (s, io) => s instanceof z.ZodType ? z.toJSONSchema(s, { io }) : undefined }
+   */
+  toJsonSchema?: SchemaConverter
 }
 
 /**
  * Generate an OpenAPI 3.1 spec from a composed (or uncomposed) IngeniumApp.
  * Walks the registration journal — does not require `compose()` to have run.
  *
- * Schema-conversion strategy (in priority order):
- *   1. If a request/response schema has a `toJsonSchema()` method (Zod 3.24+,
- *      ArkType, Effect Schema, etc.), call it.
- *   2. If it looks like a Standard Schema (has `~standard`), emit `{}` plus
- *      `x-schema-source: '<vendor>-untranslated'` as a TODO marker.
- *   3. Otherwise, pass the value through unchanged (assumed JSON Schema).
+ * Validators in `schema` slots are converted to JSON Schema where possible;
+ * see `convert-schema.ts` for the order of strategies.
  */
 export function generateOpenApi(
   app: IngeniumApp,
@@ -68,17 +75,16 @@ export function generateOpenApi(
   const flat = flattenRouter(router)
 
   const paths: Record<string, PathItem> = {}
+  const slots = new Map<string, PathSlot>()
   const tagsByPrefix = sortedTagsByPrefix(opts.tagsByPrefix)
   const exclude = opts.excludePaths ?? []
+  const convert = opts.toJsonSchema
 
   for (const route of flat.routes) {
     if (isExcluded(route.path, exclude)) continue
 
     const desc = descriptors.get(descriptorKey(route.method, route.path))
     if (desc?.hidden) continue
-
-    const oasPath = toOpenApiPath(route.path)
-    const item: PathItem = paths[oasPath] ?? (paths[oasPath] = {})
 
     const op: Operation = {
       parameters: extractPathParams(route.path),
@@ -93,26 +99,28 @@ export function generateOpenApi(
 
     mergeDescriptor(op, desc)
 
-    // Convert any Standard/Zod-style schemas inside requestBody.content.
-    if (op.requestBody) {
-      op.requestBody = convertRequestBodySchemas(op.requestBody)
-    }
+    // Convert any Standard/Zod-style schemas the descriptor carried.
+    if (op.parameters) op.parameters = op.parameters.map((p) => convertParameter(p, convert))
+    if (op.requestBody) op.requestBody = convertRequestBody(op.requestBody, convert)
     if (op.responses) {
       const r: Record<string, Response> = {}
       for (const k of Object.keys(op.responses)) {
-        r[k] = convertResponseSchemas(op.responses[k]!)
+        r[k] = convertResponse(op.responses[k]!, convert)
       }
       op.responses = r
     }
 
-    // PathItem's method keys are typed as Operation but `keyof PathItem` widens
-    // to include `parameters` / `summary` / `description`. Cast the slot.
-    ;(item as Record<string, Operation>)[methodKey(route.method)] = op
+    placeOperation(paths, slots, route.method, route.path, op)
   }
 
   const components: Components = {}
   if (opts.securitySchemes) components.securitySchemes = opts.securitySchemes
-  if (opts.componentSchemas) components.schemas = opts.componentSchemas
+  if (opts.componentSchemas) {
+    components.schemas = {}
+    for (const [name, schema] of Object.entries(opts.componentSchemas)) {
+      components.schemas[name] = toJsonSchema(schema, 'output', convert)
+    }
+  }
 
   const spec: OpenApiSpec = {
     openapi: '3.1.0',
@@ -146,26 +154,70 @@ function getDescriptors(app: IngeniumApp): Map<string, RouteDescriptor> {
   return m instanceof Map ? m : new Map()
 }
 
-/** Convert Ingenium path syntax to OpenAPI: `:id` → `{id}`, `*path` → `{path}`. */
-function toOpenApiPath(path: string): string {
-  if (!path) return '/'
-  const out = path
-    .split('/')
-    .map((seg) => {
-      if (!seg) return seg
-      if (seg[0] === ':') {
-        const isOpt = seg.endsWith('?')
-        const name = isOpt ? seg.slice(1, -1) : seg.slice(1)
-        return `{${name}}`
-      }
-      if (seg[0] === '*') {
-        const name = seg.slice(1) || 'wildcard'
-        return `{${name}}`
-      }
-      return seg
+/** Where a set of structurally identical paths lives in the document. */
+interface PathSlot {
+  /** The key under `paths`, e.g. `/users/{id}`. */
+  key: string
+  /** Param names in `key`, in order. */
+  names: string[]
+  /** Which methods came from a route ending in a wildcard. */
+  wildcardMethods: Set<HttpMethod>
+}
+
+/**
+ * Add an operation under its templated path. OpenAPI treats two templates that
+ * differ only in param names as the same path and forbids having both, but
+ * `/files/:name` next to `/files/*path` is a legal pair of routes. Such routes
+ * share the first template; the later one's params are renamed to fit.
+ *
+ * If both define the same method, one has to give: the param route stays, as
+ * it is the one the router prefers. A repeated identical route replaces the
+ * earlier one, again like the router.
+ */
+function placeOperation(
+  paths: Record<string, PathItem>,
+  slots: Map<string, PathSlot>,
+  method: HttpMethod,
+  routePath: string,
+  op: Operation,
+): void {
+  const segments = parsePathSegments(routePath)
+  const isWildcard = segments[segments.length - 1]?.kind === 'wildcard'
+  const names = segments.flatMap((s) => (s.kind === 'static' ? [] : [s.name]))
+  // `/api/` (the root route of a router mounted at `/api`) keeps its slash.
+  const tail = routePath.length > 1 && routePath.endsWith('/') ? '/' : ''
+  const shape = toOpenApiPath(segments, () => '') + tail
+
+  let slot = slots.get(shape)
+  if (!slot) {
+    slot = { key: toOpenApiPath(segments, (s) => s.name) + tail, names, wildcardMethods: new Set() }
+    slots.set(shape, slot)
+    paths[slot.key] = {}
+  }
+
+  const item = paths[slot.key] as Record<string, Operation>
+  const key = methodKey(method)
+  if (item[key] !== undefined && isWildcard && !slot.wildcardMethods.has(method)) return
+
+  if (op.parameters) {
+    const target = slot.names
+    op.parameters = op.parameters.map((p) => {
+      if (p.in !== 'path') return p
+      const i = names.indexOf(p.name)
+      return i === -1 || target[i] === p.name ? p : { ...p, name: target[i]! }
     })
-    .join('/')
-  return out || '/'
+  }
+  item[key] = op
+  if (isWildcard) slot.wildcardMethods.add(method)
+  else slot.wildcardMethods.delete(method)
+}
+
+/** Join parsed segments into an OpenAPI template: `:id` → `{id}`, `*path` → `{path}`. */
+function toOpenApiPath(
+  segments: PathSegment[],
+  nameOf: (seg: Exclude<PathSegment, { kind: 'static' }>) => string,
+): string {
+  return `/${segments.map((s) => (s.kind === 'static' ? s.text : `{${nameOf(s)}}`)).join('/')}`
 }
 
 function methodKey(m: HttpMethod): keyof PathItem {
@@ -176,7 +228,9 @@ function isExcluded(path: string, excludes: (string | RegExp)[]): boolean {
   for (const ex of excludes) {
     if (typeof ex === 'string') {
       if (ex === path) return true
-    } else if (ex.test(path)) {
+    } else if (path.search(ex) !== -1) {
+      // Not `ex.test()`: with a /g or /y flag that resumes from `lastIndex`,
+      // so every other matching path would slip into the document.
       return true
     }
   }
@@ -190,62 +244,42 @@ function sortedTagsByPrefix(map: Record<string, string> | undefined): [string, s
 
 function matchTag(path: string, tagsByPrefix: [string, string][]): string | undefined {
   for (const [prefix, tag] of tagsByPrefix) {
-    if (path === prefix || path.startsWith(prefix + '/') || path.startsWith(prefix)) {
-      return tag
-    }
+    const p = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix
+    if (pathStartsWith(path, p)) return tag
   }
   return undefined
 }
 
-function convertRequestBodySchemas(rb: RequestBody): RequestBody {
-  const out: RequestBody = { ...rb, content: {} }
-  for (const [type, media] of Object.entries(rb.content)) {
-    out.content[type] = convertMediaSchema(media)
-  }
-  return out
+function convertRequestBody(rb: RequestBody, convert: SchemaConverter | undefined): RequestBody {
+  // No `content` means a `$ref` to components.requestBodies.
+  if (!rb.content) return rb
+  return { ...rb, content: convertContent(rb.content, 'input', convert) }
 }
 
-function convertResponseSchemas(res: Response): Response {
-  if (!res.content) return res
-  const next: Response = { ...res, content: {} }
-  for (const [type, media] of Object.entries(res.content)) {
-    next.content![type] = convertMediaSchema(media)
-  }
+function convertResponse(res: Response, convert: SchemaConverter | undefined): Response {
+  if ('$ref' in res) return res
+  const next: Response = { ...res }
+  // Required by the spec, easy to forget from untyped code.
+  if (typeof next.description !== 'string') next.description = ''
+  if (next.content) next.content = convertContent(next.content, 'output', convert)
   return next
 }
 
-function convertMediaSchema(media: MediaType): MediaType {
-  if (!media.schema) return media
-  const converted = toJsonSchema(media.schema)
-  if (converted === media.schema) return media
-  return { ...media, schema: converted }
+function convertParameter(param: Parameter, convert: SchemaConverter | undefined): Parameter {
+  if (!param.schema) return param
+  return { ...param, schema: toJsonSchema(param.schema, 'input', convert) }
 }
 
-/**
- * Best-effort schema conversion. Returns the input unchanged if it's already
- * a plain JSON Schema; otherwise tries known conversion paths.
- */
-function toJsonSchema(schema: unknown): Schema {
-  if (schema === null || typeof schema !== 'object') return schema as Schema
-
-  // 1. Native `toJsonSchema()` (Zod 3.24+, ArkType, Effect Schema, etc.)
-  const maybe = schema as { toJsonSchema?: () => unknown }
-  if (typeof maybe.toJsonSchema === 'function') {
-    try {
-      const out = maybe.toJsonSchema()
-      if (out && typeof out === 'object') return out as Schema
-    } catch {
-      // fall through to placeholder
-    }
+function convertContent(
+  content: Record<string, MediaType>,
+  direction: SchemaDirection,
+  convert: SchemaConverter | undefined,
+): Record<string, MediaType> {
+  const out: Record<string, MediaType> = {}
+  for (const [type, media] of Object.entries(content)) {
+    out[type] = media.schema
+      ? { ...media, schema: toJsonSchema(media.schema, direction, convert) }
+      : media
   }
-
-  // 2. Standard Schema fallback — emit a marker so users know to add a
-  //    converter. We can't introspect the validator without running it.
-  if (isStandardSchema(schema)) {
-    const vendor = schema['~standard'].vendor || 'unknown'
-    return { 'x-schema-source': `${vendor}-untranslated` }
-  }
-
-  // 3. Pass through (assumed JSON Schema literal).
-  return schema as Schema
+  return out
 }

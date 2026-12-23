@@ -5,6 +5,8 @@ import { IngeniumBody, type ParseSchema, type SafeParseSchema } from './body.ts'
 import { makeIngeniumCookies, type IngeniumCookies } from './cookies.ts'
 import { isStandardSchema, type StandardIssue, type StandardSchemaV1 } from '../schema/standard.ts'
 import type { HttpMethod } from '../router/types.ts'
+import type { QueueRegistry } from '../jobs/registry.ts'
+import type { JobHandle } from '../jobs/types.ts'
 import { resolveForwarded, type ForwardedInfo, type TrustProxy } from '../proxy/trust.ts'
 import {
   accepts as acceptsFn,
@@ -44,8 +46,19 @@ export function _resetFootgunWarnings(): void {
   _trustProxyWarned = false
 }
 
-/** CR/LF detector for header-injection guard. Tested against names + values. */
-const CRLF_RE = /[\r\n]/
+/**
+ * CR/LF detector for header-injection guard. Tested against names + values.
+ * NUL is included because some intermediaries treat it as a line terminator
+ * and node rejects it only later, at `writeHead`, where the stack no longer
+ * names the route that set it.
+ */
+const CRLF_RE = /[\r\n\0]/
+
+/** Characters that are not legal verbatim in a `Location` header. */
+const NON_URL_CHARS_RE = /[^\x21-\x7e]+/g
+
+/** Swallow handler for `ctx.stream()`: see the comment at its call site. */
+const noop = (): void => {}
 
 /**
  * Reject header NAMES containing CR or LF. Empty/undefined names are
@@ -91,31 +104,37 @@ function assertHeaderValueSafe(name: string, value: string | string[]): void {
  * a clean 500 instead of a deep `TypeError` from V8.
  */
 function strictStringify(body: unknown): string {
+  let data: string | undefined
   try {
-    return JSON.stringify(body) as string
+    data = JSON.stringify(body)
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    let reason: string
-    if (/circular/i.test(msg)) {
-      reason = `circular structure (${msg})`
-    } else if (/BigInt/i.test(msg)) {
-      reason = `BigInt value (${msg})`
-    } else {
-      reason = msg
-    }
-    try {
-      process.emitWarning(
-        `IngeniumUnserializableError: ${reason}`,
-        { type: 'IngeniumUnserializableError' },
-      )
-    } catch {
-      // process.emitWarning can throw in unusual runtimes (workers); swallow.
-    }
-    throw new IngeniumUnserializableError(
-      `Response body cannot be serialized: ${reason}`,
-      err,
-    )
+    throw unserializable(err)
   }
+  if (data !== undefined) return data
+  // `JSON.stringify` returns `undefined` (no throw) for undefined, functions
+  // and symbols. Letting that through hands the adapter a body it cannot
+  // measure or write. A function or symbol is always a mistake; `undefined`
+  // usually is a lookup that found nothing, and `null` is its JSON spelling.
+  if (typeof body === 'function' || typeof body === 'symbol') {
+    throw unserializable(new TypeError(`a ${typeof body} has no JSON representation`))
+  }
+  return 'null'
+}
+
+/**
+ * The message is fixed because the error boundary sends it to the client, and
+ * the original one is not ours: a getter or `toJSON` that queries a database
+ * can put a connection string in it, and V8 names the app's classes when it
+ * reports a cycle. The detail goes to `cause` and the warning.
+ */
+function unserializable(cause: unknown): IngeniumUnserializableError {
+  try {
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    process.emitWarning(`IngeniumUnserializableError: ${reason}`, { type: 'IngeniumUnserializableError' })
+  } catch {
+    // process.emitWarning can throw in unusual runtimes (workers); swallow.
+  }
+  return new IngeniumUnserializableError('Response body could not be serialized', cause)
 }
 
 /** Sentinel for routes with no params — frozen, so `ctx.params.foo` is safe. */
@@ -293,19 +312,43 @@ export class IngeniumContext<Params = Record<string, string>> {
   headers: IncomingHttpHeaders = {}
   /** Lazy body accessor. */
   readonly body: IngeniumBody = new IngeniumBody()
+  /**
+   * @internal The accessor this context was built with. `body` is only
+   * readonly to TypeScript, and `ctx.body = {...}` is a common Koa habit; the
+   * pool compares the two so a replaced accessor never reaches the next
+   * request.
+   */
+  readonly _ownBody: IngeniumBody = this.body
   /** Free-form per-request state for plugins/middleware (e.g. `ctx.user = ...`). */
   state: Record<string, unknown> = Object.create(null) as Record<string, unknown>
 
   /**
-   * Per-request handle to enqueue background jobs onto a registered queue.
-   * Wired by `IngeniumApp` as a lazy decorator (declared with `!` because the
-   * runtime value is installed by the decorator registry, not the class
-   * initializer). Throws if the named queue isn't registered.
+   * @internal Queue registry backing `ctx.queue(name)`. Stamped by
+   * `IngeniumApp.handle`. Like `_cookieSecrets` this is app-wide config, so
+   * `reset()` leaves it alone.
+   */
+  _queues: QueueRegistry | null = null
+
+  /**
+   * Handle to enqueue background jobs onto a registered queue. Throws if the
+   * named queue isn't registered.
+   *
+   * A real method rather than a decorator: a decorator would push every app
+   * off the dispatch fast path, whether or not it uses queues.
    *
    * @example
    *   await ctx.queue<{ to: string }>('emails').add({ to: 'a@b.com' })
    */
-  queue!: <TData = unknown>(name: string) => import('../jobs/types.ts').JobHandle<TData>
+  queue<TData = unknown>(name: string): JobHandle<TData> {
+    const registry = this._queues
+    if (registry === null) {
+      throw new Error(
+        `ingenium: queue "${name}" is not registered (call app.queue("${name}", ...) first)`,
+      )
+    }
+    const q = registry.get<TData>(name)
+    return { add: (data: TData) => q.add(data) }
+  }
 
   /** Lazy-parsed query. First access caches the URLSearchParams. */
   private _query: IngeniumQuery | null = null
@@ -440,6 +483,16 @@ export class IngeniumContext<Params = Record<string, string>> {
    */
   _timedOut = false
 
+  /** @internal Values of lazy decorators already computed for this request. */
+  _lazy: Record<string, unknown> | null = null
+
+  /**
+   * @internal True while this context sits in the pool's free list. Lets the
+   * pool ignore a second `release()`: without it the same instance would be
+   * handed to two concurrent requests.
+   */
+  _pooled = false
+
   // ───── Response helpers ────────────────────────────────────────────────
 
   /**
@@ -523,11 +576,25 @@ export class IngeniumContext<Params = Record<string, string>> {
     this._written = true
   }
 
-  /** Send a redirect (default 302). */
+  /**
+   * Send a redirect (default 302).
+   *
+   * Throws `IngeniumHeaderInjectionError` on CR/LF, same as {@link set}: the
+   * target of a redirect is the header most often built from user input.
+   * Characters that are illegal in a URL (spaces, non-ASCII) are
+   * percent-encoded, because node refuses to write them and the client would
+   * get a 500. Existing `%XX` escapes are left alone. This does NOT stop open
+   * redirects: check the target yourself when it comes from the client.
+   */
   redirect(location: string, status = 302): void {
     this._warnDoubleWrite('redirect')
+    const target = String(location)
+    assertHeaderValueSafe('location', target)
+    // The Buffer round trip replaces lone surrogates, which make encodeURIComponent throw.
+    this._headers.location = target.replace(NON_URL_CHARS_RE, (chars) =>
+      encodeURIComponent(Buffer.from(chars, 'utf8').toString('utf8')),
+    )
     this._statusCode = status
-    this._headers.location = location
     this._body = { kind: 'none' }
     this._written = true
   }
@@ -535,7 +602,16 @@ export class IngeniumContext<Params = Record<string, string>> {
   /** Stream a `Readable` to the client. Sets content-type if not already set. */
   stream(readable: Readable, contentType?: string): void {
     this._warnDoubleWrite('stream')
-    if (contentType && !this._headers['content-type']) this._headers['content-type'] = contentType
+    if (contentType && !this._headers['content-type']) {
+      assertHeaderValueSafe('content-type', contentType)
+      this._headers['content-type'] = contentType
+    }
+    // The adapter attaches its own 'error' listener only once dispatch has
+    // finished. A source that fails before then (ENOENT on a file stream while
+    // an `after` filter awaits) would otherwise be an unhandled 'error' event
+    // and take the process down. The adapter still sees the failure through
+    // `readable.errored` / `readable.destroyed`.
+    readable.on('error', noop)
     this._body = { kind: 'stream', data: readable }
     this._written = true
   }
@@ -656,11 +732,23 @@ export class IngeniumContext<Params = Record<string, string>> {
   // ───── Pool lifecycle ──────────────────────────────────────────────────
 
   /**
+   * What `JSON.stringify(ctx)` produces. The instance holds the app's cookie
+   * signing secrets and, through `state`, the app itself, so the default
+   * enumeration would leak both into any log line or response body that ends
+   * up serializing a context.
+   */
+  toJSON(): { method: string; url: string; status: number } {
+    return { method: this.method, url: this.url, status: this._statusCode }
+  }
+
+  /**
    * Reset all per-request state. Called by the pool before returning the
    * context to the free list. Reassignments preserve the V8 hidden class
    * so subsequent allocations stay monomorphic.
    */
   reset(): void {
+    // First, so that it moves even if a tampered field makes a later line throw.
+    this._epoch++
     this.method = 'GET'
     this.url = '/'
     this.path = '/'
@@ -680,7 +768,7 @@ export class IngeniumContext<Params = Record<string, string>> {
     this._written = false
     this._dispatchEpoch = 0
     this._timedOut = false
-    this._epoch++
+    this._lazy = null
     this.body._reset()
   }
 }

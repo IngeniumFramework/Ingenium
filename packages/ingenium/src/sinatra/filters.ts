@@ -14,7 +14,7 @@
  * first and then runs the user filter, so the filter can observe the final
  * response state on `ctx`.
  *
- * Pattern semantics in v0.0.1:
+ * Pattern semantics:
  *   - Simple boundary-respecting prefix match (reuses the same
  *     `pathStartsWith` rule the app uses for scoped middleware).
  *   - `'/admin/*'` and `'/admin'` both match `/admin` and `/admin/users`

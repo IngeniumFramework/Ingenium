@@ -7,9 +7,21 @@ import type { Buffer } from 'node:buffer'
  * the full body is fully decoded so memory usage stays bounded.
  */
 export interface MultipartOptions {
-  /** Total request body cap. Default 100,000 bytes (matches Express's body-parser default). */
+  /**
+   * Total request body cap. Default 100,000 bytes (matches Express's
+   * body-parser default).
+   *
+   * When you set `maxFileSize` but not `maxBytes`, the total grows to fit one
+   * file of that size plus 100,000 bytes for everything else, because a file
+   * limit above the total limit could never be reached. Set `maxBytes` too if
+   * you accept several large files. The app's `maxRequestBytes` (default 2 MiB)
+   * always applies on top.
+   */
   maxBytes?: number
-  /** Per-file size cap. Default 10 * 1024 * 1024 (10 MiB). */
+  /**
+   * Per-file size cap. Default 10 * 1024 * 1024 (10 MiB), which only matters
+   * once `maxBytes` allows a body that large.
+   */
   maxFileSize?: number
   /**
    * Per-field (non-file part) size cap. Default 1 * 1024 * 1024 (1 MiB).

@@ -49,13 +49,20 @@ export class HooksRegistry implements Hooks {
   private readonly _onResponse: OnResponseHook[] = []
   private readonly _onError: OnErrorHook[] = []
 
+  /**
+   * @param onChange Called after every registration. The app passes its
+   *   mark-dirty callback: which hooks exist is cached at compose time, so a
+   *   hook added after the first request would otherwise never run.
+   */
+  constructor(private readonly onChange: (() => void) | null = null) {}
+
   // ───── Registration (Hooks interface) ──────────────────────────────────
 
-  onRoute(fn: OnRouteHook): void { this._onRoute.push(fn) }
-  onCompose(fn: OnComposeHook): void { this._onCompose.push(fn) }
-  onRequest(fn: OnRequestHook): void { this._onRequest.push(fn) }
-  onResponse(fn: OnResponseHook): void { this._onResponse.push(fn) }
-  onError(fn: OnErrorHook): void { this._onError.push(fn) }
+  onRoute(fn: OnRouteHook): void { this._onRoute.push(fn); this.onChange?.() }
+  onCompose(fn: OnComposeHook): void { this._onCompose.push(fn); this.onChange?.() }
+  onRequest(fn: OnRequestHook): void { this._onRequest.push(fn); this.onChange?.() }
+  onResponse(fn: OnResponseHook): void { this._onResponse.push(fn); this.onChange?.() }
+  onError(fn: OnErrorHook): void { this._onError.push(fn); this.onChange?.() }
 
   // ───── Hot-path checks ─────────────────────────────────────────────────
 

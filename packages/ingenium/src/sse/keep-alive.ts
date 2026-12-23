@@ -13,13 +13,19 @@ import type { SseStream } from './sse.ts'
  *
  * @example
  *   const stream = sse(ctx)
- *   const cancel = startKeepAlive(stream, 15_000)
- *   ctx.req.on('close', cancel) // optional
+ *   startKeepAlive(stream, 15_000) // stops by itself when the client leaves
  */
 export function startKeepAlive(
   stream: SseStream,
   intervalMs = 15_000,
 ): () => void {
+  // setInterval turns NaN, zero, negatives and anything above 2^31-1 into a 1 ms
+  // interval, which floods the client instead of keeping it alive.
+  if (typeof intervalMs !== 'number' || !(intervalMs > 0 && intervalMs <= 2 ** 31 - 1)) {
+    throw new RangeError(
+      `ingenium: keep-alive interval must be between 1 and ${2 ** 31 - 1} ms, got ${String(intervalMs)}`,
+    )
+  }
   let cancelled = false
 
   const timer = setInterval(() => {

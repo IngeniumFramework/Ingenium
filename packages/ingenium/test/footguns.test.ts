@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { ingenium } from '../src/index.ts'
 import {
   IngeniumContext,
@@ -15,7 +15,7 @@ import type { ListeningServer } from '../src/transport/types.ts'
 // ───────────────────────────────────────────────────────────────────────────
 
 describe('F1: double response write emits IngeniumDoubleWriteWarning', () => {
-  let warn: ReturnType<typeof vi.spyOn>
+  let warn: MockInstance<typeof process.emitWarning>
 
   beforeEach(() => {
     warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
@@ -82,7 +82,7 @@ describe('F1: double response write emits IngeniumDoubleWriteWarning', () => {
 // ───────────────────────────────────────────────────────────────────────────
 
 describe('F2: ctx.ip with trustProxy disabled + XFF present', () => {
-  let warn: ReturnType<typeof vi.spyOn>
+  let warn: MockInstance<typeof process.emitWarning>
 
   beforeEach(() => {
     _resetFootgunWarnings()
@@ -184,7 +184,7 @@ describe('F5: app.listen() called twice throws', () => {
 // ───────────────────────────────────────────────────────────────────────────
 
 describe('F6: handler returning a fetch Response object', () => {
-  let warn: ReturnType<typeof vi.spyOn>
+  let warn: MockInstance<typeof process.emitWarning>
 
   beforeEach(() => {
     _resetReflectFootgunWarnings()

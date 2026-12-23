@@ -33,7 +33,8 @@ export function _resetReflectFootgunWarnings(): void {
  * | any object/array       | 200 application/json              |
  *
  * If a `ctx.json/text/html/stream/redirect/send` helper has already been
- * called, the return value is ignored.
+ * called, the return value is ignored. Returning `ctx` itself counts as
+ * returning nothing, except that a status set through it is kept.
  */
 export function reflectReturn(ctx: IngeniumContext, value: unknown): void {
   if (ctx._written) return
@@ -43,13 +44,24 @@ export function reflectReturn(ctx: IngeniumContext, value: unknown): void {
     return
   }
 
-  // Dev-only — catch the common mistake of returning a fetch-style `Response`
-  // object (e.g. `return new Response('hi')`). Ingenium handlers return plain
-  // values; interop with the Fetch Response shape is intentionally not
-  // supported. Warn once, then fall through to the 204 path so the framework
-  // doesn't accidentally JSON-serialize the Response object's enumerable bag.
-  if (IS_DEV && typeof Response !== 'undefined' && value instanceof Response) {
-    if (!_responseObjectWarned) {
+  // `(ctx) => ctx.status(201)` returns the context itself, because `status()`
+  // and `set()` chain. That is "I set a status, there is no body", never a
+  // request to serialize the context: doing so would send the request headers,
+  // the app object and the cookie signing secrets to the client.
+  if (value === ctx) {
+    if (ctx._statusCode === 200) ctx.status(204)
+    return
+  }
+
+  // Catch the common mistake of returning a fetch-style `Response` object (e.g.
+  // `return new Response('hi')`). Ingenium handlers return plain values; interop
+  // with the Fetch Response shape is intentionally not supported. The answer is
+  // 204 in every mode: gating it on `IS_DEV` made production send the object's
+  // enumerable bag as JSON. Only the warning is for development.
+  //
+  // The tag, not `instanceof`: touching the global makes Node load all of fetch.
+  if (typeof value === 'object' && (value as { [Symbol.toStringTag]?: unknown })[Symbol.toStringTag] === 'Response') {
+    if (IS_DEV && !_responseObjectWarned) {
       _responseObjectWarned = true
       try {
         process.emitWarning(

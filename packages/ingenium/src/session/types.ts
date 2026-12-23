@@ -45,7 +45,10 @@ export interface SessionOptions {
   secret: string | string[]
   /** Name of the session cookie. @default 'ingenium.sid' */
   cookieName?: string
-  /** Cookie / store TTL in seconds. @default 604800 (7 days) */
+  /**
+   * Cookie / store TTL in seconds, a positive number (fractions round down, at
+   * least 1). Anything else throws. @default 604800 (7 days)
+   */
   maxAgeSeconds?: number
   /**
    * If true, the cookie expiry and store TTL are refreshed on every request,
@@ -95,6 +98,12 @@ export interface Session {
    * Issue a new session id while preserving the current data. The old id is
    * removed from the store. Use after privilege changes (e.g. login) to
    * mitigate session-fixation attacks.
+   *
+   * If the session was destroyed in the meantime (the user logged out while this
+   * request was running), its data is gone: `get()` returns `undefined`
+   * afterwards and nothing that was loaded from it is saved again, not even if
+   * the handler writes it back. Only keys this request added are kept, so that a
+   * login submitted twice still logs in.
    */
   regenerate(): Promise<void>
 }
@@ -113,6 +122,40 @@ export interface SessionStore {
   /**
    * OPTIONAL: extend an existing session's TTL without rewriting its data.
    * Used by `rolling` sessions on requests that did not mutate state.
+   *
+   * May resolve to `false` when the session no longer exists; the middleware
+   * then leaves the client's cookie alone (see {@link SessionStore.replace}).
    */
-  touch?(id: string, ttlSeconds: number): Promise<void>
+  touch?(id: string, ttlSeconds: number): Promise<void | boolean>
+  /**
+   * OPTIONAL but recommended: atomically overwrite `id` ONLY if it still
+   * exists, resolving to whether it did (Redis: `SET ... XX`).
+   *
+   * WHY: a request loads the session at its start and saves it at its end. If
+   * the user logs out in between, a plain `set` writes the logged-in session
+   * back under the id that was just destroyed. Stores without this method get a
+   * `get` immediately before the `set`, which narrows the race but cannot
+   * close it.
+   */
+  replace?(id: string, data: Record<string, unknown>, ttlSeconds: number): Promise<boolean>
+  /**
+   * OPTIONAL but recommended: if `oldId` still exists, remove it and store
+   * `data` under `newId`, resolving to `true`. Otherwise store nothing and
+   * resolve to `false`. Backs {@link Session.regenerate}.
+   *
+   * Removing `oldId` must decide the outcome: of a `rename` and a `destroy`
+   * racing for the same id, only one may find it (Redis: the count `DEL`
+   * returns; SQL: the affected rows of the `UPDATE`).
+   *
+   * WHY: `regenerate()` copies the session to an id that the user's logout
+   * knows nothing about. Stores without this method get an existence check
+   * right before the old id is removed; a logout that lands between those two
+   * calls is missed.
+   */
+  rename?(
+    oldId: string,
+    newId: string,
+    data: Record<string, unknown>,
+    ttlSeconds: number,
+  ): Promise<boolean>
 }

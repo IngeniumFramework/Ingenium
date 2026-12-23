@@ -3,7 +3,8 @@ import type { Decorator, EagerDecorator, LazyDecorator } from './types.ts'
 
 interface LazyEntry {
   name: string
-  factory: LazyDecorator
+  /** Accessor descriptor shared by every context; see {@link lazyDescriptor}. */
+  descriptor: PropertyDescriptor
 }
 
 interface EagerEntry {
@@ -20,25 +21,22 @@ interface EagerEntry {
  * # Lazy vs eager — perf trade-off
  *
  * - **Lazy** (`decorate`): installed via `Object.defineProperty` with a
- *   getter. The getter computes on first access, then redefines itself as
- *   a plain data property holding the resolved value (define-self pattern).
- *   Subsequent reads cost a normal property access — no getter call. Use
- *   this for values that may not be needed (e.g. `ctx.user` on public
+ *   getter that computes on first access and caches the value for the rest
+ *   of the request. Use this for values that may not be needed (e.g. `ctx.user` on public
  *   routes), and for values whose computation is non-trivial (DB lookups,
  *   token decoding).
  *
  * - **Eager** (`decorateRequest`): factory is invoked at request start,
  *   value assigned directly. Use this for cheap values that virtually every
  *   handler will read (e.g. `ctx.startedAt = Date.now()`). Avoids the
- *   per-property getter-redefinition overhead.
+ *   accessor and its cache lookup.
  *
  * # Pool reuse
  *
- * Pooled contexts are reset between requests; the `IngeniumContext.reset()`
- * method does not know about decorator names, so each request re-applies
- * via `applyTo(ctx)`. Lazy `defineProperty` overwrites the previous slot
- * configuration cleanly; eager assignment overwrites the previous value.
- * No leakage between requests.
+ * `IngeniumContext.reset()` does not know about decorator names, so the pool
+ * discards any context that carries one (see `IngeniumContextPool.release`).
+ * Relying on the next `applyTo(ctx)` to overwrite old values is not enough:
+ * `onRequest` hooks run before it and would read the previous request's value.
  */
 export class DecoratorRegistry {
   private readonly lazy: LazyEntry[] = []
@@ -46,7 +44,7 @@ export class DecoratorRegistry {
 
   /** Register a lazy decorator. Computed on first access; cached thereafter. */
   decorate<T>(name: string, factory: LazyDecorator<T>): void {
-    this.lazy.push({ name, factory: factory as Decorator })
+    this.lazy.push({ name, descriptor: lazyDescriptor(name, factory as Decorator) })
   }
 
   /** Register an eager decorator. Factory runs at the start of every request. */
@@ -69,32 +67,42 @@ export class DecoratorRegistry {
       const entry = this.eager[i]!
       ;(ctx as unknown as Record<string, unknown>)[entry.name] = entry.factory(ctx)
     }
-    // Lazy: define-self getter.
+    // Lazy: caching accessor.
     for (let i = 0; i < this.lazy.length; i++) {
       const entry = this.lazy[i]!
-      defineLazy(ctx, entry.name, entry.factory)
+      Object.defineProperty(ctx, entry.name, entry.descriptor)
     }
   }
 }
 
 /**
- * Install a getter that computes once, then replaces itself with a plain
- * data property holding the resolved value. After first access, reads are
- * free of any getter overhead.
+ * Build an accessor that computes on first read and keeps the value in
+ * `ctx._lazy` for the rest of the request.
+ *
+ * One accessor per decorator, not one per context: V8 can only share a hidden
+ * class between contexts that carry the same getter function. A closure per
+ * context would give each of them a class of its own and make every property
+ * access in the dispatch path megamorphic. Replacing the accessor with a data
+ * property after the first read has the same effect, hence the side table.
+ *
+ * The setter lets a handler override a decorator (`ctx.user = other`) whether
+ * or not it was read before.
  */
-function defineLazy(ctx: IngeniumContext, name: string, factory: LazyDecorator): void {
-  Object.defineProperty(ctx, name, {
+function lazyDescriptor(name: string, factory: LazyDecorator): PropertyDescriptor {
+  return {
     configurable: true,
     enumerable: true,
-    get() {
-      const value = factory(ctx)
-      Object.defineProperty(ctx, name, {
-        configurable: true,
-        enumerable: true,
-        writable: true,
-        value,
-      })
-      return value
+    get(this: IngeniumContext) {
+      const cache = lazyCache(this)
+      if (name in cache) return cache[name]
+      return (cache[name] = factory(this))
     },
-  })
+    set(this: IngeniumContext, value: unknown) {
+      lazyCache(this)[name] = value
+    },
+  }
+}
+
+function lazyCache(ctx: IngeniumContext): Record<string, unknown> {
+  return (ctx._lazy ??= Object.create(null) as Record<string, unknown>)
 }

@@ -5,7 +5,7 @@
  */
 
 import type { IncomingHttpHeaders } from 'node:http'
-import { parseAcceptHeader, selectBest, expandShorthand } from './accept.ts'
+import { parseAcceptHeader, selectBest, sortByPreference } from './accept.ts'
 
 /** Minimal shape we depend on — `IngeniumContext` satisfies it. */
 export interface NegotiableCtx {
@@ -16,6 +16,11 @@ function readHeader(ctx: NegotiableCtx, name: string): string | undefined {
   const v = ctx.headers[name]
   if (Array.isArray(v)) return v.join(',')
   return v
+}
+
+/** Everything the client accepts, best first, without what it refuses (`q=0`). */
+function acceptedTypes(header: string | undefined): string[] {
+  return sortByPreference(parseAcceptHeader(header).filter((e) => e.quality > 0)).map((e) => e.type)
 }
 
 /**
@@ -31,16 +36,9 @@ export function accepts(ctx: NegotiableCtx): string[]
 export function accepts(ctx: NegotiableCtx, ...types: string[]): string | false
 export function accepts(ctx: NegotiableCtx, ...types: string[]): string | false | string[] {
   const header = readHeader(ctx, 'accept')
-  if (types.length === 0) {
-    return parseAcceptHeader(header).map((e) => e.type)
-  }
-  const best = selectBest(header, types.map(expandShorthand))
-  if (best === false) return false
-  // Map the canonical match back to the caller's original token (preserves shorthand).
-  for (const t of types) {
-    if (expandShorthand(t) === best) return t
-  }
-  return best
+  if (types.length === 0) return acceptedTypes(header)
+  // Returns the caller's own token, so shorthand in means shorthand out.
+  return selectBest(header, types)
 }
 
 /**
@@ -54,7 +52,7 @@ export function acceptsCharsets(
   ...charsets: string[]
 ): string | false | string[] {
   const header = readHeader(ctx, 'accept-charset')
-  if (charsets.length === 0) return parseAcceptHeader(header).map((e) => e.type)
+  if (charsets.length === 0) return acceptedTypes(header)
   return selectBest(header, charsets)
 }
 
@@ -73,7 +71,7 @@ export function acceptsLanguages(
   ...langs: string[]
 ): string | false | string[] {
   const header = readHeader(ctx, 'accept-language')
-  if (langs.length === 0) return parseAcceptHeader(header).map((e) => e.type)
+  if (langs.length === 0) return acceptedTypes(header)
   return selectBest(header, langs)
 }
 
@@ -83,7 +81,9 @@ export function acceptsLanguages(
  *
  * Per RFC 9110 §12.5.4, when `Accept-Encoding` is absent, the server
  * MAY assume the client accepts any encoding — we follow Express and
- * return the first offered.
+ * return the first offered. `identity` stays acceptable unless the client
+ * rules it out with `identity;q=0` or `*;q=0`, so offering it is a safe way to
+ * ask "may I send this uncompressed?".
  */
 export function acceptsEncodings(ctx: NegotiableCtx): string[]
 export function acceptsEncodings(ctx: NegotiableCtx, ...encodings: string[]): string | false
@@ -92,6 +92,10 @@ export function acceptsEncodings(
   ...encodings: string[]
 ): string | false | string[] {
   const header = readHeader(ctx, 'accept-encoding')
-  if (encodings.length === 0) return parseAcceptHeader(header).map((e) => e.type)
-  return selectBest(header, encodings)
+  if (encodings.length === 0) return acceptedTypes(header)
+  const best = selectBest(header, encodings)
+  if (best !== false) return best
+  const identity = encodings.find((e) => e.toLowerCase() === 'identity')
+  const ruledOut = parseAcceptHeader(header).some((e) => e.type === 'identity' || e.type === '*')
+  return identity !== undefined && !ruledOut ? identity : false
 }

@@ -1,5 +1,7 @@
 import type { IngeniumMiddleware } from '../middleware/types.ts'
 import { toProblemDetails } from './serialize.ts'
+import { IngeniumHaltError } from '../errors.ts'
+import { resetResponseForError } from '../response/entity-headers.ts'
 import type {
   ProblemDetailsOptions,
   ResolvedProblemDetailsOptions,
@@ -40,7 +42,18 @@ export function problemDetailsMiddleware(opts: ProblemDetailsOptions = {}): Inge
     } catch (err) {
       // If something downstream already wrote a response (e.g. handler
       // partially wrote then threw), don't clobber it.
-      if (ctx._written) throw err
+      // The same goes for a request that timed out: the 503 is on its way, and
+      // swallowing the error here would tell outer middleware it succeeded.
+      if (ctx._written || ctx._timedOut) throw err
+
+      // `ctx.halt(204)` or `ctx.halt(302)` uses an error to stop early, but its
+      // outcome is not a problem. The default boundary knows how to write it.
+      if (err instanceof IngeniumHaltError && err.statusCode < 400) throw err
+
+      // The handler may have described the response it was about to send
+      // (content-length, encoding, `public` caching) before it threw. Those
+      // headers would corrupt this body or let a cache keep the error.
+      resetResponseForError(ctx)
 
       const problem = toProblemDetails(err, resolved, ctx)
 

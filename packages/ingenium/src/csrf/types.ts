@@ -8,7 +8,9 @@ import type { IngeniumContext } from '../context/context.ts'
  *   echo it back via a header on unsafe requests. No session required.
  * - `'session'`: synchronizer pattern. Token is stored on `ctx.session`
  *   and validated against the submitted token on unsafe requests. Requires
- *   `sessionMiddleware` to run before this middleware.
+ *   `sessionMiddleware` to run before this middleware. The token is only valid
+ *   for the session id it was issued under, so `session.regenerate()` (login)
+ *   voids it: read `ctx.csrfToken()` again afterwards.
  */
 export type CsrfStorage = 'cookie' | 'session'
 
@@ -64,11 +66,27 @@ export interface CsrfOptions {
    * `raw + '.' + binding` and the binding is re-verified on unsafe requests,
    * so a token minted for one session cannot be replayed against another.
    *
+   * May be async. The binding is evaluated again after an unsafe request, so a
+   * login or logout that changes it reissues the token cookie right away.
+   *
    * Returning `undefined` (e.g. before login) falls back to plain
    * double-submit and emits a dev-mode warning. Has no effect in session
    * storage mode, where the session id already authenticates the binding.
    */
-  sessionBinding?: (ctx: IngeniumContext) => string | undefined
+  sessionBinding?: (ctx: IngeniumContext) => string | undefined | Promise<string | undefined>
+  /**
+   * Extra check on the `Origin` header of unsafe requests. When set, a request
+   * whose `Origin` is neither this host nor listed here is rejected with 403,
+   * even if its token is valid. Pass `[]` to allow same-host requests only.
+   *
+   * WHY it exists: a sibling subdomain can plant cookies for the parent domain.
+   * It can therefore plant a token the server really issued (to the attacker)
+   * and submit the same value, which plain double-submit accepts. `Origin`
+   * cannot be forged by a page. Off by default because split frontends would
+   * need to list themselves first. Entries are full origins such as
+   * `'https://app.example.com'`; requests without `Origin` still need a token.
+   */
+  allowedOrigins?: readonly string[]
   /** Methods that bypass validation. Default `['GET', 'HEAD', 'OPTIONS', 'TRACE']`. */
   ignoreMethods?: readonly string[]
   /**

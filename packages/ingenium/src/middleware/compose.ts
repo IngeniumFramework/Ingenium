@@ -14,14 +14,14 @@ const NOOP: ComposedHandler = async () => {}
  * middleware-level invocation still allocates one closure to capture `ctx`
  * (unavoidable without dropping concurrency safety).
  *
- * Double-`next()` calls are detected only when `process.env.REX_DEBUG` is
+ * Double-`next()` calls are detected only when `process.env.INGENIUM_DEBUG` is
  * truthy, to keep the production hot path free of per-call guard variables.
  */
 export function compose(stack: readonly IngeniumMiddleware[]): ComposedHandler {
   const len = stack.length
   if (len === 0) return NOOP
 
-  const debug = !!process.env.REX_DEBUG
+  const debug = !!process.env.INGENIUM_DEBUG
 
   // dispatchers[i] runs middleware[i] and threads control through middleware[i+1..]
   // dispatchers[len] is the terminal noop.

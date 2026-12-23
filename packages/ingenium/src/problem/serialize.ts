@@ -51,6 +51,15 @@ function codeToSlug(code: string): string {
 }
 
 /**
+ * A status the wire will take and that means failure. `new IngeniumError(0, ...)`
+ * or a status copied from a failed upstream call would otherwise make Node
+ * throw while the error response is being written.
+ */
+function errorStatus(status: number): number {
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500
+}
+
+/**
  * Build the `type` field. Returns `'about:blank'` (RFC 7807 default) when
  * no `typeBaseUrl` is configured, otherwise prefixes the slugified code.
  */
@@ -76,11 +85,12 @@ export function toProblemDetails(
   ctx: IngeniumContext,
 ): ProblemDetails {
   if (err instanceof IngeniumError) {
-    const title = TITLES[err.code] ?? STATUS_REASON[err.statusCode] ?? err.message
+    const status = errorStatus(err.statusCode)
+    const title = TITLES[err.code] ?? STATUS_REASON[status] ?? err.message
     const problem: ProblemDetails = {
       type: buildType(err.code, opts.typeBaseUrl),
       title,
-      status: err.statusCode,
+      status,
       detail: err.message,
     }
 

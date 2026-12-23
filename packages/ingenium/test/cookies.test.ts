@@ -178,8 +178,10 @@ describe('ctx.cookies — signed cookies', () => {
 
   it('secret rotation: cookies signed with the old key still verify when listed second', () => {
     // Mint a cookie signed with the OLD secret.
-    const oldSig = createHmac('sha256', 'old').update('val').digest('base64url')
-    const wire = `val.${oldSig}`
+    const minted = new IngeniumContext()
+    minted._cookieSecrets = ['old']
+    minted.cookies.set('s', 'val', { signed: true })
+    const wire = (minted.getHeader('set-cookie') as string).match(/^s=([^;]+)/)![1]!
 
     // New deploy: 'new' first (signs), 'old' kept for verify.
     const c = new IngeniumContext()

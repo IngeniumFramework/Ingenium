@@ -2,6 +2,7 @@ import type { IngeniumMiddleware } from '../middleware/types.ts'
 import type { IngeniumContext } from '../context/context.ts'
 import type { CorsOptions, CorsOrigin } from './types.ts'
 import { IngeniumError } from '../errors.ts'
+import { appendVary } from '../util/response-headers.ts'
 
 const IS_DEV = process.env.NODE_ENV !== 'production'
 
@@ -13,25 +14,6 @@ const DEFAULT_METHODS: readonly string[] = [
   'POST',
   'DELETE',
 ]
-
-/**
- * Append a value to the `Vary` response header, de-duplicating field names
- * (case-insensitive).
- */
-function appendVary(ctx: IngeniumContext, field: string): void {
-  const existing = ctx.getHeader('vary')
-  if (!existing) {
-    ctx.set('vary', field)
-    return
-  }
-  const cur = Array.isArray(existing) ? existing.join(', ') : existing
-  const seen = cur
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => s.length > 0)
-  if (seen.includes(field.toLowerCase())) return
-  ctx.set('vary', cur.length > 0 ? `${cur}, ${field}` : field)
-}
 
 /**
  * Resolve the `origin` option against the request's `Origin` header.
@@ -51,8 +33,11 @@ async function resolveOrigin(
   if (spec === false) return { value: null, reflected: false }
 
   // Anything below requires an Origin header on the request.
+  // `reflected` stays true without one: the answer still depends on the header,
+  // and a shared cache that stored this response without `Vary: Origin` would
+  // serve it, minus the CORS headers, to the browsers that do send an Origin.
   if (typeof reqOrigin !== 'string' || reqOrigin.length === 0) {
-    return { value: null, reflected: false }
+    return { value: null, reflected: true }
   }
 
   // `origin: true` reflects whatever the request sends — except the literal
@@ -79,7 +64,13 @@ async function resolveOrigin(
   }
 
   if (spec instanceof RegExp) {
-    return spec.test(reqOrigin)
+    // `test` on a /g or /y pattern resumes from `lastIndex`, so the same origin
+    // would be allowed and denied on alternate requests. Resetting (rather than
+    // dropping the flag) keeps a sticky pattern anchored at the start.
+    spec.lastIndex = 0
+    // "null" is refused here for the same reason as under `origin: true`: a
+    // loose pattern such as /.*/ was not written with sandboxed frames in mind.
+    return reqOrigin !== 'null' && spec.test(reqOrigin)
       ? { value: reqOrigin, reflected: true }
       : { value: null, reflected: true }
   }
@@ -108,7 +99,8 @@ async function resolveOrigin(
  *   app.use(ingenium.cors({ origin: ['https://app.example.com'], credentials: true }))
  */
 export function corsMiddleware(opts: CorsOptions = {}): IngeniumMiddleware {
-  const origin: CorsOrigin = opts.origin ?? '*'
+  // A RegExp is cloned because resolving mutates its `lastIndex`.
+  const origin: CorsOrigin = opts.origin instanceof RegExp ? new RegExp(opts.origin) : (opts.origin ?? '*')
   const methods = opts.methods ?? DEFAULT_METHODS
   const allowedHeaders = opts.allowedHeaders
   const exposedHeaders = opts.exposedHeaders
@@ -162,6 +154,24 @@ export function corsMiddleware(opts: CorsOptions = {}): IngeniumMiddleware {
     }
   }
 
+  // An unanchored pattern is almost always a bug: /example\.com/ also matches
+  // `https://example.com.evil.net` and `https://notexample.com`.
+  if (IS_DEV && origin instanceof RegExp && !(origin.source.startsWith('^') && origin.source.endsWith('$'))) {
+    try {
+      process.emitWarning(
+        `ingenium.cors: origin pattern ${String(origin)} is not anchored with ^ and $, so it also ` +
+          'matches origins that merely contain it. Anchor it, e.g. /^https:\\/\\/app\\.example\\.com$/.',
+        { code: 'INGENIUM_CORS_UNANCHORED_ORIGIN' },
+      )
+    } catch {
+      // Worker runtimes can throw on emitWarning; diagnostics are best-effort.
+    }
+  }
+
+  if (maxAge !== undefined && !(Number.isFinite(maxAge) && maxAge >= -1)) {
+    throw new RangeError(`ingenium.cors: \`maxAge\` must be a number of seconds, got ${String(maxAge)}`)
+  }
+
   // A function origin can return '*' for some requests and a specific origin
   // for others. Without `Vary: Origin` a shared cache could serve one caller's
   // allowed-origin response to a different origin (cache poisoning), so we force
@@ -175,7 +185,7 @@ export function corsMiddleware(opts: CorsOptions = {}): IngeniumMiddleware {
   const allowedHeader = allowedHeaders && allowedHeaders.length > 0
     ? allowedHeaders.join(',')
     : undefined
-  const maxAgeHeader = typeof maxAge === 'number' ? String(maxAge) : undefined
+  const maxAgeHeader = typeof maxAge === 'number' ? String(Math.floor(maxAge)) : undefined
 
   return async (ctx, next) => {
     const reqOrigin = ctx.headers.origin
@@ -222,6 +232,10 @@ export function corsMiddleware(opts: CorsOptions = {}): IngeniumMiddleware {
       if (maxAgeHeader !== undefined) {
         ctx.set('access-control-max-age', maxAgeHeader)
       }
+
+      // An async `origin` callback can outlast the request timeout. The fields
+      // below are written directly, past the late-write guard.
+      if (ctx._timedOut) return
 
       // Preflight terminates here — no body, no downstream handlers.
       ctx.status(optionsSuccessStatus)

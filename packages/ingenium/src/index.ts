@@ -24,7 +24,7 @@ export {
   type InjectRequest,
   type InjectResponse,
 } from './app.ts'
-export { Router, RouteBuilder } from './router/router.ts'
+export { CallableRouter as Router, RouteBuilder } from './router/router.ts'
 
 // ───── Context + Body ──────────────────────────────────────────────────────
 export { IngeniumContext, type ResponseBody, type IngeniumQuery } from './context/context.ts'
@@ -32,6 +32,7 @@ export type {
   IngeniumCookies,
   CookieSetOptions,
   CookieGetOptions,
+  CookieClearOptions,
 } from './context/cookies.ts'
 export { IngeniumBody, type ParseSchema, type SafeParseSchema } from './context/body.ts'
 export { IngeniumContextPool } from './context/pool.ts'
@@ -90,15 +91,20 @@ export { safeJsonStringify, type SafeJsonStringifyOptions } from './util/safe-js
 
 // ───── Transport (mainly for advanced users / tests) ───────────────────────
 export type { Transport, TransportHooks, ListeningServer, CloseOptions } from './transport/types.ts'
-export { NodeAdapter } from './transport/node.ts'
-export { Http2Adapter, Http2cAdapter, type Http2AdapterOptions } from './transport/http2.ts'
+export { NodeAdapter, type NodeAdapterOptions } from './transport/node.ts'
+export {
+  Http2Adapter,
+  Http2cAdapter,
+  type Http2AdapterOptions,
+  type Http2LimitOptions,
+} from './transport/http2.ts'
 export { gracefulShutdown, type ShutdownOptions } from './transport/shutdown.ts'
 
 // ───── Trust-proxy ─────────────────────────────────────────────────────────
-export { resolveForwarded, type TrustProxy, type ForwardedInfo } from './proxy/trust.ts'
+export { compileTrustProxy, resolveForwarded, type TrustProxy, type ForwardedInfo } from './proxy/trust.ts'
 
 // ───── Server-Sent Events helper ───────────────────────────────────────────
-export { sse, type SseStream, type SseEvent } from './sse/sse.ts'
+export { sse, type SseStream, type SseEvent, type SseOptions } from './sse/sse.ts'
 export { startKeepAlive } from './sse/keep-alive.ts'
 
 // ───── Rate-limit middleware ───────────────────────────────────────────────
@@ -145,7 +151,7 @@ export type { ProblemDetails, ProblemDetailsOptions } from './problem/types.ts'
 
 // ───── Idempotency-Key middleware ──────────────────────────────────────────
 export { idempotencyMiddleware } from './idempotency/middleware.ts'
-export { IdempotencyMemoryStore } from './idempotency/store.ts'
+export { IdempotencyMemoryStore, type IdempotencyMemoryStoreOptions } from './idempotency/store.ts'
 export type {
   CachedResponse,
   IdempotencyOptions,
@@ -153,13 +159,14 @@ export type {
 } from './idempotency/types.ts'
 
 // ───── JWT + API-key middleware ────────────────────────────────────────────
-// Moved to the `ingenium-auth` package (v0.0.5) so apps that don't
+// Moved to the `ingenium-auth` package (v0.0.6) so apps that don't
 // authenticate don't carry the JWT/JWKS stack. Import from there:
 //   import { jwtMiddleware, apiKeyMiddleware } from 'ingenium-auth'
 
 // ───── OpenAPI 3.1 spec generation ─────────────────────────────────────────
 export { generateOpenApi } from './openapi/generate.ts'
 export type { GenerateOpenApiOptions } from './openapi/generate.ts'
+export type { SchemaConverter, SchemaDirection } from './openapi/convert-schema.ts'
 export { openapiHandler } from './openapi/handler.ts'
 export type { RouteDescriptor } from './openapi/describe.ts'
 export type {
@@ -182,6 +189,7 @@ export type {
 export { IngeniumQueue } from './jobs/queue.ts'
 export { QueueRegistry } from './jobs/registry.ts'
 export { MemoryQueueStore } from './jobs/store-memory.ts'
+export type { MemoryQueueStoreOptions } from './jobs/store-memory.ts'
 export type {
   QueueOptions,
   QueueWorker,
@@ -216,8 +224,12 @@ export {
   peerHasWs,
   WsNodeAdapter,
   type EnableWebSocketsOptions,
+  type WebSocketApp,
+  type WebSocketMethods,
   type WebSocketHandler,
   type WebSocketHandlerOptions,
+  type WebSocketOriginOption,
+  type WebSocketOriginVerifier,
   type WsIntegrator,
   type WsRegistrar,
   type WebSocket,

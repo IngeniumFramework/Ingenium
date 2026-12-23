@@ -26,7 +26,9 @@ export type CorsOriginFn = (
  * - `'*'` — wildcard: `Access-Control-Allow-Origin: *`.
  * - any other `string` — exact match against the request's `Origin`.
  * - `string[]` — allowlist; matched exactly.
- * - `RegExp` — tested against the request's `Origin`.
+ * - `RegExp`: tested against the request's `Origin`. Anchor it with `^` and `$`
+ *   and escape the dots, or look-alike hosts match too. Never matches `"null"`;
+ *   list `'null'` in an array to opt in.
  * - `CorsOriginFn` — fully custom predicate (see above).
  */
 export type CorsOrigin =

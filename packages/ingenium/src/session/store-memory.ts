@@ -1,4 +1,5 @@
 import type { SessionStore } from './types.ts'
+import { MAX_TIMER_MS } from '../util/timers.ts'
 
 interface Entry {
   data: Record<string, unknown>
@@ -43,7 +44,7 @@ export class MemoryStore implements SessionStore {
     }
     this.maxEntries = maxEntries
     if (sweepIntervalMs > 0) {
-      this.sweep = setInterval(() => this.purge(), sweepIntervalMs)
+      this.sweep = setInterval(() => this.purge(), Math.min(sweepIntervalMs, MAX_TIMER_MS))
       // Don't keep the event loop alive just for the sweep.
       this.sweep.unref?.()
     } else {
@@ -78,17 +79,41 @@ export class MemoryStore implements SessionStore {
     this.map.set(id, { data, expiresAt: Date.now() + ttlSeconds * 1000 })
   }
 
+  async replace(id: string, data: Record<string, unknown>, ttlSeconds: number): Promise<boolean> {
+    // Check and write happen in one synchronous step, so no destroy() can land
+    // between them. An expired entry counts as gone.
+    const entry = this.map.get(id)
+    if (!entry || entry.expiresAt <= Date.now()) return false
+    await this.set(id, data, ttlSeconds)
+    return true
+  }
+
+  async rename(
+    oldId: string,
+    newId: string,
+    data: Record<string, unknown>,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    // One synchronous step, like replace().
+    const entry = this.map.get(oldId)
+    if (!entry || entry.expiresAt <= Date.now()) return false
+    this.map.delete(oldId)
+    await this.set(newId, data, ttlSeconds)
+    return true
+  }
+
   async destroy(id: string): Promise<void> {
     this.map.delete(id)
   }
 
-  async touch(id: string, ttlSeconds: number): Promise<void> {
+  async touch(id: string, ttlSeconds: number): Promise<boolean> {
     const entry = this.map.get(id)
-    if (!entry) return
+    if (!entry || entry.expiresAt <= Date.now()) return false
     entry.expiresAt = Date.now() + ttlSeconds * 1000
     // Move to MRU on touch (rolling sessions) so it survives eviction pressure.
     this.map.delete(id)
     this.map.set(id, entry)
+    return true
   }
 
   /**

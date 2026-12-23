@@ -1,7 +1,7 @@
 import type { IngeniumContext } from '../context/context.ts'
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
 import type { RouteBuilder, Router } from '../router/router.ts'
-import type { HttpMethod } from '../router/types.ts'
+import type { HttpMethod, ScopedParams } from '../router/types.ts'
 
 /**
  * Payload fired to `onRoute` hooks each time a route is registered into the
@@ -54,11 +54,11 @@ export interface PluginTarget {
   use(prefix: string, mw: IngeniumMiddleware | Router): this
 
   /** Register a route under any HTTP method (path is relative to this target). */
-  method(method: HttpMethod, path: string, handler: IngeniumHandler): this
-  method(
+  method<P extends string>(method: HttpMethod, path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  method<P extends string>(
     method: HttpMethod,
-    path: string,
-    ...args: [...IngeniumMiddleware[], IngeniumHandler]
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
 
   /**
@@ -68,20 +68,41 @@ export interface PluginTarget {
   route<P extends string>(path: P): RouteBuilder<P>
 
   /** Convenience verb shortcuts (paths are relative to this target). */
-  get(path: string, handler: IngeniumHandler): this
-  get(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
-  post(path: string, handler: IngeniumHandler): this
-  post(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
-  put(path: string, handler: IngeniumHandler): this
-  put(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
-  patch(path: string, handler: IngeniumHandler): this
-  patch(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
-  delete(path: string, handler: IngeniumHandler): this
-  delete(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
-  head(path: string, handler: IngeniumHandler): this
-  head(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
-  options(path: string, handler: IngeniumHandler): this
-  options(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  get<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  get<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  post<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  post<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  put<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  put<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  patch<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  patch<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  delete<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  delete<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  head<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  head<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  options<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  options<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
 
   /**
    * Pre-handler / post-handler middleware (paths are relative to this target).

@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { IngeniumBadRequestError, IngeniumPayloadTooLargeError } from '../errors.ts'
+import { assertByteLimit } from './limit.ts'
 import type { MultipartFile, MultipartOptions, MultipartResult } from './multipart-types.ts'
 
 /** Default per-file cap: 10 MiB. */
@@ -11,9 +12,70 @@ const DEFAULT_MAX_FILES = 20
 /** Default field-count cap. */
 const DEFAULT_MAX_FIELDS = 100
 
+/** RFC 2046 section 5.1.1: a boundary is 1 to 70 characters. */
+const MAX_BOUNDARY_LENGTH = 70
+/** Header block cap per part. Real parts carry two or three short headers. */
+const MAX_PART_HEADER_BYTES = 16 * 1024
+
 const CRLF = Buffer.from('\r\n')
 const DOUBLE_CRLF = Buffer.from('\r\n\r\n')
 const DASH_DASH = Buffer.from('--')
+
+/**
+ * Parse the `; name=value; name="quoted; value"` tail of a header.
+ *
+ * Splitting on `;` is not enough: a quoted string may contain one, so a file
+ * called `a;b.txt` came out as `"a`, and text inside a quoted filename could be
+ * read as another parameter. Duplicate parameters are rejected instead of
+ * picking one, because a proxy in front of the app may pick the other.
+ *
+ * Only `\"` and `\\` are treated as escapes. Browsers do not escape backslashes,
+ * so unescaping every `\x` would mangle a name such as `C:\temp\x.txt`.
+ *
+ * The header comes from the client, so every search has to resume where the last
+ * one stopped. Looking for `=` again after each `;` made thousands of `;` in one
+ * header take quadratic time, and a 100 KB body blocked the process for a second.
+ */
+function parseHeaderParams(value: string): Map<string, string> {
+  const params = new Map<string, string>()
+  let i = value.indexOf(';')
+  let eq = -1
+  while (i !== -1 && i < value.length) {
+    i++ // skip ';'
+    if (eq < i) eq = value.indexOf('=', i)
+    if (eq === -1) break
+    const semi = value.indexOf(';', i)
+    if (semi !== -1 && semi < eq) {
+      // A parameter without a value (`; foo;`): ignore it.
+      i = semi
+      continue
+    }
+    const name = value.slice(i, eq).trim().toLowerCase()
+    i = eq + 1
+    while (value[i] === ' ' || value[i] === '\t') i++
+    let out: string
+    if (value[i] === '"') {
+      let end = i + 1
+      while (end < value.length && value[end] !== '"') {
+        end += value[end] === '\\' && (value[end + 1] === '"' || value[end + 1] === '\\') ? 2 : 1
+      }
+      if (end >= value.length) {
+        throw new IngeniumBadRequestError('Malformed multipart header: unterminated quoted string')
+      }
+      out = value.slice(i + 1, end).replace(/\\(["\\])/g, '$1')
+      i = value.indexOf(';', end + 1)
+    } else {
+      const next = value.indexOf(';', i)
+      out = value.slice(i, next === -1 ? undefined : next).trim()
+      i = next
+    }
+    if (params.has(name)) {
+      throw new IngeniumBadRequestError(`Malformed multipart header: duplicate parameter "${name}"`)
+    }
+    params.set(name, out)
+  }
+  return params
+}
 
 /**
  * Extract the `boundary` parameter from a `Content-Type` header.
@@ -25,28 +87,20 @@ function extractBoundary(contentType: string | undefined): string {
     throw new IngeniumBadRequestError('Content-Type header missing')
   }
   // The mime type itself is case-insensitive.
-  const lower = contentType.toLowerCase()
-  if (!lower.startsWith('multipart/form-data')) {
+  const semi = contentType.indexOf(';')
+  const mime = (semi === -1 ? contentType : contentType.slice(0, semi)).trim().toLowerCase()
+  if (mime !== 'multipart/form-data') {
     throw new IngeniumBadRequestError('Content-Type is not multipart/form-data')
   }
-  // Walk parameters: split on `;` but only after the type. We don't bother with
-  // RFC 2231 continuations — boundaries are restricted to a 70-char ASCII subset.
-  const params = contentType.slice(contentType.indexOf(';') + 1).split(';')
-  for (const raw of params) {
-    const eq = raw.indexOf('=')
-    if (eq === -1) continue
-    const name = raw.slice(0, eq).trim().toLowerCase()
-    if (name !== 'boundary') continue
-    let value = raw.slice(eq + 1).trim()
-    if (value.startsWith('"') && value.endsWith('"')) {
-      value = value.slice(1, -1)
-    }
-    if (value.length === 0) {
-      throw new IngeniumBadRequestError('multipart boundary is empty')
-    }
-    return value
+  const boundary = parseHeaderParams(contentType).get('boundary')
+  if (boundary === undefined) throw new IngeniumBadRequestError('multipart boundary missing')
+  if (boundary.length === 0) throw new IngeniumBadRequestError('multipart boundary is empty')
+  if (boundary.length > MAX_BOUNDARY_LENGTH) {
+    throw new IngeniumBadRequestError(
+      `multipart boundary is longer than ${MAX_BOUNDARY_LENGTH} characters`,
+    )
   }
-  throw new IngeniumBadRequestError('multipart boundary missing')
+  return boundary
 }
 
 interface PartHeaders {
@@ -79,24 +133,14 @@ function parsePartHeaders(block: string): PartHeaders {
 
     if (headerName === 'content-disposition') {
       // form-data; name="x"; filename="y"
-      const params = headerValue.split(';')
-      // First token is the disposition (`form-data`); we only accept that.
-      const disposition = params[0]?.trim().toLowerCase()
+      const semi = headerValue.indexOf(';')
+      const disposition = (semi === -1 ? headerValue : headerValue.slice(0, semi)).trim().toLowerCase()
       if (disposition !== 'form-data') {
         throw new IngeniumBadRequestError('Malformed multipart body: unsupported Content-Disposition')
       }
-      for (let i = 1; i < params.length; i++) {
-        const p = params[i]!
-        const eq = p.indexOf('=')
-        if (eq === -1) continue
-        const k = p.slice(0, eq).trim().toLowerCase()
-        let v = p.slice(eq + 1).trim()
-        if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1)
-        // Decode common escapes (\" and \\) — RFC 7578 references RFC 2183.
-        v = v.replace(/\\(.)/g, '$1')
-        if (k === 'name') name = v
-        else if (k === 'filename') filename = v
-      }
+      const params = parseHeaderParams(headerValue)
+      name = params.get('name')
+      filename = params.get('filename')
     } else if (headerName === 'content-type') {
       contentType = headerValue
     }
@@ -166,6 +210,10 @@ export function parseMultipart(
   const maxFiles = opts.maxFiles ?? DEFAULT_MAX_FILES
   const maxFields = opts.maxFields ?? DEFAULT_MAX_FIELDS
   const allowed = opts.allowedMimePrefixes
+  assertByteLimit('maxFileSize', maxFileSize)
+  assertByteLimit('maxFieldSize', maxFieldSize)
+  assertByteLimit('maxFiles', maxFiles)
+  assertByteLimit('maxFields', maxFields)
 
   const boundary = extractBoundary(contentType)
   // Use null-prototype maps so an attacker-chosen part name (`__proto__`,
@@ -185,7 +233,17 @@ export function parseMultipart(
   // may not be at byte 0 (a "preamble" is permitted but must be ignored).
   const dashBoundary = Buffer.concat([DASH_DASH, Buffer.from(boundary)])
 
-  let cursor = buffer.indexOf(dashBoundary)
+  // A delimiter only counts at the start of a line, so the same characters in
+  // the middle of preamble text do not open a part.
+  const delimiter = Buffer.concat([CRLF, dashBoundary])
+
+  let cursor: number
+  if (buffer.subarray(0, dashBoundary.length).equals(dashBoundary)) {
+    cursor = 0
+  } else {
+    const afterPreamble = buffer.indexOf(delimiter)
+    cursor = afterPreamble === -1 ? -1 : afterPreamble + CRLF.length
+  }
   if (cursor === -1) {
     throw new IngeniumBadRequestError('Malformed multipart body: opening boundary not found')
   }
@@ -218,19 +276,21 @@ export function parseMultipart(
     if (headerEnd === -1) {
       throw new IngeniumBadRequestError('Malformed multipart body: missing header terminator')
     }
-    const headerBlock = buffer.slice(cursor, headerEnd).toString('utf8')
+    if (headerEnd - cursor > MAX_PART_HEADER_BYTES) {
+      throw new IngeniumBadRequestError('Malformed multipart body: part headers too large')
+    }
+    const headerBlock = buffer.subarray(cursor, headerEnd).toString('utf8')
     const headers = parsePartHeaders(headerBlock)
     cursor = headerEnd + DOUBLE_CRLF.length
 
     // Body bytes run until the next `\r\n--<boundary>`. Boundaries may appear
     // inside binary payloads so we MUST scan bytes, not strings.
-    const delimiter = Buffer.concat([CRLF, dashBoundary])
     const partEnd = buffer.indexOf(delimiter, cursor)
     if (partEnd === -1) {
       throw new IngeniumBadRequestError('Malformed multipart body: missing closing boundary')
     }
 
-    const partBody = buffer.slice(cursor, partEnd)
+    const partBody = buffer.subarray(cursor, partEnd)
 
     if (headers.filename !== undefined) {
       // File part — apply size + count + mime checks.

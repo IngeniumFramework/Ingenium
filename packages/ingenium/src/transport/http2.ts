@@ -4,26 +4,62 @@ import {
   constants as h2,
   type Http2SecureServer,
   type Http2Server,
+  type Http2Session,
+  type ServerHttp2Session,
   type ServerHttp2Stream,
   type IncomingHttpHeaders as Http2IncomingHeaders,
-  type Http2ServerRequest,
-  type Http2ServerResponse,
 } from 'node:http2'
-import type { Socket } from 'node:net'
-import type { TLSSocket } from 'node:tls'
-import type { IncomingHttpHeaders } from 'node:http'
-import type { HttpMethod } from '../router/types.ts'
-import type {
-  CloseOptions,
-  ListeningServer,
-  Transport,
-  TransportHooks,
-} from './types.ts'
-import { populateFromH2, rejectH2IfContentLengthTooBig, writeH2Response } from './http2-helpers.ts'
-import { createByteLimit } from '../body/limit.ts'
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http'
+import type { ListeningServer, Transport, TransportHooks } from './types.ts'
+import {
+  populateFromH2,
+  rejectH2IfContentLengthTooBig,
+  rememberPeer,
+  sendH2InternalError,
+  writeH2Response,
+} from './http2-helpers.ts'
+import { bindServer, releaseKeepAlive } from './bind.ts'
+import { createNodeListeners } from './node-http.ts'
+import { resolveDuration, resolveStallTimeout } from './stall.ts'
+import { ignoreError, resolveMaxRequestBytes } from '../body/limit.ts'
+import { describeError, warnSafely } from '../util/warn.ts'
+
+/**
+ * Resource limits for the HTTP/2 adapters.
+ *
+ * `node:http` protects against slow and stalled clients by default; `node:http2`
+ * does not. Out of the box it allows 2^32-1 concurrent streams per connection
+ * and never times out an idle session or an unfinished request, so one client
+ * could start unlimited handlers or hold connections open for free.
+ */
+export interface Http2LimitOptions {
+  /**
+   * Concurrent requests one connection may have open. Default 100, the minimum
+   * RFC 9113 recommends and what nginx and Apache use.
+   */
+  maxConcurrentStreams?: number
+  /**
+   * Close a connection that has no open requests after this long without
+   * traffic (ms). Default 120_000. `0` disables. Connections with a request in
+   * progress, including event streams, are never closed by this.
+   */
+  sessionIdleTimeoutMs?: number
+  /**
+   * Time a client may take to finish sending a request body (ms). Default
+   * 300_000, matching `node:http`'s `requestTimeout`. `0` disables.
+   */
+  requestTimeoutMs?: number
+  /**
+   * Reset a stream whose client has stopped reading the response for this long
+   * (ms). Default 120_000. `0` disables. Only counts while data is waiting to be
+   * sent, so slow handlers and quiet event streams are unaffected. A slow client
+   * is fine as long as it takes 64 KB per timeout.
+   */
+  responseStallTimeoutMs?: number
+}
 
 /** TLS options accepted by the h2 (secure) adapter. */
-export interface Http2AdapterOptions {
+export interface Http2AdapterOptions extends Http2LimitOptions {
   /** TLS certificate (PEM). */
   cert: Buffer | string
   /** TLS private key (PEM). */
@@ -36,6 +72,28 @@ export interface Http2AdapterOptions {
   allowHttp1?: boolean
 }
 
+interface ResolvedLimits {
+  maxConcurrentStreams: number
+  sessionIdleTimeoutMs: number
+  requestTimeoutMs: number
+  responseStallTimeoutMs: number
+}
+
+function resolveLimits(options: Http2LimitOptions): ResolvedLimits {
+  const maxConcurrentStreams = options.maxConcurrentStreams ?? 100
+  if (!Number.isInteger(maxConcurrentStreams) || maxConcurrentStreams < 1 || maxConcurrentStreams > 2 ** 32 - 1) {
+    throw new RangeError(
+      `ingenium: maxConcurrentStreams must be a positive integer, got ${String(maxConcurrentStreams)}`,
+    )
+  }
+  return {
+    maxConcurrentStreams,
+    sessionIdleTimeoutMs: resolveDuration('sessionIdleTimeoutMs', options.sessionIdleTimeoutMs ?? 120_000),
+    requestTimeoutMs: resolveDuration('requestTimeoutMs', options.requestTimeoutMs ?? 300_000),
+    responseStallTimeoutMs: resolveStallTimeout(options.responseStallTimeoutMs),
+  }
+}
+
 /**
  * HTTP/2-over-TLS (`h2`) transport. Uses Node's built-in `http2.createSecureServer`.
  * Browsers REQUIRE TLS for HTTP/2 — there is no cleartext HTTP/2 negotiation
@@ -43,12 +101,15 @@ export interface Http2AdapterOptions {
  *
  * Per-request: on `'stream'`, populates a pooled `IngeniumContext` from pseudo-headers,
  * awaits dispatch, then writes the response via `stream.respond()` + `stream.end()`
- * (or pipes for `Readable` bodies).
+ * (or pumps `Readable` bodies).
  */
 export class Http2Adapter implements Transport {
   private hooks: TransportHooks | null = null
+  private readonly limits: ResolvedLimits
 
-  constructor(private readonly options: Http2AdapterOptions) {}
+  constructor(private readonly options: Http2AdapterOptions) {
+    this.limits = resolveLimits(options)
+  }
 
   attach(hooks: TransportHooks): void {
     this.hooks = hooks
@@ -57,34 +118,36 @@ export class Http2Adapter implements Transport {
   async listen(port: number, host = '127.0.0.1'): Promise<ListeningServer> {
     if (!this.hooks) throw new Error('Http2Adapter.listen() called before attach()')
     const hooks = this.hooks
+    const allowHttp1 = this.options.allowHttp1 === true
 
     const server: Http2SecureServer = createH2Server({
       cert: this.options.cert,
       key: this.options.key,
-      allowHTTP1: this.options.allowHttp1 === true,
+      allowHTTP1: allowHttp1,
+      settings: { maxConcurrentStreams: this.limits.maxConcurrentStreams },
     })
 
-    server.on('stream', (stream, headers) => {
-      handleStream(stream, headers, hooks).catch((err) => emergencyAbort(stream, err))
-    })
-
-    if (this.options.allowHttp1 === true) {
-      // ALPN fallback: HTTP/1.1 clients land here, NOT on `'stream'`.
-      server.on('request', (req, res) => {
-        handleHttp1Fallback(req, res, hooks).catch((err) => {
-          if (!res.headersSent) {
-            res.statusCode = 500
-            res.setHeader('content-type', 'application/json; charset=utf-8')
-            res.end(JSON.stringify({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }))
-          } else {
-            res.end()
-          }
-          process.emitWarning(`ingenium(h2/http1): dispatch leaked: ${(err as Error).message ?? String(err)}`)
-        })
-      })
+    if (allowHttp1) {
+      const { onRequest, onCheckContinue } = createNodeListeners(
+        hooks,
+        this.limits.responseStallTimeoutMs,
+      )
+      // Node declares the compat request/response types here, but HTTP/1.1
+      // connections get the real `http.IncomingMessage` and `ServerResponse`.
+      const asHttp1 =
+        (listener: (req: IncomingMessage, res: ServerResponse) => void) =>
+        (req: unknown, res: unknown): void =>
+          listener(req as IncomingMessage, res as ServerResponse)
+      server.on('request', asHttp1(onRequest))
+      server.on('checkContinue', asHttp1(onCheckContinue))
+      // Adding a 'request' listener makes Node install its own 'stream' listener
+      // that re-emits every HTTP/2 stream as a 'request'. Together with the
+      // listener below that ran each HTTP/2 request through the app twice, so
+      // every POST was processed twice.
+      server.removeAllListeners('stream')
     }
 
-    return startServer(server, port, host)
+    return serveHttp2(server, hooks, this.limits, port, host, allowHttp1)
   }
 }
 
@@ -98,10 +161,10 @@ export class Http2Adapter implements Transport {
  */
 export class Http2cAdapter implements Transport {
   private hooks: TransportHooks | null = null
+  private readonly limits: ResolvedLimits
 
-  // eslint-disable-next-line @typescript-eslint/no-empty-object-type
-  constructor(_options: {} = {}) {
-    // Reserved for future tuning knobs (settings frame, max concurrent streams, …).
+  constructor(options: Http2LimitOptions = {}) {
+    this.limits = resolveLimits(options)
   }
 
   attach(hooks: TransportHooks): void {
@@ -110,206 +173,138 @@ export class Http2cAdapter implements Transport {
 
   async listen(port: number, host = '127.0.0.1'): Promise<ListeningServer> {
     if (!this.hooks) throw new Error('Http2cAdapter.listen() called before attach()')
-    const hooks = this.hooks
-
-    const server: Http2Server = createH2cServer()
-
-    server.on('stream', (stream, headers) => {
-      handleStream(stream, headers, hooks).catch((err) => emergencyAbort(stream, err))
+    const server: Http2Server = createH2cServer({
+      settings: { maxConcurrentStreams: this.limits.maxConcurrentStreams },
     })
-
-    return startServer(server, port, host)
+    return serveHttp2(server, this.hooks, this.limits, port, host)
   }
 }
 
+/**
+ * Response data one connection may have waiting before new requests on it are
+ * refused. The value of Node's own `maxSessionMemory`, which does not see data
+ * that `createStreamWriter` has not handed over yet. Without it, 100 requests for
+ * a large response on a connection that reads nothing pin 100 copies of it.
+ */
+const MAX_QUEUED_PER_SESSION = 10 * 1024 * 1024
+
 // ───── shared internals ─────────────────────────────────────────────────────
+
+/** Wire the framework and the resource limits to a server, then bind it. */
+function serveHttp2(
+  server: Http2Server | Http2SecureServer,
+  hooks: TransportHooks,
+  limits: ResolvedLimits,
+  port: number,
+  host: string,
+  http1Fallback = false,
+): Promise<ListeningServer> {
+  const maxBytes = resolveMaxRequestBytes(hooks.maxRequestBytes)
+
+  // Annotated listener types: the two server classes have separate `on()`
+  // overload sets, which TypeScript cannot call through their union.
+  const onStream = (stream: ServerHttp2Stream, headers: Http2IncomingHeaders): void => {
+    let queued = 0
+    const session = stream.session
+    // At most `maxConcurrentStreams` entries.
+    if (session) for (const other of sessions.get(session) ?? []) queued += other.writableLength
+    if (queued > MAX_QUEUED_PER_SESSION) {
+      stream.on('error', ignoreError)
+      stream.close(h2.NGHTTP2_ENHANCE_YOUR_CALM)
+      return
+    }
+    handleStream(stream, headers, hooks, maxBytes, limits).catch((err: unknown) => {
+      // Last-resort safety net: a response that could not be written.
+      sendH2InternalError(stream, limits.responseStallTimeoutMs)
+      warnSafely(`ingenium(h2): could not write response: ${describeError(err)}`)
+    })
+  }
+
+  // Open streams are tracked here because the session does not expose them.
+  const sessions = new Map<Http2Session, Set<ServerHttp2Stream>>()
+  const onSession = (session: ServerHttp2Session): void => {
+    rememberPeer(session)
+    const open = new Set<ServerHttp2Stream>()
+    sessions.set(session, open)
+    session.on('stream', (stream: ServerHttp2Stream) => {
+      open.add(stream)
+      stream.once('close', () => {
+        open.delete(stream)
+        // The timer runs out once. If that happened while a slow request was
+        // open, it has to be armed again or the connection never expires.
+        if (open.size === 0 && limits.sessionIdleTimeoutMs > 0 && !session.destroyed) {
+          session.setTimeout(limits.sessionIdleTimeoutMs)
+        }
+      })
+    })
+    session.once('close', () => sessions.delete(session))
+    if (limits.sessionIdleTimeoutMs > 0) {
+      session.setTimeout(limits.sessionIdleTimeoutMs)
+      // Not passed to `setTimeout()`: that registers it for one expiry only.
+      session.on('timeout', () => {
+        // Quiet with a request in progress means a slow handler or an event
+        // stream, which is not idle.
+        if (open.size === 0 && !session.destroyed) session.destroy()
+      })
+    }
+  }
+
+  const emitter = server as unknown as NodeJS.EventEmitter
+  emitter.on('stream', onStream)
+  emitter.on('session', onSession)
+
+  return bindServer(server, port, host, () => {
+    if (http1Fallback) releaseKeepAlive(server as unknown as HttpServer)
+    // GOAWAY: finish the requests in progress, accept no new ones. Before Node
+    // 24 `server.close()` does not do this, and an idle but connected client
+    // kept shutdown waiting until the force-close deadline.
+    for (const session of sessions.keys()) if (!session.closed) session.close()
+  })
+}
 
 async function handleStream(
   stream: ServerHttp2Stream,
   headers: Http2IncomingHeaders,
   hooks: TransportHooks,
+  maxBytes: number,
+  { requestTimeoutMs, responseStallTimeoutMs }: ResolvedLimits,
 ): Promise<void> {
-  // Normalize the optional hook field — older fixtures may not set it.
-  const maxBytes = hooks.maxRequestBytes ?? Number.POSITIVE_INFINITY
-  // Reject oversized Content-Length BEFORE we acquire a context — the request
-  // is dead on arrival. Chunked / unknown-length bodies fall through to the
-  // byte-limit Transform installed by `populateFromH2`.
-  if (rejectH2IfContentLengthTooBig(stream, headers, maxBytes)) return
+  // A client can reset its stream with any error code at any time, and Node
+  // reports that as an 'error' on the stream. With no listener, one RST_STREAM
+  // frame takes the whole process down. Cleanup hangs off 'close'.
+  stream.on('error', ignoreError)
+
+  // Reject oversized Content-Length BEFORE we acquire a context: the request
+  // is dead on arrival. Unknown-length bodies are capped as they are read.
+  if (rejectH2IfContentLengthTooBig(stream, headers, maxBytes, responseStallTimeoutMs)) return
+
+  if (!stream.endAfterHeaders) {
+    if (requestTimeoutMs > 0) {
+      const timer = setTimeout(() => {
+        // A fully received body that the handler has not read yet is the
+        // handler being slow, not the client.
+        if (stream.destroyed || stream.state.state === h2.NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE) return
+        stream.destroy(new Error('request timed out'))
+      }, requestTimeoutMs)
+      timer.unref()
+      const disarm = (): void => clearTimeout(timer)
+      stream.once('end', disarm)
+      stream.once('close', disarm)
+    }
+    // Only Node's compat layer, which we bypass, answers this for us.
+    if (headers['expect'] === '100-continue' && !stream.destroyed) {
+      stream.additionalHeaders({ ':status': 100 })
+    }
+  }
 
   const ctx = hooks.acquire()
   try {
     populateFromH2(ctx, stream, headers, maxBytes)
     await hooks.dispatch(ctx)
-    writeH2Response(ctx, stream)
+    writeH2Response(ctx, stream, responseStallTimeoutMs)
   } finally {
     hooks.release(ctx)
   }
-}
-
-/**
- * HTTP/1.1 fallback path used when `allowHttp1` is set on `Http2Adapter`.
- * Mirrors `NodeAdapter.populateContext` + `writeResponse`. We can't reuse
- * `node.ts` directly because the framework should not import from a sibling
- * adapter, and `Http2ServerRequest`/`Response` are subclasses of the http
- * primitives but with the same surface — so we duplicate the small populate +
- * write loop here.
- */
-async function handleHttp1Fallback(
-  req: Http2ServerRequest,
-  res: Http2ServerResponse,
-  hooks: TransportHooks,
-): Promise<void> {
-  // Same Content-Length pre-check as the pure-h1 NodeAdapter path.
-  const maxBytes = hooks.maxRequestBytes ?? Number.POSITIVE_INFINITY
-  if (Number.isFinite(maxBytes)) {
-    const raw = req.headers['content-length']
-    if (typeof raw === 'string' && raw.length > 0) {
-      const n = Number(raw)
-      if (Number.isFinite(n) && n > maxBytes) {
-        res.statusCode = 413
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.setHeader('connection', 'close')
-        res.end(
-          JSON.stringify({
-            error: `Request body exceeded ${maxBytes} bytes`,
-            code: 'PAYLOAD_TOO_LARGE',
-          }),
-        )
-        return
-      }
-    }
-  }
-
-  const ctx = hooks.acquire()
-  try {
-    ctx.method = (req.method ?? 'GET') as HttpMethod
-    const url = req.url ?? '/'
-    ctx.url = url
-    const qIdx = url.indexOf('?')
-    if (qIdx >= 0) {
-      ctx.path = url.slice(0, qIdx)
-      ctx.rawQuery = url.slice(qIdx + 1)
-    } else {
-      ctx.path = url
-      ctx.rawQuery = ''
-    }
-    ctx.headers = req.headers as unknown as IncomingHttpHeaders
-
-    const cl = req.headers['content-length']
-    const contentLength = typeof cl === 'string' ? Number(cl) : undefined
-    const ct = typeof req.headers['content-type'] === 'string' ? (req.headers['content-type'] as string) : undefined
-    const source = Number.isFinite(maxBytes) ? req.pipe(createByteLimit(maxBytes)) : req
-    ctx.body._attach(source, ct, Number.isFinite(contentLength) ? contentLength : undefined)
-
-    await hooks.dispatch(ctx)
-
-    res.statusCode = ctx._statusCode
-    for (const name in ctx._headers) {
-      const value = ctx._headers[name]
-      if (value !== undefined) res.setHeader(name, value)
-    }
-    const body = ctx._body
-    switch (body.kind) {
-      case 'none':
-        res.end()
-        break
-      case 'string':
-        if (!res.hasHeader('content-length')) {
-          res.setHeader('content-length', Buffer.byteLength(body.data))
-        }
-        res.end(body.data)
-        break
-      case 'buffer':
-        if (!res.hasHeader('content-length')) {
-          res.setHeader('content-length', body.data.length)
-        }
-        res.end(body.data)
-        break
-      case 'stream':
-        body.data.pipe(res)
-        break
-    }
-  } finally {
-    hooks.release(ctx)
-  }
-}
-
-function emergencyAbort(stream: ServerHttp2Stream, err: unknown): void {
-  // Last-resort safety net — the dispatch loop should have caught everything.
-  if (!stream.headersSent && !stream.destroyed) {
-    try {
-      stream.respond(
-        { [h2.HTTP2_HEADER_STATUS]: 500, 'content-type': 'application/json; charset=utf-8' },
-      )
-      stream.end(JSON.stringify({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }))
-    } catch {
-      // fall through to destroy
-    }
-  }
-  if (!stream.destroyed) {
-    try {
-      stream.close(h2.NGHTTP2_INTERNAL_ERROR)
-    } catch {
-      stream.destroy()
-    }
-  }
-  process.emitWarning(`ingenium(h2): dispatch leaked: ${(err as Error).message ?? String(err)}`)
-}
-
-/**
- * Bind the underlying server and return a {@link ListeningServer} handle.
- * Same socket-tracking pattern as `NodeAdapter` so `close({ gracefulTimeoutMs })`
- * can force-kill idle connections.
- */
-function startServer(
-  server: Http2Server | Http2SecureServer,
-  port: number,
-  host: string,
-): Promise<ListeningServer> {
-  const sockets = new Set<Socket | TLSSocket>()
-  server.on('connection', (socket: Socket) => {
-    sockets.add(socket)
-    socket.on('close', () => sockets.delete(socket))
-  })
-  server.on('secureConnection', (socket: TLSSocket) => {
-    sockets.add(socket)
-    socket.on('close', () => sockets.delete(socket))
-  })
-
-  return new Promise<ListeningServer>((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(port, host, () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        reject(new Error('Failed to determine bound address'))
-        return
-      }
-      resolve({
-        port: addr.port,
-        host: addr.address,
-        close: (opts?: CloseOptions): Promise<void> =>
-          new Promise<void>((res, rej) => {
-            let settled = false
-            let timer: NodeJS.Timeout | null = null
-
-            server.close((err) => {
-              if (timer) clearTimeout(timer)
-              if (settled) return
-              settled = true
-              err ? rej(err) : res()
-            })
-
-            const timeoutMs = opts?.gracefulTimeoutMs
-            if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
-              timer = setTimeout(() => {
-                for (const socket of sockets) socket.destroy()
-              }, Math.max(0, timeoutMs))
-              if (typeof timer.unref === 'function') timer.unref()
-            }
-          }),
-      })
-    })
-  })
 }
 
 // Re-export types for downstream consumers who need to type adapter options.

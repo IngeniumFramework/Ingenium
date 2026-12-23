@@ -113,13 +113,15 @@ describe('IngeniumBody', () => {
     expect(() => body.stream()).toThrow(IngeniumBadRequestError)
   })
 
-  it('stream() returns the underlying Readable on first call', () => {
+  it('stream() hands out the body on the first call only', async () => {
     const body = new IngeniumBody()
     const src = Readable.from([Buffer.from('x')])
     attach(body, src)
-    expect(body.stream()).toBe(src)
+    const stream = body.stream()
     // second call should now throw
     expect(() => body.stream()).toThrow(IngeniumBadRequestError)
+    // Not `src` itself: the raw request does not report an aborted upload.
+    expect(Buffer.concat(await stream.toArray()).toString()).toBe('x')
   })
 
   it('buffer() returns empty Buffer when no source attached', async () => {

@@ -12,6 +12,9 @@ import type { Socket } from 'node:net'
 import { IngeniumContext } from '../context/context.ts'
 import type { HttpMethod } from '../router/types.ts'
 import type { TrustProxy } from '../proxy/trust.ts'
+import { ignoreError } from '../body/limit.ts'
+import { applyRequestTarget, UNKNOWN_PEER } from '../transport/request-target.ts'
+import { describeError, warnSafely } from '../util/warn.ts'
 import type {
   WebSocketHandler,
   WebSocketHandlerOptions,
@@ -38,6 +41,13 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000
 export interface WsRegistrarOptions {
   /** Carried in from the app so `ctx.ip` inside a WS handler honors trust-proxy. */
   trustProxy?: TrustProxy
+  /** Carried in from the app so signed cookies can be verified inside a WS handler. */
+  cookieSecrets?: readonly string[]
+  /**
+   * @internal Runs on every handler context before the handler does. Lets the
+   * app stamp what `handle()` stamps on HTTP contexts (queues, app reference).
+   */
+  prepareContext?: (ctx: IngeniumContext) => void
   /** Upgrade-handshake deadline in ms. Default 10_000. `0` disables. */
   handshakeTimeoutMs?: number
 }
@@ -63,6 +73,7 @@ export async function peerHasWs(): Promise<boolean> {
  */
 export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRegistrar {
   const trustProxy = options.trustProxy ?? false
+  const cookieSecrets = options.cookieSecrets ?? []
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
   const routes: Map<string, WsRoute> = new Map()
   let attachedServer: HttpServer | null = null
@@ -75,26 +86,31 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
   // Single shared upgrade listener — installed exactly once.
   let upgradeListener: ((req: IncomingMessage, socket: Socket, head: Buffer) => void) | null = null
 
-  function add(path: string, handler: WebSocketHandler, options: WebSocketHandlerOptions = {}): void {
+  function add(path: string, handler: WebSocketHandler, routeOptions: WebSocketHandlerOptions = {}): void {
     if (routes.has(path)) {
       throw new Error(`ingenium.ws: path "${path}" already has a WebSocket handler`)
+    }
+    // `ws` compares message sizes against this, so NaN would mean "no limit".
+    const { maxPayload } = routeOptions
+    if (maxPayload !== undefined && (typeof maxPayload !== 'number' || !(maxPayload >= 0))) {
+      throw new RangeError(
+        `ingenium.ws: maxPayload must be a non-negative number, got ${String(maxPayload)}`,
+      )
     }
     // WS handlers run OUTSIDE the middleware pipeline, so a route with no
     // `origin` policy is open to Cross-Site WebSocket Hijacking — a browser
     // attaches the victim's cookies to a cross-origin upgrade. Nudge the
     // developer to opt into an Origin check (or authenticate explicitly).
-    if (IS_DEV && options.origin === undefined) {
-      try {
-        process.emitWarning(
-          `ingenium.ws: WebSocket route "${path}" registered without an \`origin\` option. ` +
-            'WS handlers run outside the middleware pipeline and the browser sends the ' +
-            "user's cookies on cross-origin upgrades — restrict the Origin (e.g. " +
-            '`{ origin: true }` for same-origin) or authenticate inside the handler to ' +
-            'prevent Cross-Site WebSocket Hijacking (CSWSH).',
-        )
-      } catch { /* worker runtimes can throw on emitWarning */ }
+    if (IS_DEV && routeOptions.origin === undefined) {
+      warnSafely(
+        `ingenium.ws: WebSocket route "${path}" registered without an \`origin\` option. ` +
+          'WS handlers run outside the middleware pipeline and the browser sends the ' +
+          "user's cookies on cross-origin upgrades: restrict the Origin (e.g. " +
+          '`{ origin: true }` for same-origin) or authenticate inside the handler to ' +
+          'prevent Cross-Site WebSocket Hijacking (CSWSH).',
+      )
     }
-    routes.set(path, { path, handler, options })
+    routes.set(path, { path, handler, options: routeOptions })
   }
 
   function attach(httpServer: HttpServer): void {
@@ -105,6 +121,11 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
     attachedServer = httpServer
 
     upgradeListener = (req, socket, head) => {
+      // Once 'upgrade' fires Node has let go of the socket, including its error
+      // handler. Until `ws` takes over, a client that resets the connection
+      // would raise an unhandled 'error' and crash the process.
+      socket.on('error', ignoreError)
+
       // Slowloris defense: a client can open the TCP socket and stall the
       // handshake (including across the lazy `import('ws')` below), pinning the
       // FD indefinitely. We use an ABSOLUTE deadline, not `socket.setTimeout`
@@ -112,9 +133,12 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
       // handshake must complete within `handshakeTimeoutMs` of the upgrade
       // arriving, full stop. Cleared the instant the handshake completes, and
       // on socket teardown so the timer can't outlive the socket.
+      let onDeadline = (): void => {
+        socket.destroy()
+      }
       let handshakeTimer: ReturnType<typeof setTimeout> | null = null
       if (handshakeTimeoutMs > 0) {
-        handshakeTimer = setTimeout(() => socket.destroy(), handshakeTimeoutMs)
+        handshakeTimer = setTimeout(() => onDeadline(), handshakeTimeoutMs)
         // Don't keep the event loop alive solely for this guard.
         if (typeof handshakeTimer.unref === 'function') handshakeTimer.unref()
         socket.once('close', () => {
@@ -128,119 +152,179 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
         }
       }
 
-      // Parse the path from the upgrade request URL. We only look at the
-      // pathname — query strings are exposed via `ctx.rawQuery` for handlers
-      // that care.
-      const url = req.url ?? '/'
-      const qIdx = url.indexOf('?')
-      const path = qIdx >= 0 ? url.slice(0, qIdx) : url
-
-      const route = routes.get(path)
+      const ctx = buildMinimalContext(req, trustProxy, cookieSecrets)
+      options.prepareContext?.(ctx)
+      const route = routes.get(ctx.path)
       if (!route) {
-        // No handler for this path — close the socket cleanly. The
-        // 404-equivalent for WebSockets is just refusing the upgrade.
-        socket.destroy()
+        // Another integration (socket.io via `app.upgradeWith()`) may own this
+        // path. Its listener sees the same event, so refusing here would break
+        // it. If nobody has answered by the deadline, close the socket.
+        if (httpServer.listenerCount('upgrade') > 1) {
+          const writtenBefore = socket.bytesWritten
+          onDeadline = () => {
+            if (socket.bytesWritten === writtenBefore) socket.destroy()
+          }
+          return
+        }
+        refuseUpgrade(socket, 404, 'Not Found')
         return
       }
 
-      // CSWSH defense: enforce the Origin policy BEFORE `handleUpgrade`, so a
-      // rejected cross-origin request never completes the handshake. We reply
-      // with a real `403` handshake response (not a bare destroy) so the
-      // browser surfaces the rejection rather than a generic socket error.
-      if (route.options.origin !== undefined) {
-        const origin = req.headers.origin
-        if (!isOriginAllowed(route.options.origin, origin, req)) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
-          socket.destroy()
-          return
-        }
-      }
-
-      // Lazy-load `ws`. On the first upgrade, dynamically import. If `ws`
-      // isn't installed, give a clear actionable error and tear the socket
-      // down — apps that wired `app.ws(...)` without installing the peer
-      // dep should learn about it the moment a client tries to connect.
-      void (async () => {
-        try {
-          if (wsModule === null) wsModule = await import('ws')
-        } catch (err) {
-          process.emitWarning(
-            'ingenium: app.ws() was called but the `ws` package is not installed. ' +
-              'Install it with `npm install ws` (and `@types/ws` for TypeScript).',
-          )
-          socket.destroy()
-          return
-        }
-
-        let wss = wssByPath.get(route.path) as
-          | InstanceType<typeof import('ws').WebSocketServer>
-          | undefined
-        if (!wss) {
-          wss = new wsModule.WebSocketServer({
-            noServer: true,
-            // `ws` defaults maxPayload to 100 MiB/frame when undefined — a
-            // single hostile peer can pin that much memory per message. Cap at
-            // a conservative 1 MiB unless the route explicitly opts into more.
-            maxPayload: route.options.maxPayload ?? 1024 * 1024,
-            perMessageDeflate: route.options.perMessageDeflate ?? false,
-          })
-          wssByPath.set(route.path, wss)
-        }
-
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          // Handshake is done — disarm the deadline so a long-lived connection
-          // isn't torn down mid-session. (The handler owns liveness from here.)
-          clearHandshakeTimer()
-          const ctx = buildMinimalContext(req, path, trustProxy)
-          try {
-            const ret = route.handler(ws, ctx)
-            if (ret && typeof (ret as Promise<unknown>).then === 'function') {
-              ;(ret as Promise<unknown>).catch((err) => {
-                process.emitWarning(
-                  `ingenium.ws: handler for ${path} rejected: ${(err as Error)?.message ?? String(err)}`,
-                )
-                try { ws.close(1011, 'handler error') } catch { /* socket may already be dead */ }
-              })
-            }
-          } catch (err) {
-            process.emitWarning(
-              `ingenium.ws: handler for ${path} threw: ${(err as Error)?.message ?? String(err)}`,
-            )
-            try { ws.close(1011, 'handler error') } catch { /* ignore */ }
-          }
-        })
-      })()
+      void acceptUpgrade(route, req, socket, head, ctx, clearHandshakeTimer).catch((err: unknown) => {
+        warnSafely(`ingenium.ws: upgrade for ${route.path} failed: ${describeError(err)}`)
+        socket.destroy()
+      })
     }
 
     httpServer.on('upgrade', upgradeListener)
   }
 
-  async function close(): Promise<void> {
-    // Detach the upgrade listener so a re-listen on the same server doesn't
-    // double-up handlers.
-    if (attachedServer && upgradeListener) {
-      attachedServer.off('upgrade', upgradeListener)
-    }
-    upgradeListener = null
-    attachedServer = null
+  async function acceptUpgrade(
+    route: WsRoute,
+    req: IncomingMessage,
+    socket: Socket,
+    head: Buffer,
+    ctx: IngeniumContext,
+    onHandshakeDone: () => void,
+  ): Promise<void> {
+    const server = attachedServer
 
-    // Close every per-path WebSocketServer. `ws.WebSocketServer.close(cb)`
-    // fires once all clients have disconnected; we await each in parallel.
-    const closes: Promise<void>[] = []
-    for (const wss of wssByPath.values()) {
-      const server = wss as InstanceType<typeof import('ws').WebSocketServer>
-      // Forcibly terminate any still-open clients so close() resolves
-      // promptly during test teardown.
-      for (const client of server.clients) {
-        try { client.terminate() } catch { /* ignore */ }
-      }
-      closes.push(new Promise<void>((resolve) => server.close(() => resolve())))
+    // CSWSH defense: enforce the Origin policy BEFORE `handleUpgrade`, so a
+    // rejected cross-origin request never completes the handshake. We reply
+    // with a real `403` handshake response (not a bare destroy) so the
+    // browser surfaces the rejection rather than a generic socket error.
+    if (
+      route.options.origin !== undefined &&
+      !(await isOriginAllowed(route.options.origin, req.headers.origin, req, route.path))
+    ) {
+      refuseUpgrade(socket, 403, 'Forbidden')
+      return
     }
-    wssByPath.clear()
-    await Promise.all(closes)
+
+    // Lazy-load `ws`. On the first upgrade, dynamically import. If `ws`
+    // isn't installed, give a clear actionable error and tear the socket
+    // down: apps that wired `app.ws(...)` without installing the peer
+    // dep should learn about it the moment a client tries to connect.
+    if (wsModule === null) {
+      try {
+        wsModule = await import('ws')
+      } catch {
+        warnSafely(
+          'ingenium: app.ws() was called but the `ws` package is not installed. ' +
+            'Install it with `npm install ws` (and `@types/ws` for TypeScript).',
+        )
+        socket.destroy()
+        return
+      }
+    }
+
+    // The client may have left, or the server may have been closed, while we
+    // were waiting. Completing the handshake after close() would leave a socket
+    // open that nothing tracks any more.
+    if (socket.destroyed) return
+    if (server === null || attachedServer !== server) {
+      refuseUpgrade(socket, 503, 'Service Unavailable')
+      return
+    }
+
+    let wss = wssByPath.get(route.path) as
+      | InstanceType<typeof import('ws').WebSocketServer>
+      | undefined
+    if (!wss) {
+      wss = new wsModule.WebSocketServer({
+        noServer: true,
+        // `ws` defaults maxPayload to 100 MiB/frame when undefined: a
+        // single hostile peer can pin that much memory per message. Cap at
+        // a conservative 1 MiB unless the route explicitly opts into more.
+        maxPayload: route.options.maxPayload ?? 1024 * 1024,
+        perMessageDeflate: route.options.perMessageDeflate ?? false,
+      })
+      wssByPath.set(route.path, wss)
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      // Handshake is done: disarm the deadline so a long-lived connection
+      // isn't torn down mid-session. (The handler owns liveness from here.)
+      onHandshakeDone()
+      // `ws` reports malformed frames, oversized messages and resets as an
+      // 'error' on the socket, all of them under the client's control. Without
+      // this listener a handler that forgot its own lets any client crash the
+      // process with a few bytes. `ws` closes the connection by itself, and a
+      // handler's own 'error' listener still fires.
+      ws.on('error', ignoreError)
+      const fail = (what: string, err: unknown): void => {
+        warnSafely(`ingenium.ws: handler for ${route.path} ${what}: ${describeError(err)}`)
+        try { ws.close(1011, 'handler error') } catch { /* socket may already be dead */ }
+      }
+      try {
+        const ret = route.handler(ws, ctx)
+        if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+          ;(ret as Promise<unknown>).then(undefined, (err: unknown) => fail('rejected', err))
+        }
+      } catch (err) {
+        fail('threw', err)
+      }
+    })
   }
 
-  return { add, attach, close }
+  function detach(httpServer: HttpServer): void {
+    if (attachedServer !== httpServer) return
+    // Detach the upgrade listener so a re-listen on the same server doesn't
+    // double-up handlers.
+    if (upgradeListener) httpServer.off('upgrade', upgradeListener)
+    upgradeListener = null
+    attachedServer = null
+  }
+
+  async function close(opts?: { gracefulTimeoutMs?: number }): Promise<void> {
+    if (attachedServer) detach(attachedServer)
+
+    const servers = [...wssByPath.values()] as InstanceType<typeof import('ws').WebSocketServer>[]
+    wssByPath.clear()
+    const terminateAll = (): void => {
+      for (const server of servers) {
+        for (const client of server.clients) {
+          try { client.terminate() } catch { /* ignore */ }
+        }
+      }
+    }
+
+    // `ws.WebSocketServer.close(cb)` fires once all clients have disconnected;
+    // we await each in parallel.
+    const closed = Promise.all(
+      servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+    )
+
+    const timeoutMs = opts?.gracefulTimeoutMs
+    if (typeof timeoutMs !== 'number' || !(timeoutMs > 0)) {
+      terminateAll()
+      await closed
+      return
+    }
+    // 1001 "going away" lets clients tell a deploy from a network failure and
+    // reconnect accordingly; terminating looks like a crash (code 1006).
+    for (const server of servers) {
+      for (const client of server.clients) {
+        try { client.close(1001, 'server shutting down') } catch { /* ignore */ }
+      }
+    }
+    const timer = setTimeout(terminateAll, Math.min(timeoutMs, 2 ** 31 - 1))
+    await closed
+    clearTimeout(timer)
+  }
+
+  return { add, attach, detach, close }
+}
+
+/** Reject an upgrade with a real HTTP response, then drop the connection. */
+function refuseUpgrade(socket: Socket, status: number, reason: string): void {
+  if (socket.destroyed) return
+  // `end` with a callback, not `write` followed by `destroy`: destroying right
+  // away can discard the response before it is flushed.
+  socket.end(
+    `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    () => socket.destroy(),
+  )
 }
 
 /**
@@ -254,12 +338,22 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
  * browser-facing sockets are the threat model here; trusted backend clients
  * should use an explicit allowlist or a custom verifier instead.
  */
-function isOriginAllowed(
+async function isOriginAllowed(
   policy: WebSocketOriginOption,
   origin: string | undefined,
   req: IncomingMessage,
-): boolean {
-  if (typeof policy === 'function') return policy(origin, req)
+  path: string,
+): Promise<boolean> {
+  if (typeof policy === 'function') {
+    try {
+      // Exactly `true`, after awaiting. An async verifier returns a Promise,
+      // which is truthy, so a plain truthiness check let every origin in.
+      return (await policy(origin, req)) === true
+    } catch (err) {
+      warnSafely(`ingenium.ws: origin verifier for ${path} failed: ${describeError(err)}`)
+      return false
+    }
+  }
 
   if (policy === false) return true // explicitly disabled — allow all
   if (policy === true) {
@@ -270,7 +364,8 @@ function isOriginAllowed(
     } catch {
       return false // malformed Origin header
     }
-    return originHost === req.headers.host
+    // Host names are case-insensitive; `URL` already lowercased the origin's.
+    return originHost === req.headers.host?.toLowerCase()
   }
 
   // string | string[] — exact allowlist match against the raw Origin header.
@@ -285,21 +380,21 @@ function isOriginAllowed(
  */
 function buildMinimalContext(
   req: IncomingMessage,
-  path: string,
   trustProxy: TrustProxy,
+  cookieSecrets: readonly string[],
 ): IngeniumContext {
   const ctx = new IngeniumContext()
   ctx.method = (req.method ?? 'GET') as HttpMethod
-  ctx.url = req.url ?? '/'
-  ctx.path = path
-  const url = ctx.url
-  const qIdx = url.indexOf('?')
-  ctx.rawQuery = qIdx >= 0 ? url.slice(qIdx + 1) : ''
   ctx.headers = req.headers
+  const authority = applyRequestTarget(ctx, req.url ?? '/')
+  if (authority !== undefined) ctx.headers.host = authority
   // Surface the real peer address and the app's trust-proxy config so a handler
   // that authorizes on `ctx.ip` resolves it the same way the HTTP path does.
   // Without this, `ctx.ip` would return the pool default and ignore XFF policy.
-  ctx.remoteAddress = req.socket?.remoteAddress ?? '127.0.0.1'
+  const socket = req.socket as (Socket & { encrypted?: boolean }) | null
+  ctx.remoteAddress = socket?.remoteAddress ?? UNKNOWN_PEER
+  ctx.baseProtocol = socket?.encrypted ? 'https' : 'http'
   ctx._trustProxy = trustProxy
+  ctx._cookieSecrets = cookieSecrets
   return ctx
 }

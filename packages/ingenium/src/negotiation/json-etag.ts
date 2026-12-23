@@ -6,7 +6,9 @@
  *   1. Stringify `body` to JSON exactly once.
  *   2. Compute weak ETag (default) over the stringified bytes.
  *   3. If `If-None-Match` (after weak normalization) matches → set 304,
- *      clear body, mark written. Skip writing the JSON.
+ *      clear body, mark written. Skip writing the JSON. Only for a successful
+ *      GET or HEAD: answering 304 to a POST, or in place of a 404, tells the
+ *      client nothing changed when something did.
  *   4. Otherwise: set `ETag` + `Content-Type` headers, write the body via
  *      the same internal shape `ctx.json` uses, and mark written.
  *
@@ -17,6 +19,7 @@
 
 import type { IncomingHttpHeaders } from 'node:http'
 import { computeEtag } from './etag.ts'
+import { etagMatches } from './fresh.ts'
 import type { ResponseBody } from '../context/context.ts'
 import { IngeniumUnserializableError } from '../errors.ts'
 
@@ -43,10 +46,9 @@ function strictStringifyForEtag(body: unknown): string {
     } catch {
       // emitWarning unavailable — swallow.
     }
-    throw new IngeniumUnserializableError(
-      `Response body cannot be serialized: ${reason}`,
-      err,
-    )
+    // Fixed text: `err` can come from a getter or toJSON() in application code
+    // (a failed lazy DB load, say), and this message is sent to the client.
+    throw new IngeniumUnserializableError('Response body could not be serialized', err)
   }
 }
 
@@ -64,30 +66,13 @@ export interface JsonEtagOptions {
  * the full `IngeniumContext` class.
  */
 export interface JsonEtagCtx {
+  /** Request method. Stubs may omit it, which is treated as GET. */
+  method?: string
   headers: IncomingHttpHeaders
   _statusCode: number
   _headers: Record<string, string | string[]>
   _body: ResponseBody
   _written: boolean
-}
-
-/** Strip `W/` and quotes for weak-comparison equality. */
-function normalizeEtag(tag: string): string {
-  let t = tag.trim()
-  if (t.startsWith('W/') || t.startsWith('w/')) t = t.slice(2)
-  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) t = t.slice(1, t.length - 1)
-  return t
-}
-
-function ifNoneMatchHas(header: string, target: string): boolean {
-  if (header.trim() === '*') return true
-  const want = normalizeEtag(target)
-  for (const part of header.split(',')) {
-    const candidate = part.trim()
-    if (candidate.length === 0) continue
-    if (normalizeEtag(candidate) === want) return true
-  }
-  return false
 }
 
 export function respondJsonWithEtag(
@@ -102,7 +87,11 @@ export function respondJsonWithEtag(
 
   const inm = ctx.headers['if-none-match']
   const inmStr = Array.isArray(inm) ? inm.join(',') : inm
-  if (typeof inmStr === 'string' && inmStr.length > 0 && ifNoneMatchHas(inmStr, etag)) {
+  const cacheable =
+    (ctx.method === undefined || ctx.method === 'GET' || ctx.method === 'HEAD') &&
+    status >= 200 &&
+    status < 300
+  if (cacheable && inmStr && etagMatches(inmStr, etag)) {
     // Short-circuit: cache hit.
     ctx._statusCode = 304
     ctx._headers['etag'] = etag

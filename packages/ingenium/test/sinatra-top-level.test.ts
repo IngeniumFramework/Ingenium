@@ -247,3 +247,15 @@ describe('sinatra top-level: re-exports from the package root', () => {
 
 // Silence the unused-import check in environments that strip vi.
 void vi
+
+describe('sinatra top-level: inline middleware and options', () => {
+  it('forwards everything after the path', async () => {
+    _resetDefaultApp()
+    get('/guarded', (ctx) => ctx.text('denied', 401), () => 'secret')
+    post('/chain', { summary: 'x' }, async (ctx, next) => { ctx.state.a = 1; await next() }, (ctx) => ctx.state.a)
+    const app = defaultApp()
+    expect((await app.inject({ url: '/guarded' })).status).toBe(401)
+    expect((await app.inject({ method: 'POST', url: '/chain' })).body).toBe('1')
+    _resetDefaultApp()
+  })
+})

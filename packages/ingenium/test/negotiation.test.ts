@@ -132,8 +132,9 @@ describe('selectBest', () => {
   })
 
   it('q=0 rejects a type entirely', () => {
-    expect(selectBest('text/html;q=0, */*', ['text/html'])).toBe('text/html')
-    // ^ falls through wildcard since q=0 entry is skipped but */* still matches.
+    // The most specific entry decides (RFC 9110 12.5.1): the wildcard does not
+    // bring back a type the client explicitly refused.
+    expect(selectBest('text/html;q=0, */*', ['text/html'])).toBe(false)
     expect(selectBest('text/html;q=0', ['text/html'])).toBe(false)
   })
 
