@@ -17,7 +17,7 @@
     "ingenium": "*",
     "better-sqlite3": "^13.2.0",
     "zod": "^4.6.6",
-    "pino": "^9.5.0"
+    "pino": "^10.4.0"
   },
   "devDependencies": {
     "tsx": "^4.19.0",
