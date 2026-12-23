@@ -8,22 +8,24 @@ If something in these pages disagrees with the actual source, the source wins �
 
 | Page | Covers |
 |---|---|
-| [app.md](./app.md) | `ingenium()` factory, `IngeniumApp`, options, `use`, method registration, hooks, decorators, `compose`, `handle`, `listen`, `register` |
+| [app.md](./app.md) | `ingenium()` factory, `IngeniumApp`, options, `use`, method registration, hooks, decorators, `compose`, `handle`, `listen`, `register`, filters, OpenAPI, background jobs, cron |
 | [routing.md](./routing.md) | `Router`, mount semantics, path syntax, precedence, `ExtractParams`, `HttpMethod`, `HTTP_METHODS` |
-| [context.md](./context.md) | `IngeniumContext` — request, network info, response setters and writers, pool semantics |
+| [context.md](./context.md) | `IngeniumContext` — request, cookies, network info, response setters and writers, content negotiation, pool semantics |
 | [body.md](./body.md) | `IngeniumBody` on `ctx.body` — `json`, `text`, `urlencoded`, `buffer`, `stream`, `multipart`, schema detection |
 | [errors.md](./errors.md) | `IngeniumError` and the per-status subclasses, default boundary, `app.onError` |
-| [middleware.md](./middleware.md) | Built-in middleware — `ingenium.json`, `ingenium.urlencoded`, `ingenium.static`, `ingenium.cors`, `ingenium.csrf`, `ingenium.sse`, `ingenium.rateLimit`, `sessionMiddleware` |
+| [middleware.md](./middleware.md) | Built-in middleware — `ingenium.json`, `ingenium.urlencoded`, `ingenium.static`, `ingenium.cors`, `ingenium.csrf`, `ingenium.sse`, `ingenium.rateLimit`, `ingenium.idempotency`, `ingenium.problemDetails`, `sessionMiddleware` |
 | [csrf.md](./csrf.md) | `ingenium.csrf` middleware — cookie + session storage modes, token issuance, `IngeniumCsrfError` |
 | [transports.md](./transports.md) | `Transport` interface, `NodeAdapter`, `BunAdapter`, `Http2Adapter`, `Http2cAdapter`, `WsNodeAdapter`, `gracefulShutdown` |
 | [cli.md](./cli.md) | `ingenium-cli` — `ingenium new`, flags, templates |
 | [compat.md](./compat.md) | `expressCompat()` shim, status matrix pointer |
 | [schema.md](./schema.md) | Standard Schema v1 integration, `isStandardSchema`, detection order |
 
+Coming from an earlier version? See [Upgrading to 0.0.6](../upgrading-to-0.0.6.md).
+
 ## Conventions
 
 - Every code block uses TypeScript fences. Import from `'ingenium'` unless noted.
-- Names follow the v0.0.1 rename: `ingenium()` factory, `Ingenium*` classes (`IngeniumApp`, `IngeniumContext`, `IngeniumBody`, `IngeniumError`, …), `ingenium.*` static helpers (`ingenium.json`, `ingenium.cors`, `ingenium.static`, `ingenium.sse`, `ingenium.rateLimit`).
+- Names: `ingenium()` factory, `Ingenium*` classes (`IngeniumApp`, `IngeniumContext`, `IngeniumBody`, `IngeniumError`, …), `ingenium.*` static helpers (`ingenium.json`, `ingenium.cors`, `ingenium.static`, `ingenium.sse`, `ingenium.rateLimit`).
 - Anything marked `@internal` in the source is documented for context only — do not depend on it; semver does not apply.
 
 ## Companion packages
@@ -35,7 +37,7 @@ separate packages and are documented alongside their source:
   JWKS helpers — live in [`ingenium-auth`](../../packages/ingenium-auth)
   (`import { jwtMiddleware, apiKeyMiddleware } from 'ingenium-auth'`). They are
   no longer exported from core `ingenium`.
-- **Redis session/rate-limit stores** live in
+- **Redis stores** for sessions, rate limits, idempotency keys and queues live in
   [`ingenium-redis`](../../packages/ingenium-redis).
 - **Bun transport** (`BunAdapter`) lives in
   [`ingenium-bun`](../../packages/ingenium-bun); see also

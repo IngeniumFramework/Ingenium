@@ -1,12 +1,11 @@
 # ingenium-cli
 
-`ingenium` — the project scaffolder for [Ingenium](../ingenium).
-
-Zero runtime dependencies. No build step. Runs your TypeScript directly via Node 22+ native type stripping.
+`ingenium`: the project scaffolder for [Ingenium](../ingenium). Zero runtime dependencies.
 
 ## Requirements
 
-- **Node.js >= 22** (uses `--experimental-strip-types` to run `.ts` directly)
+- **Node.js >= 20**
+- **Bun >= 1.1** as well, to run a project created with `--bun`
 
 ## Install
 
@@ -19,7 +18,7 @@ npx ingenium-cli new my-api
 ## Usage
 
 ```text
-ingenium new <name> [--bun] [--minimal] [--force]
+ingenium new <name> [--bun | --minimal] [--force]
 ingenium routes
 ingenium --version
 ingenium --help
@@ -29,12 +28,16 @@ ingenium --help
 
 Scaffolds a new Ingenium project at `./<name>`.
 
+`<name>` becomes both the directory and the package name, so it follows npm's
+rules: lowercase letters, digits, `-`, `_` and `.`, starting with a letter or
+digit (`@scope/name` works too). Paths such as `../api` are rejected.
+
 | Flag        | Effect                                                  |
 | ----------- | ------------------------------------------------------- |
-| _(none)_    | Full Express-like template (logger, JSON, sub-router).  |
+| _(none)_    | Full Express-like template (logger, JSON, sub-router, error handler). |
 | `--minimal` | Bare hello-world (~10 lines).                           |
-| `--bun`     | Same as default but wired through `ingenium-bun`.    |
-| `--force`   | Overwrite if the target directory already exists.       |
+| `--bun`     | Same as default but wired through `ingenium-bun`.       |
+| `--force`   | Write into a non-empty directory. Template files are replaced, other files are kept. |
 
 Examples:
 
@@ -45,16 +48,23 @@ ingenium new my-api --bun
 ingenium new my-api --force
 ```
 
+Without `--force` the target must not exist or must be empty. `--bun` and
+`--minimal` cannot be combined, and unknown options are an error. Exit codes:
+`0` success, `1` scaffolding failed, `2` bad arguments.
+
 The generated project includes:
 
-- `package.json` — the `default`/`minimal` templates depend on `ingenium` and use
-  `tsx` for `dev`/`start`; the `--bun` template additionally depends on
-  `ingenium-bun` and uses `bun --watch` / `bun` for its scripts.
+- `package.json`: depends on the `ingenium` release that matches the CLI
+  (`~<cli version>`, so patch releases are picked up). `default`/`minimal` use
+  `tsx` for `dev`/`start`; `--bun` adds `ingenium-bun` and uses `bun --watch` /
+  `bun`. All templates have a `typecheck` script.
 - `tsconfig.json` (strict; `NodeNext` for default/minimal, `Bundler` + `bun`
   types for `--bun`)
 - `src/index.ts` (template-specific entrypoint)
-- `.gitignore`
+- `.gitignore` (covers `.env` files)
 - `README.md`
+
+The generated server listens on port 3000, or on `$PORT` when it is set.
 
 ### `ingenium routes`
 
@@ -68,15 +78,15 @@ Prints the CLI version.
 
 Prints usage.
 
-## How it works
-
-The published `bin/ingenium.mjs` shim spawns `node --experimental-strip-types src/cli.ts` so there is no compile step in this package. The trade-off is that you need Node 22+; older Node versions will fail at startup.
-
 ## Development
 
 ```bash
+npm run build      # src/ -> dist/cli.js, also run by npm pack / npm publish
 npm run typecheck
 npm test
 ```
 
-Tests spawn the CLI as a real subprocess and assert the scaffolded files end up on disk.
+The package ships compiled JavaScript because Node does not strip types for
+files under `node_modules`. The tests therefore pack the CLI, install the
+tarball and run the installed command, then type-check and start the generated
+projects. Set `BUN_BIN` (or have `bun` on `PATH`) to include the Bun template.

@@ -5,16 +5,243 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-While the project is in alpha (`0.x.y-alpha`), breaking changes may land in
-minor (or even patch) releases — see `docs/roadmap.md` for the working list of
+While the version is below 1.0, breaking changes may land in minor (or even
+patch) releases. See `docs/roadmap.md` for the working list of
 deferred items and likely-to-shift surfaces.
 
 ## [Unreleased]
 
-### Added — QOL pass
+Nothing yet.
+
+## [0.0.6] - 2026-12-23
+
+A hardening release for all six packages. Several fixes change behaviour, so
+read "Breaking" before you upgrade.
+[Upgrading to 0.0.6](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/upgrading-to-0.0.6.md)
+explains the edits, with before/after samples. Upgrade all `ingenium*` packages
+together.
+
+### Breaking
+
+**Edit your code**
+
+- **`app.use('/admin*', guard)` throws**, as does any prefix with `*` or `?` inside a segment. Such a prefix never matched, so the guard never ran. Write `/admin`.
+- **JWT and API-key auth left the core package.** `jwtMiddleware`, `verifyJwt`, `fetchJwks`, `clearJwksCache`, `apiKeyMiddleware`, `IngeniumJwtKeyAlgMismatchError`, their types, `ingenium.jwt()` and `ingenium.apiKey()` are no longer in `ingenium`. Install `ingenium-auth` and import them from there.
+- **Middleware runs in registration order.** Middleware without a path used to run before all middleware with a path. Register `app.use(session)` above `app.use('/api', needsSession)`.
+- **`app.onError` return values are sent**, with the status of the error or 500. They were dropped, and the client got an empty 200. Returning nothing without writing gives the default error response.
+- **`ctx.params` is typed from the path on app and scope verbs.** Unknown names are a compile error. On routes with params, cast with `ctx as typeof ctx & { ... }` instead of `ctx as IngeniumContext & { ... }`.
+- **`enableWebSockets(app)` is a TypeScript assertion function.** Functions that receive such an app take a `WebSocketApp`. A custom `origin` verifier must return or resolve to exactly `true`.
+- **`const { queue } = ctx` no longer works.** Call `ctx.queue(name)`.
+- **`gracefulShutdown` runs `onShutdown` after the server has drained**, not before. It also runs when closing fails, and the exit code is then 1.
+- **`ctx.body.urlencoded()` returns an object without a prototype.** Use `Object.hasOwn(form, name)`.
+- **`session.regenerate()` voids the CSRF token** when you use `csrf({ storage: 'session' })`. Call `ctx.csrfToken()` again after login, and let single-page apps fetch a new token. A form that is open during the upgrade gets one 403.
+- **`ingenium-auth` refuses a plain `http:` `jwksUrl` on localhost in production.** Set `allowInsecureLocalJwks: true` if you run such a sidecar.
+
+**Check your settings: these now throw at startup**
+
+- App: `requestTimeoutMs` of 0 or below, `NaN` or negative `maxRequestBytes`, `poolSize` and `queueDrainTimeoutMs`, invalid `trustProxy` entries, empty `cookieSecrets`.
+- Middleware: `NaN` or out-of-range `windowMs`, `max`, `ttlSeconds`, `maxAgeSeconds` and `maxAge`, an empty CSRF secret, cookie attributes that would break the header.
+- `ingenium-auth`: an `audience` or `issuer` that is present but `undefined`, `null` or empty. An unset environment variable used to switch the check off silently. Leave the key out to skip the check on purpose. Also negative or non-finite durations, empty secrets and blank API keys.
+- Body limits, `startKeepAlive` intervals, HTTP/2 limits, queue `concurrency` / `retries` / `backoffMs`, and unknown cron time zones (in `app.cron()`, no longer at the first request).
+
+**Check your traffic**
+
+- **Prefixed middleware covers every request under its prefix**, whichever route serves it and in any spelling or letter case. A `:param` in a prefix matches any value that its constraint allows, so middleware on `/users/:id` now also runs for the route `/users/me`. It used to run only for routes that spell the param the same way. An optional param matches with and without a value, so middleware on `/users/:id?` also covers `/users` and everything below it.
+- **The router backtracks fully, and optional params work** ([ADR 0007](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/adr/0007-router-backtracking-and-optional-params.md)). With `/users/me/x` and `/users/:id/y` registered, `/users/me/y` reaches the second route, and `/users/:id?` also serves `/users`. Both were 404. A path that was a 404 or 405 can therefore reach a less specific route. An optional param directly followed by a required one (`/:a?/:b`) throws when the app composes.
+- **`GET` routes answer `HEAD`**, and `Allow` lists it.
+- **Signed cookies are bound to their name.** Cookies signed by earlier versions read as `null` and must be issued again. Session and CSRF cookies stay valid.
+- **`X-Forwarded-Proto` and `X-Forwarded-Host` are ignored unless the connecting peer is trusted**, and the entry added by the outermost trusted proxy is used. List the addresses of your load balancer in `trustProxy`.
+- **Reusing an `Idempotency-Key` with a different query or body is a 422** (`IDEMPOTENCY_KEY_REUSED`). `verifyRequest: false` turns the check off.
+- **A retry of a request that finished after `requestTimeoutMs` is a 409** (`IDEMPOTENCY_OUTCOME_UNKNOWN`) until the TTL ends. It used to run the handler a second time. Requests that failed can still be retried.
+- **`ingenium.static` refuses ambiguous paths.** `..` is a 403, a NUL is a 400, and `%2F`, `//`, `/./` and names in the wrong letter case are not served.
+- **Aborted bodies, and bodies that do not match their `Content-Length`, reject with 400.** So do multipart bodies with duplicate or unterminated disposition parameters, boundaries over 70 characters or part headers over 16 KiB. A multipart text field may hold 1 MiB (`maxFieldSize`).
+- **HTTP/2 adapters have limits**: 100 concurrent streams, 120 s for an idle session, 300 s to send a body.
+- **Clients that stop reading a response for 120 s are disconnected** (`responseStallTimeoutMs`), over HTTP/1.1 and HTTP/2. This includes paused downloads.
+- **`ctx.body.stream()` always returns a plain `Readable`**, never the Node request itself. Read `headers` and the like from `ctx`.
+- **SSE clients more than 4 MiB behind are disconnected** (`maxBufferedBytes`). Events sent before the handler returns do not count, up to 64 MiB.
+- **`ingenium-auth` refuses** RSA keys under 2048 bits, tokens with a `crit` header, tokens over 64 KiB, JWKS keys not meant for signatures or with another `alg`, and JWKS hosts on private addresses.
+- **`ingenium.static` keeps a `Cache-Control` header set by earlier middleware** instead of replacing it with `maxAge`.
+- **The app waits for async `app.scope()` registrars and plugins**, awaited or not, before it answers requests. If one rejects and you do not handle that, `listen()` and requests fail. Its routes and guards used to be missing without an error. A plugin must not await `app.listen()` or `app.inject()`.
+- **Redis queue jobs of a crashed worker are redelivered** after `visibilityTimeoutMs` (default 5 minutes, 0 disables). Workers must be idempotent. Jobs already stuck before the upgrade are not recovered.
+- **Cron:** a `*/N` day field no longer counts as restricted, so day-of-month and day-of-week must both match. Fixed-time jobs run once when clocks change.
+- **OpenAPI:** `x-rift-optional` and `x-rift-wildcard` are now `x-ingenium-*`, and optional path params are `required: true`.
+- **`ingenium-compat`:** 4xx errors from Express middleware reach `onError` as an `IngeniumError`, with the original in `cause`. State keys that collide with the request surface (`ip`, `headers`, `query`, ...) are not copied onto `req`.
+- **`ingenium-cli`:** project names follow npm naming rules. Unknown options, extra arguments and `--bun` with `--minimal` exit with code 2.
+
+### Security
+
+Each item affects 0.0.5 and all earlier versions of the named package unless it
+says otherwise.
+
+*Data of one request visible in another (`ingenium`, `ingenium-compat`)*
+
+- Properties that middleware set directly on `ctx`, such as `ctx.user`, could be read by a later request on the same pooled context. A guard that checks for `ctx.user` could let an anonymous request through. Contexts with leftover properties are now discarded.
+- A handler that started reading the body without awaiting it could expose those bytes to the next request.
+- An Express middleware that kept running after its request had ended could write headers, body and user into a later request, and read that request's body.
+- When an Express middleware ended a request while the handler behind it was still running, for example after a failed upload, what the handler wrote could appear in the response of another user (`ingenium-compat`).
+- `openapiHandler` used on two apps in one process could serve the routes of one app from the other.
+
+*Secrets in responses (`ingenium`)*
+
+- A handler that returned the context, for example `(ctx) => ctx.status(201)`, sent it as JSON, including request headers and the app's cookie signing secrets. If you have such a handler, rotate `cookieSecrets`. Returning `ctx` now means "no body", and `ctx.toJSON()` and `app.toJSON()` leave secrets out.
+
+*Access control bypass (`ingenium`)*
+
+- Middleware registered for a path was skipped when a param or wildcard route served the request, when the path was spelled differently, or when global middleware such as `ingenium.static` answered first. Guards on a path prefix could be avoided.
+- An app could answer requests before an async plugin or scope had registered its guards.
+- An HTTP/2 request with a crafted method name skipped all middleware. It received an empty response, not data.
+- With a `trustProxy` list, keyword or function, any client could set the protocol and host that the app sees. Some invalid settings trusted every client: an empty or oversized CIDR prefix, a fractional hop count, an async function.
+- Requests whose peer had already disconnected were reported as coming from `127.0.0.1`, as were all requests in `ingenium-bun`. IP allow-lists could take them for local clients. Such peers are now `0.0.0.0`, and Bun reports the real address.
+- A value signed for one cookie was accepted as the value of another signed cookie.
+- CSRF tokens with a `sessionBinding` could be converted for another user in some binding formats, and an async binding bound nothing. Affects 0.0.2 to 0.0.5.
+- An async WebSocket `origin` verifier accepted every origin. Affects 0.0.2 to 0.0.5.
+- A session that was destroyed or regenerated could be brought back by a parallel request that finished later, and a logout during `regenerate()` could be lost. Session stores of your own need the new `replace()` and `rename()` methods to be fully covered.
+- With `csrf({ storage: 'session' })`, a token issued before login stayed valid after `regenerate()`.
+- `ingenium.static` replaced a `Cache-Control: private` set by a guard with a public one, so a shared cache could keep protected files.
+- Idempotency entries of different clients could share a key when the scope or path contained a colon, so one client could receive the response of another.
+- A `cors` RegExp with the `g` or `y` flag gave alternating answers, and a loose pattern matched the `null` origin. Responses without an `Origin` lacked `Vary: Origin`, which could poison a shared cache.
+
+*Authentication (`ingenium-auth` 0.0.5, `ingenium` 0.0.5 and earlier)*
+
+- A `NaN` clock tolerance accepted every expired token, and a `NaN` maximum age skipped that check.
+- Empty secrets given as a `Buffer` or `KeyObject` were accepted, so anyone could sign a token.
+- Some asymmetric keys passed as an HMAC secret were not recognised, and an elliptic-curve key or a JWK could be used with an algorithm it was not meant for. This allowed algorithm confusion in misconfigured apps.
+- The JWKS address check did not cover all internal ranges and could be bypassed by changing DNS between the check and the request. The connection now goes to the checked address.
+- A `jwksUrl` that others can influence could make a production server send requests to its own local services over plain HTTP.
+- A list of API keys with a trailing separator accepted a blank key.
+- One token was accepted in up to 16 spellings that differ in the last character, so a revocation list keyed on the raw token could be sidestepped. Only the canonical spelling verifies now, with or without padding.
+
+*Denial of service*
+
+- A remote client could end the process (`ingenium`) with a malformed WebSocket frame, a reset HTTP/2 stream or a disconnect at the wrong moment. A failing response stream or a throwing WebSocket `origin` verifier did the same, and so did an upload over `maxRequestBytes` in a handler that uses `ctx.body.stream().pipe(...)`.
+- Memory use was unbounded for slow SSE clients, for the idempotency store and for dead-lettered jobs. Multipart text fields were limited only by the size of the whole body.
+- Aborted chunked uploads left the handler waiting forever. A `GET` with a chunked body ignored `maxRequestBytes`.
+- A client that requested a large response and did not read it held the connection and its memory without a time limit.
+- HTTP/2 had no limit on concurrent streams, idle sessions or slow uploads. WebSocket handshakes had an idle timeout that a slow client could extend.
+- With an unreachable identity provider, every incoming request caused a JWKS request (`ingenium-auth`, `ingenium`).
+
+*Integrity (`ingenium`)*
+
+- `Http2Adapter` with `allowHttp1: true` ran every HTTP/2 request twice, so each `POST` took effect twice.
+- `idempotency` ran the handler again when a client retried a request that had timed out but was completed afterwards.
+- Responses whose body did not match a `Content-Length` set by the handler could shift the responses that followed on the same connection. Uploads that were cut off over HTTP/2 reached the handler as complete.
+- `ingenium.static` could do the same with a file that was still growing.
+- `__proto__` as a form field changed the prototype of the object that `urlencoded()` returned.
+
+*Local (`ingenium-cli`)*
+
+- `ingenium new` accepted a path as the project name and could write outside the current directory.
+
+### Fixed
+
+- **Core.** Error responses no longer carry headers of the response that was abandoned (`Content-Length`, `Content-Encoding`, public `Cache-Control`). `ctx.redirect()` percent-encodes characters that are not allowed in a header instead of failing. `ctx.json(undefined)` sends `null`. `requestTimeoutMs` covers requests that match no route. Header and status changes that a handler makes after a timeout are dropped, and no longer change the 503. Neither do `static` and `cors` when they finish late. A response that cannot be serialized no longer sends the message of the exception; read it from `err.cause`. An app can `listen()` again after `close()`, with its queues and cron jobs. Middleware that writes after `next()` on an unmatched path no longer sends a body with status 204.
+- **Types.** A strict TypeScript project without `ws` installed compiles. It used to fail with "Cannot find module 'ws'".
+- **Returning a fetch `Response`** from a handler gives a 204 in production too, as in development. It was sent as a JSON object. Return a plain value or use `ctx.json()` and the other helpers.
+- **Routing.** Constraints that contain `/` or `:` match. Routes that differ only in the name of a param each get their own name. `Router()` works with and without `new`. Middleware added to a router after it was mounted and used takes effect.
+- **Transports.** A stream that fails before its first byte gives a 500, and later it cuts the connection, so the client can tell. A disconnect destroys the source stream. When an upload breaks off, the stream that `ctx.body.stream()` is piped into is destroyed too, instead of staying open. `HEAD`, 204 and 304 work over HTTP/2. A 413 reaches clients that are still uploading. `close()` no longer waits for busy keep-alive connections to time out.
+- **WebSockets.** `app.ws()` type-checks with the published package. Clients get close code 1001 on shutdown, 404 for an unknown path and 403 for a refused origin. Signed cookies and `ctx.queue()` work in handlers. Upgrades meant for other integrations are left alone.
+- **Middleware.** `static` handles `If-Range`, serves the whole file for a malformed `Range`, always sends `nosniff`, and no longer lets a shared cache keep a 416. `cors` never combines `Access-Control-Allow-Credentials` with a `*` origin. A login that then throws keeps its session. The CSRF cookie is sent with a 403, so a client with an old token can recover, and error responses that carry it are marked `private`. `problemDetails` leaves `ctx.halt()` below 400 alone. Async `skip` and `keyGenerator` work in `rateLimit`. The most specific `Accept` entry wins, and `q=0` excludes a type.
+- **Multipart.** Quoted values may contain `;`. `maxFileSize` alone raises the total limit to fit one such file.
+- **Queues.** A job is not run again because acknowledging it failed, delayed retries wake up on time, and a store that is down is retried with a growing pause. Failures are reported as `IngeniumQueueWarning`. `onFailed` is no longer called for a job that has attempts left when the store cannot be reached, because the store delivers that job again.
+- **Cron.** Jobs more than 24 days away no longer fire in a loop. Handler errors are reported as `IngeniumCronWarning`.
+- **OpenAPI.** Documents validate against OpenAPI 3.1. Callable, parameter and component schemas are converted.
+- **`ingenium-auth`.** A key that the issuer has just rotated in works within 30 seconds instead of after the cache expires. JWKS failures answer "Invalid token".
+- **`ingenium-redis`.** FIFO order holds for jobs added in the same millisecond. Fractional TTLs are rounded up. An unreadable idempotency entry counts as a miss. `RedisClientLike` accepts clients of `redis` 4, 5 and 6 without a cast; 0.0.5 rejected them. A job whose result could not be reported during a Redis outage is no longer stuck: a failed job comes back after `visibilityTimeoutMs`, and the acknowledgement of a finished job is repeated until it succeeds.
+- **`ingenium-bun`.** `close()` waits for requests in progress, handlers may take longer than 10 seconds, and chunked uploads over the limit get a 413.
+- **`ingenium-compat`.** `compression` passes streams and server-sent events through as they are written. A rejected async middleware reaches `onError` instead of hanging the request. `body-parser` errors are 400 or 413 instead of 500. Header values with a line break are refused.
+- **`ingenium-cli`.** The installed command starts: 0.0.5 shipped TypeScript that Node refuses to run from `node_modules`. It works on Node 20 and later. All templates start, type-check and pin the matching version.
+
+### Added
+
+- Options: `prefix` for `static`, `allowedOrigins` for `csrf`, `ipv6Subnet` for `rateLimit`, `verifyRequest` for `idempotency`, `maxEntries` and `maxBytes` for `IdempotencyMemoryStore`, `maxFailed` for `MemoryQueueStore`, `pollIntervalMs` for queues, `toJsonSchema` for OpenAPI, `maxFieldSize` for multipart, `maxBufferedBytes` for `sse`, `maxConcurrentStreams`, `sessionIdleTimeoutMs` and `requestTimeoutMs` for the HTTP/2 adapters, `responseStallTimeoutMs` for `NodeAdapter` and the HTTP/2 adapters.
+- `ingenium-redis`: `visibilityTimeoutMs` and `maxFailed` for `RedisQueueStore`. `RedisSessionStore` has `replace()` and `rename()`, and `touch()` reports whether the session existed.
+- `SessionStore` has two optional methods, `replace()` and `rename()`. Implement them in stores of your own.
+- `ingenium-auth`: `allowInsecureLocalJwks`, also as the third argument of `fetchJwks()` (type `FetchJwksOptions`).
+- `ingenium-bun`: `new BunAdapter({ idleTimeoutSeconds })`, default 120.
+- `compileTrustProxy()` checks a trust-proxy setting. `IngeniumQueue.reopen()` and `QueueRegistry.reopenAll()` undo a drain.
+- Types: `CookieClearOptions`, `Http2LimitOptions`, `IdempotencyMemoryStoreOptions`, `MemoryQueueStoreOptions`, `NodeAdapterOptions`, `SchemaConverter`, `SchemaDirection`, `SseOptions`, `WebSocketApp`, `WebSocketMethods`, `WebSocketOriginOption`, `WebSocketOriginVerifier`.
+- Warnings: `IngeniumQueueWarning`, `IngeniumCronWarning`, `IngeniumScopeRegistrationWarning`, `IngeniumSseBackpressureWarning`, `IngeniumJwksLocalWarning`, and `IngeniumJwtWeakSecretWarning` for HMAC secrets under 32 bytes.
+
+### Changed
+
+- Zod 4 is supported next to Zod 3. The companion packages require `ingenium` 0.0.6 or later as a peer.
+- `rateLimit` counts IPv6 clients per /64 network and hashes keys over 256 characters.
+- `idempotency` does not store 408, 425 and 429, stores empty 204 answers, keeps at most 10,000 entries or 64 MiB in memory, and lets a replay keep the headers of the current request. A failing store gives a warning instead of an error.
+- Responses that set a session or CSRF cookie are marked `Cache-Control: private`.
+- `ctx.format()` sends full content types and `Vary: Accept`. `jsonWithEtag` answers 304 only to a successful `GET` or `HEAD`, and its error response no longer contains the message of the exception.
+- `safeJsonStringify` writes repeated objects in full. Only real cycles become `[Circular]`.
+- `sse().send()` returns `false` when the client is behind.
+- Custom queue stores are polled once per second while idle. The default backoff stops growing at one hour. `clearFailed()` returns a promise.
+- 413 responses close the connection. Empty responses carry `Content-Length: 0`.
+- `app.inject()` enforces `maxRequestBytes` and returns no body for `HEAD`, 204 and 304.
+- The debug switch for double `next()` calls is `INGENIUM_DEBUG` (was `REX_DEBUG`).
+- `ingenium-auth` fetches JWKS with `node:https`, unless the app replaced `fetch` or installed a proxy dispatcher.
+- `ingenium-cli` ships compiled JavaScript. `src/` and the `types` export are gone.
+- Requests in apps that use none of the opt-in features take the fast path again. It had been switched off by accident.
+
+## [0.0.5] - 2026-06-05
+
+Security release — two highs and several mediums from a multi-agent audit, plus
+follow-up hardening. All findings were adversarially verified before fixing.
+
+### Security — Fixed
+
+- **Route param constraints are now tested against the DECODED value** (`router/trie.ts`). Previously the constraint ran against the raw percent-encoded segment while the handler received the decoded value, so `%2f`/`%2e`/`%00` smuggled `/`, `.`, or NUL past a constraint written as a filter (e.g. `:file([^/]+)` used as a traversal guard). **(High)**
+- **Timed-out request contexts are poisoned and dropped from the pool** instead of being reused (`context/pool.ts`, `app.ts`, `IngeniumContext._timedOut`). The orphan-write guard only covered the body writers; an orphaned handler's `ctx.set()`/`ctx.status()` could land on the next request's recycled context (cross-request header/status bleed). Poisoned contexts are now never rebound. **(High)**
+- **JWKS SSRF guard normalizes IPv4-mapped IPv6** (`jwt/jwks.ts`). `::ffff:127.0.0.1` / `::ffff:169.254.169.254` / `::ffff:10.0.0.5` (and the hex forms `new URL()` canonicalizes to) are collapsed to their embedded IPv4 and blocked. Also blocks `0.0.0.0/8`, and adds DNS resolve-and-check so a hostname that resolves into private/loopback/link-local space is rejected. **(Medium)**
+- **Sessions are no longer persisted until written to** (`session/middleware.ts`). New `SessionOptions.saveUninitialized` (default `false`) — empty anonymous sessions are no longer stored/cookied by default, closing a cookieless-flood memory-DoS against the in-memory store. The session `MemoryStore` is now bounded (`maxEntries`, default 100k, LRU eviction). **(Medium)**
+- **Default error boundary no longer leaks raw exception messages in production** (`app.ts`). A thrown non-`IngeniumError` now serializes a generic `Internal Server Error` in production (raw message only when `NODE_ENV !== 'production'`), matching the RFC 7807 serializer. `IngeniumError` messages remain surfaced. **(Medium)**
+- **SSE framing fields are sanitized** (`sse/sse.ts`). CR/LF is stripped from `event`/`id`/comment values and `data` is CRLF-normalized, preventing SSE field/event injection (response-splitting analog). Non-finite `retry` is ignored. **(Medium)**
+- **The WebSocket adapter now enforces `maxRequestBytes`** (`ws/ws-node-adapter.ts`). Enabling WebSockets previously dropped the transport-level body cap, leaving `ctx.body.stream()` consumers uncapped. Body-size enforcement is extracted to `transport/body-limit.ts` and shared by both Node adapters so they can't drift. **(Medium)**
+- **Static serving resolves symlinks** (`static/middleware.ts`). New `StaticOptions.symlinks` (default `'deny'`) realpath-resolves the final target and 403s if it escapes the root, closing the in-root-symlink-points-out escape. Set `'allow'` to opt out.
+- **Rate limiter warns when defaulting to the in-process store** (dev-only), and `MultipartFile.filename` is documented as untrusted (traversal vector for naive disk writes).
+
+### Added
+
+- `StaticOptions.symlinks`, `SessionOptions.saveUninitialized`, session `MemoryStore` `maxEntries`.
+
+## [0.0.4] - 2026-06-05
+
+Published to npm from a tree that is not in git. It holds only part of the fixes
+listed under 0.0.5. Use a later version.
+
+## [0.0.3] - 2026-06-05
+
+### Security
+
+- JWKS URLs must be `https` (plain `http` only for localhost), must not point at private or link-local hosts, and are fetched without redirects and with a 5 second timeout. The JWKS cache holds at most 50 issuers.
+- The default `rateLimit` key is `ctx.ip`, which respects `trustProxy`. It used to trust `X-Forwarded-For` from any client.
+- Limits: 1000 query params in `ctx.query.parse()`, 1000 fields in `ctx.body.urlencoded()`, 150 cookies per request, 256 characters for an `Idempotency-Key`, and 1 MiB for a WebSocket message by default.
+- Negative or non-integer `Content-Length` values no longer bypass the body limit.
+- `ingenium.static` sends `X-Content-Type-Options: nosniff`.
+
+### Changed
+
+- Node 24 LTS is recommended. Node 20 is still the minimum.
+- Successful route lookups no longer rebuild the list of allowed methods.
+
+## [0.0.2] - 2026-06-05
+
+### Security
+
+- WebSocket routes accept an `origin` option that refuses cross-site connections.
+- JWT: tokens need an `exp` claim by default (`requireExp`), and an HMAC algorithm paired with an asymmetric key throws `IngeniumJwtKeyAlgMismatchError`. The default algorithm with `jwksUrl` is RS256.
+- CSRF: tokens can be bound to a session (`sessionBinding`), and the cookie is `Secure` by default.
+- CORS: `origin: true` with `credentials: true` throws. `origin: true` never reflects the `null` origin. Function origins send `Vary: Origin`.
+- `ingenium.static` checks the final file, after `index` and `extensions`, against the root and the dotfile policy.
+- Idempotency: responses are not replayed between anonymous clients, and replays leave out sensitive headers.
+- Session cookies are `Secure` by default in production.
+- Multipart fields and files have no prototype. `problemDetails` hides unknown error messages in production. `trustProxy: true` warns in development. Duplicate slashes no longer skip prefixed middleware on unmatched paths.
+
+## [0.0.1] - 2026-06-04
+
+First release on npm. It contains everything listed under 0.1.0-alpha below,
+plus the following.
+
+### Added: developer experience
 
 - **Typed route params from the path string.** `app.get('/users/:id', ctx => ctx.params)` now narrows `ctx.params` to `{ id: string }`. `ExtractParams<Path>` was already exported as a type utility; the verb overloads on `Router` and `IngeniumApp` now pass it through to the handler signature. Pure type-level — zero runtime cost.
-- **`app.inject({ method, url, headers, body })`** — in-process test client returning `{ status, headers, body, json<T>() }`. Bypasses the socket and transport entirely; ~10× faster than ephemeral-port integration tests. Mirrors Fastify's `inject()` DX. New exports: `InjectRequest`, `InjectResponse`.
+- **`app.inject({ method, url, headers, body })`** — in-process test client returning `{ status, headers, body, json<T>() }`. Bypasses the socket and transport entirely. Mirrors Fastify's `inject()` DX. New exports: `InjectRequest`, `InjectResponse`.
 - **`ctx.body.json()` parse cache.** Multiple consumers can now read the body without "already consumed" errors — an audit middleware can peek at the body and the handler can still parse it. Buffer-level cache, so different schemas across calls each validate cleanly against fresh-parsed JSON. `stream()` and `multipart()` remain terminal (opt out of the cache).
 - **`app.route(path)` chainable verb builder.** Stack multiple verbs on the same path without retyping: `app.route('/users/:id').get(h).put(h).delete(h)`. Adds `.all(handler)` for GET/POST/PUT/PATCH/DELETE in one call. Available on both `IngeniumApp` and `Router`. Pure registration sugar — no per-request cost. New export: `RouteBuilder<P>`.
 - **`ctx.cookies` first-class API.** `ctx.cookies.get(name)` / `.set(name, value, opts)` / `.clear(name)` / `.all()`. Lazy getter — apps that don't touch cookies pay zero per-request. Signed-cookie support via `{ signed: true }` with HMAC-SHA-256, `timingSafeEqual` verify, and key rotation (`cookieSecrets: ['new', 'old']` on the app options — first signs, all verify). Calling `{ signed: true }` without `cookieSecrets` configured throws `IngeniumError(500, 'COOKIE_SECRET_MISSING')`. RFC 6265 §4.1.1-compliant serialization including `Domain`, `Path`, `Expires`, `Max-Age`, `HttpOnly`, `Secure`, `SameSite`, `Priority`, `Partitioned`. New exports: `IngeniumCookies`, `CookieSetOptions`, `CookieGetOptions`.
@@ -26,12 +253,12 @@ deferred items and likely-to-shift surfaces.
   - `IngeniumResponseObjectWarning` — handler returned a fetch-style `Response` object. Fires once per process; the Response is ignored and the request falls through to 204.
   - `TypeError` thrown when `app.listen()` is called on an app that's already listening (instead of an unclear `EADDRINUSE`).
 
-### Added — P0 production hardening (items 2–8)
+### Added: production hardening
 
 - **Per-request timeout** (`ingenium({ requestTimeoutMs })`). New `IngeniumTimeoutError` (503). Late-write protection via per-context `_epoch` counter — orphaned-handler writes after a timeout are detected and discarded so the next request bound to the same pooled context isn't corrupted.
 - **Hard request-body cap at the transport layer** (`ingenium({ maxRequestBytes })`, default 2 MiB). Wrapped via `createByteLimit` Transform on the source stream so the cap applies regardless of which `ctx.body.*` consumer reads — including `ctx.body.stream()`. Content-Length pre-check rejects oversized requests with 413 before acquiring a context. Wired into NodeAdapter, BunAdapter, Http2Adapter, and Http2cAdapter.
 - **Asymmetric JWT (RS256/RS384/RS512, PS256/PS384/PS512, ES256/ES384/ES512)** + **JWKS support**. New `jwksUrl` / `jwksCacheMs` / `JwtKey` types. Algorithm-confusion attacks blocked at the allowlist. `'none'` rejected unconditionally — even if a caller adds it to `algorithms`. Built on `node:crypto` with zero new runtime deps. EC curves: P-256/P-384/P-521 (note: ES512 maps to curve P-521 per JOSE spec quirk). JWKS fetch coalesces concurrent requests into a single in-flight promise.
-- **Detect-and-throw on broken compat-shim middleware**. `expressCompat(bodyParser.json())`, `expressCompat(multer().single(...))`, `expressCompat(session(...))`, `expressCompat(compression())` now throw a `TypeError` at registration with a message naming the Ingenium-native equivalent. Opt out with `expressCompat(mw, { allowKnownBroken: true })` to get a `process.emitWarning` instead.
+- **Express compat shims are real Node streams.** `req` is a `Readable` and `res` a `Writable`, so `body-parser`, `multer`, `compression` and `express-session` work through `expressCompat`. The `allowKnownBroken` option is accepted and ignored.
 - **Header injection guard**. `ctx.set(name, value)` rejects values containing `\r` or `\n` immediately with `IngeniumHeaderInjectionError` (500, code `HEADER_INJECTION`) — same for header names.
 - **`ctx.json()` safety on circular refs / BigInt / unserializable values**. Throws `IngeniumUnserializableError` (500, code `UNSERIALIZABLE_RESPONSE`) with a structural reason instead of letting `JSON.stringify`'s `TypeError` bubble up as a generic 500. New `safeJsonStringify(value, opts?)` helper exported for lenient mode (handles circular refs as `[Circular]`, BigInt as JSON string).
 - **Idempotency-Key — skip caching 5xx by default**. `IdempotencyOptions.cacheable: (status) => boolean` (default `(s) => s >= 200 && s < 500`). Transient 500s no longer get replayed for the entire TTL; the in-flight promise resolves with `null` on uncacheable status so concurrent waiters fall through to a fresh handler run.
@@ -42,7 +269,7 @@ deferred items and likely-to-shift surfaces.
 - `TransportHooks.maxRequestBytes` is a new optional field; the framework's `app.listen()` always populates it (default 2 MiB). Consumers normalize `undefined` to `Number.POSITIVE_INFINITY` for backward compat with adapters that predate the hook (`WsNodeAdapter`).
 - `jwtMiddleware` no longer throws at construction for `RS256`/`ES256`/etc. — those are now first-class. It still rejects `algorithms: ['none']` at construction.
 
-### Earlier in [Unreleased] — already shipped before this push
+### Added: CSRF protection and guides
 
 - **CSRF protection.** Native `ingenium.csrf(opts)` middleware (also exported as
   `csrfMiddleware`). Two storage modes:
@@ -77,27 +304,6 @@ deferred items and likely-to-shift surfaces.
   fallback chain composed of global + path-matching scoped middleware runs
   before the 404/405 surfaces. Previously a request to an unregistered
   path 404'd before any middleware fired.
-
-## [0.0.5] - 2026-06-05
-
-Security release — two highs and several mediums from a multi-agent audit, plus
-follow-up hardening. All findings were adversarially verified before fixing.
-
-### Security — Fixed
-
-- **Route param constraints are now tested against the DECODED value** (`router/trie.ts`). Previously the constraint ran against the raw percent-encoded segment while the handler received the decoded value, so `%2f`/`%2e`/`%00` smuggled `/`, `.`, or NUL past a constraint written as a filter (e.g. `:file([^/]+)` used as a traversal guard). **(High)**
-- **Timed-out request contexts are poisoned and dropped from the pool** instead of being reused (`context/pool.ts`, `app.ts`, `IngeniumContext._timedOut`). The orphan-write guard only covered the body writers; an orphaned handler's `ctx.set()`/`ctx.status()` could land on the next request's recycled context (cross-request header/status bleed). Poisoned contexts are now never rebound. **(High)**
-- **JWKS SSRF guard normalizes IPv4-mapped IPv6** (`jwt/jwks.ts`). `::ffff:127.0.0.1` / `::ffff:169.254.169.254` / `::ffff:10.0.0.5` (and the hex forms `new URL()` canonicalizes to) are collapsed to their embedded IPv4 and blocked. Also blocks `0.0.0.0/8`, and adds DNS resolve-and-check so a hostname that resolves into private/loopback/link-local space is rejected. **(Medium)**
-- **Sessions are no longer persisted until written to** (`session/middleware.ts`). New `SessionOptions.saveUninitialized` (default `false`) — empty anonymous sessions are no longer stored/cookied by default, closing a cookieless-flood memory-DoS against the in-memory store. The session `MemoryStore` is now bounded (`maxEntries`, default 100k, LRU eviction). **(Medium)**
-- **Default error boundary no longer leaks raw exception messages in production** (`app.ts`). A thrown non-`IngeniumError` now serializes a generic `Internal Server Error` in production (raw message only when `NODE_ENV !== 'production'`), matching the RFC 7807 serializer. `IngeniumError` messages remain surfaced. **(Medium)**
-- **SSE framing fields are sanitized** (`sse/sse.ts`). CR/LF is stripped from `event`/`id`/comment values and `data` is CRLF-normalized, preventing SSE field/event injection (response-splitting analog). Non-finite `retry` is ignored. **(Medium)**
-- **The WebSocket adapter now enforces `maxRequestBytes`** (`ws/ws-node-adapter.ts`). Enabling WebSockets previously dropped the transport-level body cap, leaving `ctx.body.stream()` consumers uncapped. Body-size enforcement is extracted to `transport/body-limit.ts` and shared by both Node adapters so they can't drift. **(Medium)**
-- **Static serving resolves symlinks** (`static/middleware.ts`). New `StaticOptions.symlinks` (default `'deny'`) realpath-resolves the final target and 403s if it escapes the root, closing the in-root-symlink-points-out escape. Set `'allow'` to opt out.
-- **Rate limiter warns when defaulting to the in-process store** (dev-only), and `MultipartFile.filename` is documented as untrusted (traversal vector for naive disk writes).
-
-### Added
-
-- `StaticOptions.symlinks`, `SessionOptions.saveUninitialized`, session `MemoryStore` `maxEntries`.
 
 ## [0.1.0-alpha] - 2026-05-12
 
@@ -207,5 +413,5 @@ the production-grade middleware required for non-trivial deployments.
   see the JSDoc warning. Production deployments behind a proxy must
   configure `trustProxy` or supply a custom `keyGenerator`.
 
-[Unreleased]: https://github.com/ingenium/ingenium/compare/v0.1.0-alpha...HEAD
-[0.1.0-alpha]: https://github.com/ingenium/ingenium/releases/tag/v0.1.0-alpha
+[Unreleased]: https://github.com/IngeniumFramework/Ingenium/commits/main
+[0.0.6]: https://www.npmjs.com/package/ingenium/v/0.0.6

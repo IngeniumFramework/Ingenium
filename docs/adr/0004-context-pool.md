@@ -54,6 +54,26 @@ to a fresh `{}`, headers re-bound to the new req, `_written` back to false).
 The `state` object is *not* pooled — it's reallocated on reset to avoid
 cross-request data leaks if a middleware stashed something.
 
+### Update (2026-12-23): contexts that are discarded
+`reset()` only clears the fields the class declares. Anything else that a request
+put on the instance would be visible to the next one, which turns a check such as
+`if (ctx.user)` into an auth bypass. `release()` therefore discards a context
+instead of returning it to the free list when:
+
+- it, or `ctx.body`, has properties the class does not declare (`ctx.user = ...`,
+  `ctx.session`, a decorator),
+- `ctx.body` was replaced, or the context was frozen,
+- its request timed out, because the orphaned handler may still write to it.
+
+Deleting or clearing the extra properties was rejected: `delete` puts the object
+in dictionary mode, `undefined` leaves `'user' in ctx` true, and a non-writable
+property cannot be cleared. A new context costs about as much as `reset()`.
+Releasing a context twice is a no-op. Apps that use decorators or sessions
+therefore do not benefit from the pool.
+
+`state` is a fresh `Object.create(null)`, not `{}` as written above, so that keys
+such as `constructor` are absent unless the app sets them.
+
 ## Consequences
 
 Positive:

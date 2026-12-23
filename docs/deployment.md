@@ -2,18 +2,17 @@
 
 Ingenium is intentionally minimal at the network edge: it does not terminate TLS, run as a process supervisor, or ship its own observability layer. The job of the surrounding stack is to handle those things, and the framework is designed to slot in cleanly behind a reverse proxy.
 
-This guide covers the patterns we recommend for production. Examples assume `ingenium` v0.1.0-alpha. Ingenium requires Node.js 20+; Node 24 LTS is recommended (see `.nvmrc`). The published packages are built targeting node20 syntax, so they run on Node 20 through 24.
+This guide covers the patterns we recommend for production. Ingenium requires Node.js 20+; Node 24 LTS is recommended (see `.nvmrc`). Set `NODE_ENV=production`: it turns off development warnings, hides the messages of unexpected errors from clients, and makes session cookies `Secure`.
 
 ---
 
 ## Behind nginx
 
-Recommended for self-hosted deployments. Nginx terminates TLS, sets `X-Forwarded-*` headers, and proxies to Ingenium over a Unix socket or `127.0.0.1`.
+Recommended for self-hosted deployments. Nginx terminates TLS, sets `X-Forwarded-*` headers, and proxies to Ingenium over `127.0.0.1`.
 
 ```nginx
 upstream ingenium_app {
   server 127.0.0.1:3000 keepalive 32;
-  # or: server unix:/var/run/ingenium.sock;
   keepalive_timeout 60s;
 }
 
@@ -44,7 +43,7 @@ Match in your app:
 const app = ingenium({ trustProxy: 'loopback' })
 ```
 
-`'loopback'` trusts `127.0.0.0/8` and `::1` — exactly the nginx-on-localhost case. `ctx.ip`, `ctx.protocol`, and `ctx.hostname` will then reflect the original client.
+`'loopback'` trusts `127.0.0.0/8` and `::1` — exactly the nginx-on-localhost case. `ctx.ip`, `ctx.protocol`, and `ctx.hostname` will then reflect the original client. Without `trustProxy`, every client seems to have the address of the proxy, and [`rateLimit`](./api/middleware.md#ingeniumratelimitopts) treats them all as one.
 
 ---
 
@@ -67,8 +66,8 @@ App config: same as nginx — `trustProxy: 'loopback'`.
 CDNs sit on public IPs you don't control. `'loopback'` and `'uniquelocal'` keywords won't cover them.
 
 ```ts
-// Option 1: trust the entire chain (simplest, fine if your origin is firewalled
-// to only accept connections from the CDN).
+// Option 1: trust the entire chain. Only safe if a firewall accepts nothing but the
+// CDN: any other client can claim any address. Warns in development.
 const app = ingenium({ trustProxy: true })
 
 // Option 2: explicitly list the CDN's published IP ranges.
@@ -96,7 +95,7 @@ Multi-stage Dockerfile with a non-root runtime user.
 
 ```dockerfile
 # ── build stage ───────────────────────────────────────────────────────────────
-FROM node:22-slim AS build
+FROM node:24-slim AS build
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
@@ -106,20 +105,23 @@ COPY tsconfig.json ./
 # RUN npx tsup
 
 # ── runtime stage ─────────────────────────────────────────────────────────────
-FROM node:22-slim
+FROM node:24-slim
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/src ./src
 COPY package*.json ./
 
+ENV NODE_ENV=production
 USER node
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
   CMD node -e "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1))"
 
-CMD ["node", "--experimental-strip-types", "src/index.ts"]
+CMD ["node", "src/index.ts"]
 ```
+
+Node 24 runs TypeScript files directly. On Node 20, compile first or use `tsx`; on Node 22, add `--experimental-strip-types`.
 
 Compose snippet:
 
@@ -133,7 +135,7 @@ services:
     restart: unless-stopped
 ```
 
-`init: true` is critical: without it, Node runs as PID 1 and may not receive `SIGTERM` from `docker stop`, breaking graceful shutdown.
+`init: true` runs a small init process as PID 1, which forwards signals and cleans up child processes. Node as PID 1 ignores `SIGTERM` unless the app handles it, as `gracefulShutdown` does.
 
 ---
 
@@ -175,6 +177,22 @@ const server = await app.listen(cfg.PORT, cfg.HOST)
 
 ---
 
+## Limits
+
+```ts
+const app = ingenium({
+  trustProxy: 'loopback',
+  requestTimeoutMs: 30_000,        // default: none
+  maxRequestBytes: 10_000_000,     // default: 2 MiB
+})
+```
+
+- **`requestTimeoutMs`** answers 503 when a handler takes too long. The handler itself keeps running, so give database and HTTP calls their own timeouts too.
+- **`maxRequestBytes`** limits every request body. `ctx.body.json()` and the other parsers stop at 100 kB unless you pass a higher limit per call.
+- Clients that send slowly are limited by Node on HTTP/1.1, and by the [adapter options](./api/transports.md#http2adapteroptions) on HTTP/2. Clients that stop reading are disconnected after 120 seconds ([`responseStallTimeoutMs`](./api/transports.md#nodeadapteroptions)).
+
+---
+
 ## Graceful shutdown
 
 Wire `gracefulShutdown` after `listen()`. Without it, SIGTERM kills the server immediately and in-flight requests are dropped.
@@ -182,25 +200,25 @@ Wire `gracefulShutdown` after `listen()`. Without it, SIGTERM kills the server i
 ```ts
 import { ingenium, gracefulShutdown } from 'ingenium'
 
+const cfg = loadConfig()
 const app = ingenium()
 const server = await app.listen(cfg.PORT, cfg.HOST)
 
 gracefulShutdown(server, {
-  gracefulTimeoutMs: 10_000,         // force-close idle keep-alives after 10s
+  gracefulTimeoutMs: 10_000,         // close remaining connections after 10s
   signals: ['SIGTERM', 'SIGINT'],
   onShutdown: async () => {
-    await db.close()
-    await queue.flush()
+    await db.close()                 // requests and jobs are done by now
   },
 })
 ```
 
 Behavior on signal:
-1. Stop accepting new connections immediately.
-2. Wait for in-flight HTTP requests to complete naturally.
-3. After `gracefulTimeoutMs`, force-destroy any idle keep-alive sockets so `close()` resolves.
-4. Run your `onShutdown` cleanup (database, queue, etc).
-5. `process.exit(0)`.
+1. Stop accepting new connections and stop cron timers.
+2. Wait for in-flight requests and running queue jobs. Jobs get up to `queueDrainTimeoutMs` (10 seconds by default).
+3. After `gracefulTimeoutMs`, destroy the connections that are still open.
+4. Run your `onShutdown` cleanup (database, log flush, etc).
+5. Exit with code 0, or 1 if a step failed.
 
 A second signal during shutdown → immediate `process.exit(1)` (force quit).
 
@@ -214,7 +232,7 @@ Ingenium doesn't ship a logger; bring your own. The plugin pattern below gives y
 
 ```ts
 import pino from 'pino'
-import { ingenium, type IngeniumPlugin } from 'ingenium'
+import { ingenium, type IngeniumContext, type IngeniumPlugin } from 'ingenium'
 import { randomUUID } from 'node:crypto'
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? 'info' })
@@ -247,7 +265,13 @@ const observability: IngeniumPlugin = (app) => {
 await app.register(observability)
 ```
 
-OpenTelemetry: there isn't a first-party instrumentation yet. The plugin lifecycle (`onRequest`, `onResponse`, `onError`) gives you the hook points to wire OTel manually; a dedicated instrumentation package is roadmap'd for v0.2.
+OpenTelemetry: there isn't a first-party instrumentation yet. The plugin lifecycle (`onRequest`, `onResponse`, `onError`) gives you the hook points to wire OTel manually; a dedicated package does not exist yet.
+
+---
+
+## Several instances
+
+The default stores for sessions, rate limits, idempotency keys and queues keep their data in the process. With more than one instance, use the stores from [`ingenium-redis`](../packages/ingenium-redis). `app.cron()` jobs run in every instance; take a lock in the handler if a job must run once.
 
 ---
 
@@ -290,11 +314,13 @@ User=node
 WorkingDirectory=/opt/ingenium
 Environment="NODE_ENV=production"
 EnvironmentFile=/etc/ingenium/env
-ExecStart=/usr/bin/node --experimental-strip-types src/index.ts
+# Node 24; see the Docker section for older versions
+ExecStart=/usr/bin/node src/index.ts
 Restart=on-failure
 RestartSec=2
 KillSignal=SIGTERM
-TimeoutStopSec=15        # > gracefulTimeoutMs
+# Longer than gracefulTimeoutMs
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
@@ -305,7 +331,6 @@ WantedBy=multi-user.target
 ```sh
 pm2 start src/index.ts --name ingenium \
   --interpreter node \
-  --interpreter-args="--experimental-strip-types" \
   --kill-timeout 15000
 ```
 
@@ -341,14 +366,18 @@ spec:
 
 ## Pre-flight checklist
 
-Before pushing a Ingenium app to production, verify:
+Before pushing an Ingenium app to production, verify:
 
+- [ ] `NODE_ENV=production`
+- [ ] `requestTimeoutMs` set, and `maxRequestBytes` fits your largest upload
+- [ ] Redis stores in use if you run more than one instance
 - [ ] `trustProxy` set correctly for your edge (loopback / CIDR list / `true`)
 - [ ] `gracefulShutdown(server, { gracefulTimeoutMs })` wired after `listen()`
-- [ ] `sessionMiddleware` (if used) has rotated `secret: [...]` from a secrets manager
-- [ ] `ingenium.csrf({ secret })` enabled for any cookie-authenticated mutating routes
-- [ ] `ingenium.cors({ origin })` configured to your actual allowed origins (no `'*'` with credentials)
-- [ ] `ingenium.rateLimit({ windowMs, limit })` on auth endpoints at minimum
+- [ ] `sessionMiddleware` (if used) takes its `secret` from a secrets manager, as an array when you rotate it
+- [ ] `ingenium.csrf({ secret, sessionBinding })` enabled for any cookie-authenticated mutating routes
+- [ ] `ingenium.cors({ origin })` configured to your actual allowed origins (no `'*'` or `true` with credentials)
+- [ ] `origin` set on every WebSocket route that relies on cookies
+- [ ] `ingenium.rateLimit({ windowMs, max })` on auth endpoints at minimum
 - [ ] `ingenium.static(...)` is NOT being used to serve user-uploaded content from a public directory unsanitized
 - [ ] Body size limits are appropriate for each endpoint (`ctx.body.json(schema, maxBytes)`)
 - [ ] Error handler logs server-side context but does not leak stack traces to clients

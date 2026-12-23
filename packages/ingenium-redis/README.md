@@ -6,21 +6,22 @@ Redis-backed stores for Ingenium. Drop-in replacements for the in-memory default
 npm install ingenium ingenium-redis redis
 ```
 
-The package peer-depends on [`ingenium`](../ingenium) and is duck-typed against [`node-redis`](https://github.com/redis/node-redis) v4+ (`@redis/client`). ioredis users can shim the client interface in ~10 lines — see [`src/client.ts`](src/client.ts).
+The package peer-depends on [`ingenium`](../ingenium) and accepts a [`node-redis`](https://github.com/redis/node-redis) client of version 4, 5 or 6 as it is. ioredis needs [a small wrapper](#ioredis-users).
 
 ---
 
 ## Why this exists
 
-The core package ships in-memory stores for sessions, idempotency, and rate-limit. They're fine for single-process development and tests, but **they don't share state across replicas**. With two pods behind a load balancer you get three concrete bugs:
+The core package ships in-memory stores for sessions, idempotency, rate limits and queues. They're fine for single-process development and tests, but **they don't share state across replicas**. With two pods behind a load balancer you get concrete bugs:
 
 | Concern | Single replica | Two+ replicas without Redis |
 |---|---|---|
 | Sessions | login works | request bounces to pod B → user is logged out |
 | Idempotency | retry replays cached response | retry hits pod B → handler runs twice → duplicate charge |
 | Rate-limit | 100 req/min enforced | each pod allows 100 → effective limit becomes `100 × replicas` |
+| Queues | jobs run in this process | jobs are lost when their pod restarts |
 
-All three stores in this package keep state in Redis so the replicas agree.
+The four stores in this package keep state in Redis so the replicas agree.
 
 ---
 
@@ -35,7 +36,6 @@ import {
   RedisSessionStore,
   RedisIdempotencyStore,
   RedisRateLimitStore,
-  RedisQueueStore,
 } from 'ingenium-redis'
 
 const redis = createClient({ url: process.env.REDIS_URL })
@@ -48,14 +48,14 @@ app.use(sessionMiddleware({
   store: new RedisSessionStore({ client: redis }),
 }))
 
-app.use(ingenium.idempotency({
-  store: new RedisIdempotencyStore({ client: redis }),
-}))
-
 app.use(ingenium.rateLimit({
   windowMs: 60_000,
   max: 100,
   store: new RedisRateLimitStore({ client: redis }),
+}))
+
+app.use(ingenium.idempotency({
+  store: new RedisIdempotencyStore({ client: redis }),
 }))
 
 const server = await app.listen(Number(process.env.PORT ?? 3000), '0.0.0.0')
@@ -81,7 +81,12 @@ new RedisSessionStore({
 })
 ```
 
-Implements [`SessionStore`](../ingenium/src/session/types.ts). Session payloads are stored as JSON; TTL is enforced by Redis via `SET ... EX`. The `touch(id, ttlSeconds)` method maps to `EXPIRE` for rolling sessions.
+Implements [`SessionStore`](../ingenium/src/session/types.ts). Session payloads are stored as JSON; TTL is enforced by Redis via `SET ... EX`. `touch(id, ttlSeconds)` maps to `EXPIRE` for rolling sessions and tells whether the session existed.
+
+Two methods keep a logout from being undone by a request that is still running:
+
+- `replace` saves a session only if it still exists. It runs as a script, so a Redis ACL must allow `EVAL` for this store.
+- `rename` backs `session.regenerate()`. It deletes the old id and writes the new one only if the delete found something. If the process dies between the two commands, the user is logged out.
 
 ### `RedisIdempotencyStore`
 
@@ -105,15 +110,16 @@ new RedisRateLimitStore({
 
 Implements [`RateLimitStore`](../ingenium/src/rate-limit/types.ts). Each hit runs a single Lua script server-side that does `INCR + PEXPIRE-if-new + PTTL` atomically — no race where two replicas both think they own the first hit, no race where the counter exists without a TTL.
 
-`resetAt` is computed from `PTTL` on the server, so the value is consistent across replicas even with clock drift between them.
+The window itself lives in Redis, so all replicas agree when it ends. `resetAt` is the remaining `PTTL` plus the clock of the replica that answers.
 
 ### `RedisQueueStore`
 
 ```ts
 new RedisQueueStore<TData>({
   client: RedisClientLike,
-  prefix?: string,   // default 'ingenium:queue:'
-  // now?: () => number   // test-only clock override
+  prefix?: string,                // default 'ingenium:queue:'; one per queue
+  visibilityTimeoutMs?: number,   // default 300_000 (5 minutes)
+  maxFailed?: number,             // default: keep all dead-lettered jobs
 })
 ```
 
@@ -122,35 +128,48 @@ Implements [`QueueStore`](../ingenium/src/jobs/types.ts) — the persistence lay
 Pass it as the `store` option to `app.queue`:
 
 ```ts
-app.queue('emails', {
-  store: new RedisQueueStore({ client: redis }),
+app.queue<{ to: string }>('emails', {
+  store: new RedisQueueStore({ client: redis, prefix: 'ingenium:queue:emails:' }),
   retries: { attempts: 5, backoffMs: (n) => 1000 * 2 ** n },
 }, async (job) => {
   await sendEmail(job.data)   // throw → retried per policy → DLQ when exhausted
 })
 ```
 
-**Data model** (per `prefix`): a ZSET `pending` (score = ready-time ms, member = id) for FIFO + delay ordering, a HASH `jobs` (id → `{data, attempt}`), a SET `inflight` of delivered-but-unacked ids, a LIST `failed` (dead-letter), and an INCR `seq` counter for ids.
+**Give every queue its own `prefix`.** Two queues with the same prefix take each other's jobs. On Redis Cluster the prefix also needs a hash tag, as in `'{ingenium:queue:emails}:'`, because the scripts use several keys at once.
 
-**Atomicity**: every operation — including `next`, `retry`, and `fail` — runs as a single Lua `EVAL`. `next()` does `ZRANGEBYSCORE -inf <now> LIMIT 0 1` then `ZREM` + `SADD inflight` in one script, so two workers can never double-deliver a job. `retry` bumps the attempt counter in the hash and re-adds to `pending` at `now + delayMs`. The current wall clock is passed in as an argument so delayed/FIFO ordering is server-authoritative.
+**Delivery is at least once, so workers must be idempotent.** While a job runs, the store renews its claim three times per `visibilityTimeoutMs`. If the worker process dies, the job goes to another worker when that time is over, and this counts as an attempt. The setting therefore limits how soon a crashed worker's jobs come back, not how long a job may take. It must be longer than the longest time your process blocks its event loop. `0` turns redelivery off.
 
-**Delivery is at-least-once.** A job `next()`-ed by a worker that crashes before `ack`/`retry`/`fail` stays in `inflight` (not auto-redelivered — there's no visibility-timeout sweeper, matching the in-memory store). Add a reaper over the `inflight` set if you need crash recovery; the data model supports it.
+**If Redis cannot be reached when a job ends:**
 
-`size()` counts pending **including delayed** jobs (`ZCARD`), mirroring the in-memory store. `failedCount()` is `LLEN` of the dead-letter list.
+- A job that failed comes back as its next attempt after `visibilityTimeoutMs`.
+- For a job that succeeded, the store repeats the acknowledgement every second and takes no other job until it got through. The job can still run twice if the process exits first, or if the outage is longer than `visibilityTimeoutMs`.
+
+**Data model** (per `prefix`): a ZSET `pending` (score = ready-time ms, member = id) for FIFO + delay ordering, a HASH `jobs` with the fields `<id>` (payload) and `<id>:a` (attempts), a SET `inflight` of delivered ids, a ZSET `leases` with their deadlines, a LIST `failed` (dead-letter), and an INCR `seq` counter for ids. Every operation runs as a single Lua `EVAL`, so two workers never take the same job at the same time.
+
+Ready-times and deadlines use the clock of the replica that makes the call. Keep the clocks of your servers in sync.
+
+An idle queue asks Redis for work once per second. Change this with `pollIntervalMs` in the options of `app.queue`.
+
+`size()` counts pending **including delayed** jobs (`ZCARD`), mirroring the in-memory store. `failedCount()` is `LLEN` of the dead-letter list. That list has no expiry, so set `maxFailed` or call `clearFailed()`.
 
 ### `RedisClientLike`
 
-The minimal client interface the three stores depend on. node-redis v4+ instances satisfy it directly:
+The part of the client that the stores use. A node-redis client satisfies it directly:
 
 ```ts
 interface RedisClientLike {
   get(key: string): Promise<string | null>
-  set(key: string, value: string, options?: { EX?: number; PX?: number; NX?: boolean }): Promise<string | null>
-  del(key: string | readonly string[]): Promise<number>
+  set(key: string, value: string, options?: RedisSetOptions): Promise<string | null>   // EX or PX, and NX
+  del(key: string | string[]): Promise<number>
   expire(key: string, seconds: number): Promise<boolean | number>
-  eval(script: string, options: { keys: readonly string[]; arguments: readonly string[] }): Promise<unknown>
+  eval(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>
 }
 ```
+
+### TTLs
+
+Fractional TTLs are rounded up. A TTL of zero or less deletes the entry, and `NaN` or `Infinity` throws a `RangeError`.
 
 ### ioredis users
 
@@ -180,7 +199,7 @@ const client: RedisClientLike = {
 
 The stores deliberately do not own the Redis connection. You're responsible for:
 
-1. Creating the client (`createClient(...)`) — one shared instance for all three stores is correct, since node-redis pipelines internally.
+1. Creating the client (`createClient(...)`) — one shared instance for all stores is correct, since node-redis pipelines internally.
 2. Calling `.connect()` before using any store.
 3. Wiring `client.quit()` into your graceful-shutdown hook so in-flight commands flush before the process exits.
 
@@ -188,17 +207,17 @@ If you're using `gracefulShutdown`, drop `onShutdown: () => redis.quit()` into i
 
 ---
 
-## Sharing one client across replicas
+## Sharing one client between stores
 
-Yes, share one `createClient()` instance per replica across all three stores. node-redis multiplexes commands onto a single connection automatically; opening three connections (one per store) just wastes file descriptors and burns connection slots on your Redis tier.
+Use one `createClient()` instance per replica for all stores. node-redis multiplexes commands onto a single connection automatically; opening one connection per store just wastes file descriptors and burns connection slots on your Redis tier.
 
-For high-throughput deployments, consider running node-redis in cluster mode and letting it shard keys across nodes; the three stores' key formats (`ingenium:sess:`, `ingenium:idem:`, `ingenium:rl:`) are all single-key operations, so they shard cleanly.
+For high-throughput deployments, consider running node-redis in cluster mode and letting it shard keys across nodes; the session, idempotency and rate-limit stores never use two keys in one command, so they shard cleanly. Queues need a hash tag, see [`RedisQueueStore`](#redisqueuestore).
 
 ---
 
 ## Migration from in-memory
 
-There's no migration step for sessions or idempotency — both are ephemeral by design, and existing in-memory entries can simply be discarded at deploy time. Users will be logged out once; idempotency keys will replay until the original TTL would have expired (24h by default).
+There is no migration step. In-memory entries are gone when the process restarts: users are logged out once, and a client that retries a request from before the deploy runs it again.
 
 For rate-limit, switching stores resets all counters. If you care about not letting that be exploited at the deploy boundary, briefly halve `max` during the rollout.
 

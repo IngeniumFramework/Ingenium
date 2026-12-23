@@ -1,6 +1,24 @@
 # Built-in middleware
 
-Everything below ships in the core `'ingenium'` package — no extra installs. Most are exposed as static helpers on the `ingenium` factory (`ingenium.json`, `ingenium.cors`, `ingenium.static`, `ingenium.sse`, `ingenium.rateLimit`); a few are named exports (`sessionMiddleware`, `startKeepAlive`).
+Everything below ships in the core `'ingenium'` package — no extra installs. Most are exposed as static helpers on the `ingenium` factory (`ingenium.json`, `ingenium.cors`, `ingenium.static`, `ingenium.sse`, `ingenium.rateLimit`, `ingenium.idempotency`, `ingenium.problemDetails`); a few are named exports (`sessionMiddleware`, `startKeepAlive`).
+
+## Calling `next()`
+
+Middleware that lets the request continue must `await next()` or `return next()`.
+
+```ts
+app.use(async (ctx, next) => {
+  const start = Date.now()
+  await next()
+  ctx.set('x-response-time', `${Date.now() - start}ms`)
+})
+```
+
+If you call `next()` without either, the framework thinks the middleware is done and ends the request, while the handler is still running. The client gets an empty or wrong response, and the handler may then write to a context that already belongs to another request. An error in the handler becomes an unhandled rejection. The same goes for callbacks: wrap `setTimeout(next, 100)` in a promise that you await.
+
+To stop the request, write a response and return without calling `next()`. Call `next()` only once: a second call runs the handler again. With the environment variable `INGENIUM_DEBUG=1` it throws instead.
+
+---
 
 ## `ingenium.json(opts?)` and `ingenium.urlencoded(opts?)`
 
@@ -9,13 +27,13 @@ ingenium.json(opts?: { limit?: number }): IngeniumMiddleware
 ingenium.urlencoded(opts?: { limit?: number }): IngeniumMiddleware
 ```
 
-**Both are zero-cost no-op stubs.** Body parsing in Ingenium is lazy — `ctx.body.json()` and `ctx.body.urlencoded()` parse on demand. These factories exist so existing Express migration code (`app.use(express.json())`) compiles and reads naturally without rewriting. The `limit` option is currently ignored; pass `maxBytes` directly to the body method instead.
+**Both are zero-cost no-op stubs.** Body parsing in Ingenium is lazy — `ctx.body.json()` and `ctx.body.urlencoded()` parse on demand. These factories exist so existing Express migration code (`app.use(express.json())`) compiles and reads naturally without rewriting. The `limit` option is currently ignored; pass `maxBytes` directly to the body method instead. `maxRequestBytes` (2 MiB by default) still applies, so raise it too: `ingenium({ maxRequestBytes: 5_000_000 })`.
 
 ```ts
 app.use(ingenium.json())                    // no-op
 app.post('/users', async (ctx) => {
-  const body = await ctx.body.json(undefined, 5_000_000)  // 5 MiB cap here
-  // ...
+  const body = await ctx.body.json(undefined, 5_000_000)  // 5 MB cap here
+  return body
 })
 ```
 
@@ -33,8 +51,9 @@ Serve files from a directory.
 
 ```ts
 interface StaticOptions {
+  prefix?: string             // default ''; removed from the URL path before the file lookup
   index?: string | false      // default 'index.html' — serve when a directory is requested. false disables.
-  maxAge?: number             // default 0 — Cache-Control: max-age, in MILLISECONDS (Express convention)
+  maxAge?: number             // default 0; Cache-Control: max-age, in MILLISECONDS (Express convention)
   extensions?: string[]       // default [] — fallback extensions to try when path doesn't exist
   dotfiles?: 'allow' | 'deny' | 'ignore'  // default 'ignore' — call next()
   symlinks?: 'allow' | 'deny' // default 'deny' — realpath the target, 403 if it escapes root
@@ -44,10 +63,11 @@ interface StaticOptions {
 ### Features
 
 - **Weak ETags** of the form `W/"<size>-<mtime>"`.
-- **Conditional GET** via `If-None-Match` → 304. (`If-Modified-Since` is not honored — known gap, see [README](../../README.md#roadmap-and-known-gaps).)
-- **Range requests** — `Range: bytes=N-M` returns 206 with `Content-Range`.
+- **Conditional GET** via `If-None-Match` and `If-Modified-Since` → 304.
+- **`HEAD`** answers with the headers of the `GET`.
+- **Range requests** — `Range: bytes=N-M` returns 206 with `Content-Range`, and 416 when the range lies outside the file. `If-Range` is honored. A malformed or multi-part range gets the whole file.
 - **MIME negotiation** from extension via an internal map; unknown extensions fall back to `application/octet-stream`.
-- **Path traversal protection** — `..` segments resolving outside `root` return 403.
+- **Path traversal protection** — `..` segments return 403. Encoded slashes (`%2F`), `//` and `/./` are not served, so a file has exactly one URL and a guard on `/private` cannot be bypassed with another spelling.
 - **Symlink confinement** — with `symlinks: 'deny'` (default), the final target is `realpath`-resolved and a 403 is returned if it escapes `root`. This closes the escape where a symlink *inside* the root points outside it (the lexical `..` check can't see it). Set `symlinks: 'allow'` to skip the realpath check if you deliberately link assets in from outside the root.
 - **Dotfile policy** — `'ignore'` (default) calls `next()` so routes can 404, `'deny'` returns 403, `'allow'` serves normally.
 
@@ -55,13 +75,16 @@ interface StaticOptions {
 app.use(ingenium.static('./public'))
 
 app.use('/assets', ingenium.static('./public', {
+  prefix: '/assets',        // /assets/app.css → ./public/app.css
   maxAge: 60_000,
   extensions: ['html'],
   dotfiles: 'deny',
 }))
 ```
 
-Known gap: HEAD requests on static files currently fall through to `next()` instead of returning headers-only. Track in the [roadmap](../roadmap.md).
+Unlike in Express, `app.use('/assets', ...)` does not change the path the middleware sees. Without `prefix`, `/assets/app.css` is looked up at `./public/assets/app.css`.
+
+If earlier middleware has set `Cache-Control`, that value stays and `maxAge` is not used. A guard that sets `private, no-store` therefore keeps its files out of shared caches.
 
 ---
 
@@ -71,7 +94,7 @@ Known gap: HEAD requests on static files currently fall through to `next()` inst
 ingenium.cors(opts?: CorsOptions): IngeniumMiddleware
 ```
 
-Handle simple requests, preflights, and `Vary: Origin` whenever the origin is reflected from the request.
+Handle simple requests and preflights. `Vary: Origin` is set whenever the answer depends on the origin, also for requests that are refused or have no `Origin`, so that shared caches keep them apart.
 
 ### `CorsOptions`
 
@@ -81,7 +104,7 @@ interface CorsOptions {
   methods?: string[]                    // default GET HEAD PUT PATCH POST DELETE
   allowedHeaders?: string[]             // default: mirror Access-Control-Request-Headers
   exposedHeaders?: string[]             // default: header omitted
-  credentials?: boolean                 // default false; throws at construction with origin: '*'
+  credentials?: boolean                 // default false; throws at construction with origin '*' or true
   maxAge?: number                       // default: header omitted (preflight cache seconds)
   optionsSuccessStatus?: number         // default 204
 }
@@ -108,23 +131,39 @@ app.use(ingenium.cors({
 }))
 ```
 
+- With `credentials: true` you must name the origins. Reflecting any origin would let every site read your users' data.
+- Anchor a `RegExp` and escape its dots: `/^https:\/\/[a-z0-9-]+\.example\.com$/`. An unanchored one also matches look-alike hosts such as `example.com.other.test`, and warns in development.
+- `Origin: null` (sandboxed frames, local files) is never matched by `true` or a `RegExp`. List `'null'` in an array if you need it.
+
 ---
 
-## `ingenium.sse(ctx)` and `startKeepAlive(stream, intervalMs?)`
+## `ingenium.sse(ctx, opts?)` and `startKeepAlive(stream, intervalMs?)`
 
 ```ts
 import { sse, startKeepAlive } from 'ingenium'
 // or via the factory: ingenium.sse(ctx)
 
-function sse(ctx: IngeniumContext): SseStream
+function sse(ctx: IngeniumContext, options?: SseOptions): SseStream
 function startKeepAlive(stream: SseStream, intervalMs?: number): () => void
 ```
+
+### `SseOptions`
+
+```ts
+interface SseOptions {
+  maxBufferedBytes?: number   // default 4 MiB; Infinity disables
+}
+```
+
+Events for a client that reads too slowly are kept in memory. Once more than `maxBufferedBytes` are waiting, the next event disconnects that client and emits an `IngeniumSseBackpressureWarning`. An `EventSource` reconnects by itself.
+
+Nothing is sent before the handler returns, so events that you send inside the handler do not count, up to 16 times the limit. Start a long-running producer without awaiting it, as in the example below. Do not wait inside the handler for `send()` to return `true`.
 
 ### `SseStream`
 
 ```ts
 interface SseStream {
-  send(event: SseEvent | string): void
+  send(event: SseEvent | string): boolean   // false: the client is behind or gone
   comment(text: string): void
   close(): void
   readonly closed: boolean
@@ -148,7 +187,7 @@ Multi-line `data` is split per spec — each `\n` produces a separate `data:` li
 
 ### `startKeepAlive(stream, intervalMs = 15_000)`
 
-Send a `:keepalive` comment frame every `intervalMs` ms. Returns a cancel function. The interval timer is `unref()`'d so it never holds the event loop alive on its own; it also self-cancels when `stream.closed` becomes true.
+Send a `:keepalive` comment frame every `intervalMs` ms (above 0, at most 2,147,483,647; anything else throws a `RangeError`). Returns a cancel function. The interval timer is `unref()`'d so it never holds the event loop alive on its own; it also self-cancels when `stream.closed` becomes true.
 
 ```ts
 app.get('/events', (ctx) => {
@@ -179,8 +218,9 @@ Fixed-window in-memory rate limiter. Each key is allowed at most `max` requests 
 interface RateLimitOptions {
   windowMs?: number                                       // default 60_000
   max?: number                                            // default 100
-  keyGenerator?: (ctx: IngeniumContext) => string           // default reads X-Forwarded-For, then X-Real-IP, then 'unknown'
-  skip?: (ctx: IngeniumContext) => boolean                  // default: never skip
+  keyGenerator?: (ctx: IngeniumContext) => string | Promise<string>   // default: ctx.ip, IPv6 grouped
+  ipv6Subnet?: number                                     // default 64
+  skip?: (ctx: IngeniumContext) => boolean | Promise<boolean>         // default: never skip
   store?: RateLimitStore                                  // default: in-process MemoryStore
 }
 
@@ -192,22 +232,75 @@ interface RateLimitStore {
 
 The default `MemoryStore` is exported as `RateLimitMemoryStore` for tests. Its cleanup interval is `unref()`'d so it never holds the event loop alive. Swap in a Redis-backed store (or any other) when running multiple replicas — the store interface is Promise-returning so distributed implementations fit cleanly.
 
-### Default key-generator pitfall
+### Behind a proxy
 
-The default `keyGenerator` reads `X-Forwarded-For` (first hop) then `X-Real-IP`. **Without an upstream proxy that strips client-supplied values, both headers are forgeable** — an attacker can rotate `X-Forwarded-For: <random>` per request and never get rate-limited. In production behind a proxy:
-
-- Set `trustProxy` on the app (`ingenium({ trustProxy: 'loopback' })` for a local-only proxy).
-- Either supply a `keyGenerator: (ctx) => ctx.ip` (which will then walk the chain per your trust policy), or use a CIDR/keyword `trustProxy` that matches your actual edge.
-
-Throws at construction if `windowMs <= 0` or `max <= 0`.
+Clients are told apart by `ctx.ip`. Behind a reverse proxy that is the address of the proxy, so all clients share one limit until you set [`trustProxy`](./context.md#network-info):
 
 ```ts
+const app = ingenium({ trustProxy: 'loopback' })   // the proxy runs on this machine
+
 app.use(ingenium.rateLimit({
   windowMs: 60_000,
   max: 100,
-  keyGenerator: (ctx) => ctx.ip,
-  skip: (ctx) => ctx.path.startsWith('/health'),
+  skip: (ctx) => ctx.path === '/health',
 }))
+```
+
+- IPv6 clients are grouped by their `/64` network, because one customer usually has a whole `/64`. `ipv6Subnet` changes the size. A custom `keyGenerator` such as `(ctx) => ctx.ip` loses the grouping.
+- To limit by user, return the user id from `keyGenerator`. Do not return a header that the client can choose. Keys longer than 256 characters are hashed.
+- `windowMs` must be a positive number and `max` a positive integer; anything else throws at construction. For no limit, use `skip`.
+
+---
+
+## `ingenium.idempotency(opts?)`
+
+```ts
+ingenium.idempotency(opts?: IdempotencyOptions): IngeniumMiddleware
+```
+
+Lets clients retry safely. The first response to a request with an `Idempotency-Key` header is stored, and a repeat with the same key gets that response again without running the handler. Requests without the header pass through.
+
+```ts
+interface IdempotencyOptions {
+  header?: string                          // default 'Idempotency-Key'
+  store?: IdempotencyStore                 // default in-process IdempotencyMemoryStore
+  ttlSeconds?: number                      // default 86_400 (24 h)
+  scope?: (ctx: IngeniumContext) => string | Promise<string>   // default: the Authorization header
+  methods?: readonly HttpMethod[]          // default POST, PATCH, DELETE
+  cacheable?: (statusCode: number) => boolean   // default 2xx, 3xx, 4xx except 408, 425, 429
+  verifyRequest?: boolean                  // default true
+}
+```
+
+- `scope` keeps the keys of different callers apart. Without an `Authorization` header there is no default scope and nothing is stored. With cookie sessions, return the user id. Never return a constant, or one user can receive another's response.
+- A key that comes back with a different query string or body gets a 422 `IDEMPOTENCY_KEY_REUSED`. A body that the handler streamed or parsed as multipart is not compared.
+- If the handler completes after `requestTimeoutMs`, its response is lost. A retry then gets a 409 `IDEMPOTENCY_OUTCOME_UNKNOWN` until the TTL ends, so that the work is not done twice. If the handler threw, or passed an error status to `ctx.json()` or `ctx.halt()`, a retry runs normally.
+- Concurrent requests with the same key wait for the first one, within one process. Two replicas can still run the same key at the same moment.
+
+```ts
+app.use('/payments', ingenium.idempotency({ scope: (ctx) => String(ctx.state.userId) }))
+```
+
+Use a shared store, such as the one in [`ingenium-redis`](../../packages/ingenium-redis), when you run several replicas.
+
+---
+
+## `ingenium.problemDetails(opts?)`
+
+```ts
+ingenium.problemDetails(opts?: ProblemDetailsOptions): IngeniumMiddleware
+```
+
+Send errors as RFC 7807 `application/problem+json`: `type`, `title`, `status`, `detail` and `instance`. Register it first, so that it sees errors from all other middleware. The 404 and 405 for requests that match no route do not pass through middleware as errors and keep the default JSON shape.
+
+| Option | Default | Notes |
+|---|---|---|
+| `typeBaseUrl` | `'about:blank'` | Prefix for `type`; the error code is appended, as in `https://api.example.com/errors/not-found`. |
+| `includeStack` | `false` | Adds the stack trace. Do not use it in production. |
+| `instance` | `ctx.path` | Return `undefined` to leave the field out. |
+
+```ts
+app.use(ingenium.problemDetails({ typeBaseUrl: 'https://api.example.com/errors/' }))
 ```
 
 ---
@@ -230,6 +323,7 @@ interface SessionOptions {
   cookieName?: string                    // default 'ingenium.sid'
   maxAgeSeconds?: number                 // default 604_800 (7 days)
   rolling?: boolean                      // default false; refresh expiry on every request
+  saveUninitialized?: boolean            // default false; also save sessions nobody wrote to
   cookie?: SessionCookieOptions
   store?: SessionStore                   // default in-process SessionMemoryStore
 }
@@ -239,9 +333,13 @@ interface SessionCookieOptions {
   path?: string                          // default '/'
   httpOnly?: boolean                     // default true
   sameSite?: 'lax' | 'strict' | 'none'   // default 'lax'
-  secure?: boolean                       // default false
+  secure?: boolean                       // default: on when NODE_ENV is 'production'
 }
 ```
+
+A session is saved, and its cookie sent, once a handler writes to it. `saveUninitialized: true` saves every new session, which lets anonymous traffic fill the store.
+
+A `secure` cookie is only sent over HTTPS. `maxAgeSeconds` must be a positive number.
 
 ### `Session` (attached as `ctx.session`)
 
@@ -259,6 +357,8 @@ interface Session {
 
 Mutations (`set`, `delete`, `destroy`, `regenerate`) mark the session dirty so the middleware persists changes after the handler returns.
 
+If the user logged out while the request was running, `regenerate()` does not bring the session back: `get()` returns `undefined` for the old values, and only keys that this request added are saved. With `csrf({ storage: 'session' })`, `regenerate()` also [voids the CSRF token](./csrf.md#session).
+
 ### `SessionStore`
 
 ```ts
@@ -266,9 +366,19 @@ interface SessionStore {
   get(id: string): Promise<Record<string, unknown> | null>
   set(id: string, data: Record<string, unknown>, ttlSeconds: number): Promise<void>
   destroy(id: string): Promise<void>
-  touch?(id: string, ttlSeconds: number): Promise<void>   // optional, used by rolling sessions
+  touch?(id: string, ttlSeconds: number): Promise<void | boolean>   // optional, used by rolling sessions
+  replace?(id: string, data: Record<string, unknown>, ttlSeconds: number): Promise<boolean>   // recommended
+  rename?(oldId: string, newId: string, data: Record<string, unknown>, ttlSeconds: number): Promise<boolean>   // recommended
 }
 ```
+
+`replace` overwrites a session only if it still exists and tells whether it did. Implement it atomically (in Redis: `SET ... XX`), so that a request that is still running when the user logs out cannot save the session again.
+
+`rename` backs `regenerate()`. If `oldId` still exists, it removes it, stores the data under `newId` and resolves to `true`; otherwise it stores nothing and resolves to `false`. Let the removal decide: use the count that `DEL` returns in Redis, or the affected rows of an `UPDATE` in SQL.
+
+Both are optional. Without them the middleware checks with `get` first, and a logout that lands between the check and the write is missed.
+
+`touch` may resolve to `false` for a session that is gone.
 
 The default `SessionMemoryStore` is exported for tests. Swap in Redis/Postgres for clustered deployments — implementations must be safe to call concurrently for distinct ids; per-id ordering is the caller's concern.
 
@@ -285,12 +395,11 @@ declare module 'ingenium' {
 
 const app = ingenium()
 app.use(sessionMiddleware({
-  secret: [process.env.SESSION_SECRET!, ...rotatedSecrets],
-  cookie: { secure: true, sameSite: 'lax', httpOnly: true },
+  secret: process.env.SESSION_SECRET!,
 }))
 
 app.post('/login', async (ctx) => {
-  const { user } = await ctx.body.json()
+  const user = await checkPassword(await ctx.body.json(LoginSchema))
   await ctx.session.regenerate()              // fresh id against fixation
   ctx.session.set('userId', user.id)
   return { ok: true }

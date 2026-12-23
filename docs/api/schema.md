@@ -86,7 +86,7 @@ Each issue's `path` is dot-joined into a flat key on the `IngeniumValidationErro
 | `[{ key: 'items' }, 0, 'name']` | `'items.0.name'` |
 | `[Symbol('s')]` | `'Symbol(s)'` (via `String(seg)`) |
 
-Object segments with a `key` property are unwrapped (`seg.key`); other segments are stringified. Multiple issues with the same path overwrite each other in the map — the last issue wins, which is consistent with the v0.0.1 "one message per field" boundary serialization.
+Object segments with a `key` property are unwrapped (`seg.key`); other segments are stringified. Multiple issues with the same path overwrite each other in the map — the last issue wins, which matches the "one message per field" shape of the error response.
 
 ## Example
 
@@ -95,7 +95,7 @@ import { z } from 'zod'
 import { type } from 'arktype'
 
 // Zod schema — implements Standard Schema v1 in Zod v4+
-const A = z.object({ name: z.string(), email: z.email() })
+const A = z.object({ name: z.string(), email: z.string().email() })
 app.post('/zod',     async (ctx) => ctx.body.json(A))
 
 // ArkType — Standard Schema v1 native

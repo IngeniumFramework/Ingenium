@@ -1,7 +1,8 @@
 # ADR 0001: Radix trie router
 
 ## Status
-Accepted (2026-05-12)
+Accepted (2026-05-12). Matching of dead ends and optional params amended by
+[ADR 0007](0007-router-backtracking-and-optional-params.md).
 
 ## Context
 Routing is the single hottest piece of code in any HTTP framework — it runs
