@@ -1,5 +1,6 @@
 import type { RateLimitStore } from 'ingenium'
 import type { RedisClientLike } from './client.ts'
+import { toRedisTtl } from './ttl.ts'
 
 /**
  * Atomic fixed-window counter. INCR is atomic on its own; the `PEXPIRE`
@@ -7,15 +8,24 @@ import type { RedisClientLike } from './client.ts'
  * created. The trailing `PTTL` gives us the precise reset time without a
  * second round-trip and without trusting the caller's clock.
  *
+ * A counter found without an expiry (PTTL -1) gets one now. That state isn't
+ * reachable through this script, but a PERSIST, a restore, or another writer
+ * can cause it, and such a counter only grows: the client would stay blocked
+ * until somebody deletes the key by hand.
+ *
  * The comment marker on line 1 is load-bearing for the in-memory fake used
  * by the test suite — see test/fake-client.ts. Real Redis ignores it.
  */
-const HIT_SCRIPT = `-- INGENIUM_RATELIMIT_HIT v1
+const HIT_SCRIPT = `-- INGENIUM_RATELIMIT_HIT v2
 local current = redis.call('INCR', KEYS[1])
-if current == 1 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+local ttl = -1
+if current > 1 then
+  ttl = redis.call('PTTL', KEYS[1])
 end
-local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
 return {current, ttl}`
 
 export interface RedisRateLimitStoreOptions {
@@ -48,17 +58,23 @@ export class RedisRateLimitStore implements RateLimitStore {
   }
 
   async hit(key: string, windowMs: number): Promise<{ count: number; resetAt: number }> {
-    const result = (await this.client.eval(HIT_SCRIPT, {
+    // A window that is already over still has to count the hit, so the smallest
+    // valid expiry stands in for zero.
+    const window = toRedisTtl(windowMs, 'RedisRateLimitStore: windowMs') ?? 1
+    const result = await this.client.eval(HIT_SCRIPT, {
       keys: [this.prefix + key],
-      arguments: [String(windowMs)],
-    })) as [number, number]
+      arguments: [String(window)],
+    })
 
     if (!Array.isArray(result) || result.length !== 2) {
       throw new Error(
         `RedisRateLimitStore: unexpected EVAL result shape: ${JSON.stringify(result)}`,
       )
     }
-    const [count, ttlMs] = result
+    // Clients can be configured to return integers as strings. A string count
+    // would make `count > max` compare correctly but `count + 1` concatenate.
+    const count = Number(result[0])
+    const ttlMs = Number(result[1])
     return { count, resetAt: Date.now() + Math.max(0, ttlMs) }
   }
 

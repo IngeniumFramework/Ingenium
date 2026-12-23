@@ -1,5 +1,8 @@
+import { Buffer } from 'node:buffer'
 import { PassThrough } from 'node:stream'
 import type { IngeniumContext } from '../context/context.ts'
+import { assertByteLimit, ignoreError } from '../body/limit.ts'
+import { warnSafely } from '../util/warn.ts'
 
 /**
  * Strip CR and LF from a single-line SSE field value (`event`, `id`, comment).
@@ -35,6 +38,28 @@ export interface SseEvent {
   retry?: number
 }
 
+/** Options for {@link sse}. */
+export interface SseOptions {
+  /**
+   * How much unsent data (bytes) may pile up for a client that reads slower
+   * than you send. Default 4 MiB. Once the backlog is over this, the next event
+   * disconnects the client instead of being queued; an `EventSource` then
+   * reconnects by itself. Without a limit, one stalled client makes the process
+   * buffer every event until it runs out of memory. `Infinity` disables.
+   *
+   * Events sent before the handler returns do not count, because sending only
+   * starts then. They are limited to 16 times this value (64 MiB), which only
+   * stops a handler that never returns, such as `while (!stream.closed)`.
+   */
+  maxBufferedBytes?: number
+}
+
+/** Default for {@link SseOptions.maxBufferedBytes}. */
+const DEFAULT_MAX_BUFFERED_BYTES = 4 * 1024 * 1024
+
+/** Allowance for events queued before the handler returns, as a multiple of the above. */
+const UNSENT_FACTOR = 16
+
 /**
  * Handle for an open SSE connection. Returned by {@link sse}. Use `send()`
  * to push events, `comment()` for keep-alive frames, and `close()` to end
@@ -43,8 +68,15 @@ export interface SseEvent {
 export interface SseStream {
   /**
    * Send a single event. A bare string is treated as `{ data: <string> }`.
+   *
+   * Returns `false` when the client is falling behind (or the stream is
+   * closed), like `Writable.write()`: a producer that can wait or skip events
+   * should do so. Ignoring it is safe, see {@link SseOptions.maxBufferedBytes}.
+   *
+   * Do not wait for `true` inside the handler itself: nothing is sent until the
+   * handler returns, so start a long-running producer without awaiting it.
    */
-  send(event: SseEvent | string): void
+  send(event: SseEvent | string): boolean
   /** Write a comment line (`: <text>`). Useful for heartbeats / keep-alive. */
   comment(text: string): void
   /** End the response stream. Subsequent calls are no-ops. */
@@ -65,8 +97,11 @@ export interface SseStream {
  *     setTimeout(() => stream.close(), 1000)
  *   })
  */
-export function sse(ctx: IngeniumContext): SseStream {
+export function sse(ctx: IngeniumContext, options: SseOptions = {}): SseStream {
+  const maxBuffered = options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES
+  assertByteLimit('maxBufferedBytes', maxBuffered)
   const passthrough = new PassThrough()
+  passthrough.on('error', ignoreError)
 
   // SSE headers — set BEFORE ctx.stream() so the adapter can flush them.
   ctx.set('cache-control', 'no-cache')
@@ -80,14 +115,53 @@ export function sse(ctx: IngeniumContext): SseStream {
   passthrough.on('close', () => {
     closed = true
   })
+  // The adapter pauses us while the socket is full. `write()` alone notices one
+  // event too late, because the event that filled the socket passed straight
+  // through and left nothing queued here.
+  let paused = false
+  passthrough.on('pause', () => {
+    paused = true
+  })
+  passthrough.on('resume', () => {
+    paused = false
+  })
 
-  function write(chunk: string): void {
-    if (closed) return
+  // Bytes queued since the transport began to read. Everything before that piled
+  // up because the handler was still running, which is not the client's fault.
+  let queuedSinceStart = 0
+
+  function disconnect(reason: string): false {
+    closed = true
+    passthrough.destroy()
+    warnSafely(`ingenium.sse: ${reason}`, 'IngeniumSseBackpressureWarning')
+    return false
+  }
+
+  function write(chunk: string): boolean {
+    if (closed) return false
     if (!passthrough.writable) {
       closed = true
-      return
+      return false
     }
-    passthrough.write(chunk)
+    // Compares the backlog BEFORE this event, so a single event larger than the
+    // limit still reaches a client that is keeping up.
+    const queued = passthrough.writableLength + passthrough.readableLength
+    // `null` until something starts to consume the stream.
+    if (passthrough.readableFlowing === null) {
+      if (queued > maxBuffered * UNSENT_FACTOR) {
+        return disconnect(
+          `a handler queued more than ${maxBuffered * UNSENT_FACTOR} bytes of events without returning; ` +
+            'nothing is sent until it returns, so run the producer without awaiting it',
+        )
+      }
+    } else {
+      // Events leave in order, so what is left of the early ones goes first.
+      if (Math.min(queued, queuedSinceStart) > maxBuffered) {
+        return disconnect(`disconnected a client that fell more than ${maxBuffered} bytes behind`)
+      }
+      queuedSinceStart += Buffer.byteLength(chunk)
+    }
+    return passthrough.write(chunk) && !paused
   }
 
   return {
@@ -95,8 +169,8 @@ export function sse(ctx: IngeniumContext): SseStream {
       return closed
     },
 
-    send(eventOrString: SseEvent | string): void {
-      if (closed) return
+    send(eventOrString: SseEvent | string): boolean {
+      if (closed) return false
       const evt: SseEvent =
         typeof eventOrString === 'string' ? { data: eventOrString } : eventOrString
 
@@ -106,12 +180,14 @@ export function sse(ctx: IngeniumContext): SseStream {
       if (evt.id !== undefined) frame += `id: ${stripNewlines(evt.id)}\n`
       // retry must be a finite number; ignore anything else so a non-numeric
       // value (untyped JS callers) can't be concatenated into the frame.
-      if (typeof evt.retry === 'number' && Number.isFinite(evt.retry)) {
+      if (typeof evt.retry === 'number' && Number.isFinite(evt.retry) && evt.retry >= 0) {
         frame += `retry: ${Math.floor(evt.retry)}\n`
       }
 
+      // JSON.stringify returns undefined for undefined and functions, which
+      // untyped callers do pass; send an empty event instead of throwing.
       const dataStr =
-        typeof evt.data === 'string' ? evt.data : JSON.stringify(evt.data)
+        typeof evt.data === 'string' ? evt.data : (JSON.stringify(evt.data) ?? '')
       // Spec: split on newlines, emit one `data:` line per chunk. Normalize CRLF
       // and lone CR to LF first so an embedded `\r` can't act as a frame
       // terminator on spec-compliant clients.
@@ -120,7 +196,7 @@ export function sse(ctx: IngeniumContext): SseStream {
         frame += `data: ${line}\n`
       }
       frame += '\n'
-      write(frame)
+      return write(frame)
     },
 
     comment(text: string): void {

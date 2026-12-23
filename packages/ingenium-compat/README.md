@@ -40,9 +40,22 @@ native handlers and native middleware run at full speed.
 ## Supported middleware
 
 `cors`, `helmet`, `cookie-parser`, `morgan`, `express-rate-limit`,
-`compression`, `body-parser`, `express-session`, `multer`, and
+`compression`, `body-parser`, `express-session`, `multer`, `serve-static` and
 `passport.initialize` are verified end-to-end. `passport.authenticate` is
 partially supported (session-backed strategies need a session store).
+
+## Errors
+
+`next(err)`, a throw and a rejected promise all reach `app.onError`. A 4xx error made
+by `http-errors`, which `body-parser` and others use, arrives as an `IngeniumError`
+with the same status. The original error is in `err.cause`.
+
+## When a request ends early
+
+An Express middleware can end a request while the Ingenium handler behind it is still
+running, for example because the client aborted an upload. The client then gets the
+response of the middleware. Whatever the handler writes later is dropped. The
+handler itself is not cancelled, as with `requestTimeoutMs`.
 
 See [`COMPATIBILITY.md`](./COMPATIBILITY.md) for the full matrix, per-middleware
 notes, and how the shim works.

@@ -1,6 +1,6 @@
 {
   "name": "ingenium",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Express DX, Hono/Fastify throughput. A Node.js HTTP framework.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -20,7 +20,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && node scripts/optional-peer-types.mjs",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build"
   },
@@ -43,8 +43,8 @@
   "homepage": "https://github.com/IngeniumFramework/Ingenium#readme",
   "bugs": "https://github.com/IngeniumFramework/Ingenium/issues",
   "peerDependencies": {
-    "zod": "^3.23.0",
-    "ws": "^8.18.0"
+    "zod": "^3.23.0 || ^4.0.0",
+    "ws": "^8.23.0"
   },
   "peerDependenciesMeta": {
     "zod": {
@@ -55,8 +55,8 @@
     }
   },
   "devDependencies": {
-    "zod": "^3.23.0",
-    "ws": "^8.18.0",
+    "zod": "^4.6.6",
+    "ws": "^8.23.0",
     "@types/ws": "^8.5.0"
   }
 }

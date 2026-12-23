@@ -1,80 +1,180 @@
-# Ingenium Public API Contract (v0.0.1)
+# Ingenium Public API Contract (v0.0.6)
 
 This is the locked public API for downstream code (tests, compat shim, examples, benchmarks, docs). If you find a gap in this spec while implementing, **stop and ask**, do not invent an API.
 
 ## Imports
 
+Everything below is exported from `'ingenium'`. The package has a single entry
+point; deep imports are not supported.
+
 ```ts
+// App and router
 import {
-  ingenium,                       // function: creates IngeniumApp
-  Router,                         // function: creates a mountable Router
-  ScopedApp,                      // returned by app.scope() — facade for scoped registration
-  IngeniumContext,                // class
-  IngeniumBody,                   // class (on ctx.body)
-  IngeniumError,
-  IngeniumNotFoundError,
-  IngeniumUnauthorizedError,
-  IngeniumMethodNotAllowedError,
-  IngeniumPayloadTooLargeError,
-  IngeniumValidationError,
-  IngeniumBadRequestError,
-  type IngeniumHandler,
-  type IngeniumMiddleware,
-  type ExtractParams,
-  type HttpMethod,
-  type PluginTarget,              // structural type implemented by IngeniumApp + ScopedApp
-  type InjectRequest,             // synthetic request for app.inject()
-  type InjectResponse,            // captured response from app.inject()
+  ingenium,                       // creates an IngeniumApp; also the default export
+  IngeniumApp, Router, RouteBuilder, ScopedApp,
+  type IngeniumAppOptions, type IngeniumErrorHandler, type RouteOptions,
+  type InjectRequest, type InjectResponse,
+  type IngeniumHandler, type IngeniumMiddleware,
+  type HttpMethod, type ExtractParams, HTTP_METHODS,
+} from 'ingenium'
+
+// Context and body
+import {
+  IngeniumContext, IngeniumBody, type IngeniumQuery,
+  type IngeniumCookies, type CookieSetOptions, type CookieGetOptions, type CookieClearOptions,
+  type MultipartOptions, type MultipartResult, type MultipartFile,
+  isStandardSchema, type StandardSchemaV1, safeJsonStringify,
+} from 'ingenium'
+
+// Errors
+import {
+  IngeniumError, IngeniumBadRequestError, IngeniumUnauthorizedError, IngeniumNotFoundError,
+  IngeniumMethodNotAllowedError, IngeniumPayloadTooLargeError, IngeniumValidationError,
+  IngeniumHeaderInjectionError, IngeniumUnserializableError, IngeniumTimeoutError,
+  IngeniumHaltError, IngeniumCsrfError,
+} from 'ingenium'
+
+// Middleware. The first group is also available as ingenium.<name>().
+import {
+  static_, cors_, csrfMiddleware, rateLimit, idempotencyMiddleware, problemDetailsMiddleware,
+  openapiHandler, sse, startKeepAlive,
+  sessionMiddleware, compose, composeWithHandler,
+  type StaticOptions, type CorsOptions, type CsrfOptions, type RateLimitOptions,
+  type IdempotencyOptions, type ProblemDetailsOptions, type SessionOptions, type Session,
+  type SseOptions, type SseStream, type SseEvent,
+} from 'ingenium'
+
+// Stores
+import {
+  SessionMemoryStore, RateLimitMemoryStore, IdempotencyMemoryStore, MemoryQueueStore,
+  type SessionStore, type RateLimitStore, type IdempotencyStore, type QueueStore,
+  type IdempotencyMemoryStoreOptions, type MemoryQueueStoreOptions,
+} from 'ingenium'
+
+// Jobs
+import {
+  IngeniumQueue, QueueRegistry, IngeniumCronJob, CronRegistry, parseCronSpec, nextFireFrom,
+  type QueueOptions, type QueueWorker, type RetryPolicy, type FailedJob, type JobHandle,
+  type CronOptions, type CronHandler, type CronMatch,
+} from 'ingenium'
+
+// OpenAPI
+import {
+  generateOpenApi, type GenerateOpenApiOptions, type RouteDescriptor,
+  type SchemaConverter, type SchemaDirection, type OpenApiSpec,
+} from 'ingenium'
+
+// Transports, proxies and shutdown
+import {
+  NodeAdapter, Http2Adapter, Http2cAdapter, gracefulShutdown,
+  type Transport, type TransportHooks, type ListeningServer, type CloseOptions,
+  type NodeAdapterOptions, type Http2AdapterOptions, type Http2LimitOptions,
+  type ShutdownOptions,
+  compileTrustProxy, resolveForwarded, type TrustProxy, type ForwardedInfo,
+} from 'ingenium'
+
+// WebSockets (needs the optional peer dependency `ws`)
+import {
+  enableWebSockets, createWebSocketRegistrar, peerHasWs, WsNodeAdapter,
+  type WebSocketApp, type WebSocketMethods, type WebSocketHandler, type WebSocketHandlerOptions,
+  type WebSocketOriginOption, type WebSocketOriginVerifier, type EnableWebSocketsOptions,
+} from 'ingenium'
+
+// Plugins
+import {
+  HooksRegistry, DecoratorRegistry,
+  type IngeniumPlugin, type PluginTarget, type Hooks, type RegistrationEvent,
+  type Decorator, type LazyDecorator, type EagerDecorator,
 } from 'ingenium'
 ```
+
+Also exported, for libraries that build on the framework: `IngeniumContextPool`,
+`RouterTrie`, `TrieNode`, the negotiation helpers (`accepts`, `acceptsCharsets`,
+`acceptsLanguages`, `acceptsEncodings`, `parseAcceptHeader`, `selectBest`,
+`expandShorthand`, `sortByPreference`, `formatResponse`, `isFresh`,
+`computeEtag`, `respondJsonWithEtag`), `toProblemDetails`, and a shared default app in
+the style of Sinatra (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
+`use`, `before`, `after`, `onError`, `listen`, `defaultApp`).
+
+JWT and API-key authentication live in `ingenium-auth`.
 
 ## App
 
 ```ts
-const app = ingenium({ poolSize?: number })
+const app = ingenium({
+  poolSize?: number,               // default 1024
+  transport?: Transport,           // default NodeAdapter
+  trustProxy?: TrustProxy,         // default false
+  requestTimeoutMs?: number,       // default none; must be > 0
+  maxRequestBytes?: number,        // default 2 MiB; Infinity disables
+  queueDrainTimeoutMs?: number,    // default 10_000
+  cookieSecrets?: string | string[],  // first signs, all verify
+})
+// Invalid values throw here, not on the first request.
 
 app.use(mw: IngeniumMiddleware): this
-app.use(mountPath: string, mw: IngeniumMiddleware | Router): this
+app.use(prefix: string, mw: IngeniumMiddleware | Router): this
 
-app.get(path, handler)
-app.post(path, handler)
-app.put(path, handler)
-app.patch(path, handler)
-app.delete(path, handler)
-app.head(path, handler)
-app.options(path, handler)
-app.route(path)            // chainable: .get(h).put(h).delete(h).all(h)
+app.get(path, ...middleware, handler)    // also post, put, patch, delete, head, options
+app.get(path, options, ...middleware, handler)
+app.method(method, path, ...middleware, handler)
+app.route(path)                          // chainable: .get(h).put(h).delete(h).all(h)
+app.declare(name, factory)               // backs custom keys in `options`
+app.describe(method, path, meta: RouteDescriptor)
+// OpenAPI keys in `options`: response, requestBody, tags, summary, description,
+// parameters, deprecated, operationId, security
 
-// Inline OpenAPI options (peeled to describe() at registration):
-//   response, requestBody, tags, summary, description,
-//   parameters, deprecated, operationId, security
-// app.get('/users/:id', { tags: ['users'], summary: '...', response: UserSchema }, handler)
-app.route(path)            // chainable: .get(h).put(h).delete(h).all(h)
+app.before([pattern], handler)           // runs before the handler; calls next() for you
+app.after([pattern], handler)            // runs after the handler; calls next() for you
+app.onError(handler: IngeniumErrorHandler): this
 
-app.onError((err: unknown, ctx: IngeniumContext) => unknown | Promise<unknown>): this
-app.compose(): void                       // explicit pre-warm; auto-runs lazily on first request
-app.handle(ctx: IngeniumContext): Promise<void>  // dispatch entry, used by adapters
-app.listen(port: number, host?: string): Promise<{ port: number; close: () => Promise<void> }>
-app.inject(req: InjectRequest): Promise<InjectResponse>  // in-process test client (no socket)
-app.scope(prefix: string, register: (scope: ScopedApp) => void): this  // plugin/middleware scoping (before/after/use/routes confined to prefix)
+app.scope(prefix: string, register: (scope: PluginTarget) => void): this  // may be async
+app.register(plugin, opts?): Promise<this>
+app.decorate(name, factory)              // lazy, first read
+app.decorateRequest(name, factory)       // eager, start of request
+app.hooks                                // onRoute, onCompose, onRequest, onResponse, onError
 
-// Built-in middleware (no install required):
-ingenium.json(opts?:    { limit?: number }): IngeniumMiddleware     // sets ctx.body parsing default
-ingenium.urlencoded(opts?: { limit?: number }): IngeniumMiddleware
-// Note: these are zero-cost no-ops in v0.0.1 — body parsing is lazy via
-// `ctx.body.json()` / `ctx.body.urlencoded()`. Provided for Express
-// migration ergonomics so existing `app.use(express.json())` lines compile.
+app.queue(name, [opts], worker): this
+app.cron(spec, [opts], handler): this
+
+app.compose(): void                      // pre-warm; runs by itself on the first request
+app.handle(ctx: IngeniumContext): Promise<void>   // dispatch entry, used by transports
+app.listen(port: number, host?: string): Promise<ListeningServer>
+app.inject(req: InjectRequest): Promise<InjectResponse>   // in-process test client
 ```
+
+- Middleware runs in registration order.
+- A prefix covers every request whose path is under it, in any spelling or letter
+  case, whichever route serves the request. `*` or `?` inside a segment throws.
+- `GET` routes answer `HEAD` unless a `HEAD` handler exists.
+
+Built-in middleware, no install required:
+
+```ts
+ingenium.static(root, opts?)
+ingenium.cors(opts?)
+ingenium.csrf(opts?)
+ingenium.rateLimit(opts)
+ingenium.idempotency(opts?)
+ingenium.problemDetails(opts?)
+ingenium.openapiHandler(opts)      // a handler, not middleware
+ingenium.sse(ctx, opts?)           // a helper for use inside a handler
+ingenium.json(opts?)               // no-op: body parsing is lazy, see ctx.body
+ingenium.urlencoded(opts?)         // no-op
+```
+
+The two no-ops exist so that `app.use(express.json())` lines still compile after
+a migration.
 
 ## Router
 
 ```ts
-const r = Router()
-r.get(path, handler)         // same surface as app
+const r = Router()             // or new Router(), or ingenium.Router()
+r.get(path, ...middleware, handler)   // same verbs, method() and route() as app
 r.use(mw)
-r.use(mountPath, mw | Router)
+r.use(prefix, mw | Router)
 
-app.use('/api', r)           // mounts at /api — routes inside r get the prefix
+app.use('/api', r)             // routes inside r get the prefix
 ```
 
 ## IngeniumContext
@@ -86,27 +186,47 @@ class IngeniumContext<Params = Record<string, string>> {
   url: string                 // path + ?query
   path: string                // no query
   rawQuery: string            // raw query string
-  query: URLSearchParams      // lazy parsed
+  query: IngeniumQuery        // URLSearchParams + parse(schema?); lazy
   params: Params
   headers: IncomingHttpHeaders
   body: IngeniumBody
+  cookies: IngeniumCookies    // get, set, clear, all; lazy
   state: Record<string, unknown>  // free-form per-request scratch
+  queue(name: string): JobHandle  // call it as a method, do not destructure
 
-  // Response setters (chainable: status, set/setHeader)
+  // Network
+  remoteAddress: string       // the socket peer; '0.0.0.0' if unknown
+  ip: string
+  ips: string[]
+  protocol: 'http' | 'https'
+  secure: boolean
+  hostname: string
+
+  // Negotiation
+  accepts(...types), acceptsCharsets(...), acceptsLanguages(...), acceptsEncodings(...)
+  format(handlers): Promise<void>
+  fresh: boolean
+  stale: boolean
+
+  // Response setters (chainable)
   status(code: number): this
   set(name: string, value: string | string[]): this
   setHeader(name: string, value: string | string[]): this
   getHeader(name: string): string | string[] | undefined
 
-  // Response writers (terminal — sets _written)
+  // Response writers (terminal)
   json(body: unknown, status?: number): void
+  jsonWithEtag(body: unknown, opts?): void
   text(body: string, status?: number): void
   html(body: string, status?: number): void
   send(body: Buffer | string, status?: number): void
   redirect(location: string, status?: number): void   // default 302
   stream(readable: Readable, contentType?: string): void
+  halt(status: number, body?: string | object): never  // stops the request
 }
 ```
+
+Contexts are pooled. Do not keep a reference to one after the request.
 
 ## IngeniumBody
 
@@ -114,15 +234,16 @@ class IngeniumContext<Params = Record<string, string>> {
 class IngeniumBody {
   json<T>(schema?: StandardSchemaV1<unknown, T> | { safeParse } | { parse }, maxBytes?: number): Promise<T>
   text(maxBytes?: number): Promise<string>
-  urlencoded(maxBytes?: number): Promise<Record<string, string>>
-  buffer(maxBytes?: number): Promise<Buffer>           // default limit 100 KB
-  stream(): Readable                                    // raw node:stream Readable; opts out of cache
-  multipart(opts?: MultipartOptions): Promise<MultipartResult>  // terminal; opts out of cache
+  urlencoded(maxBytes?: number, maxFields?: number): Promise<Record<string, string>>  // no prototype
+  buffer(maxBytes?: number): Promise<Buffer>            // default limit 100 kB
+  stream(): Readable                                    // opts out of the cache
+  multipart(opts?: MultipartOptions): Promise<MultipartResult>  // opts out of the cache
 }
-// Schema detection order: Standard Schema v1 ['~standard'] → Zod-like safeParse → { parse(input): T }.
-// Validation failure throws IngeniumValidationError with field-level `fields`.
-// Buffer-level cache: json/text/urlencoded/buffer can be called repeatedly without "already consumed";
-// the raw bytes are cached on first read and re-decoded on subsequent calls.
+// Schema detection order: Standard Schema v1 ['~standard'], Zod-like safeParse, { parse(input): T }.
+// Without a schema, json() resolves to unknown.
+// A validation failure throws IngeniumValidationError with field-level `fields`.
+// json/text/urlencoded/buffer can be called repeatedly: the raw bytes are cached on the first read.
+// A body that is cut off, or does not match its Content-Length, rejects with 400.
 ```
 
 ## Middleware
@@ -132,14 +253,19 @@ type IngeniumMiddleware = (ctx: IngeniumContext, next: () => Promise<void>) => u
 type IngeniumHandler<P = Record<string, string>> = (ctx: IngeniumContext<P>) => unknown | Promise<unknown>
 ```
 
+**Middleware must `await next()` or `return next()`.** If it does neither, the
+request ends while the handler is still running, and the handler can then write to
+a context that already serves another request.
+
 Handler return values are reflected to the wire:
-- `undefined` + `_written === false` → 204 No Content
-- `string` starting with `<` → 200 text/html
-- other `string` → 200 text/plain
-- `Buffer` / `Uint8Array` → 200 application/octet-stream
-- `Readable` → 200 streamed
-- any object → 200 application/json
-- If `ctx.json/text/html/stream/redirect/send` was called, return value is ignored.
+- `undefined` or `null`, with nothing written: 204 No Content
+- `ctx` itself, as in `(ctx) => ctx.status(201)`: no body; the status and headers you set are sent
+- `string` starting with `<`: text/html
+- other `string`: text/plain
+- `Buffer` / `Uint8Array`: application/octet-stream
+- `Readable`: streamed
+- any other value: application/json
+- If a response writer was called, the return value is ignored.
 
 ## Errors
 
@@ -148,7 +274,14 @@ All extend `IngeniumError`. Default boundary serializes:
 { "error": "<message>", "code": "<CODE>", "fields"?: { ... } }
 ```
 
-`onError(handler)` overrides; re-throw to delegate to the default.
+The message of an error that does not extend `IngeniumError` is replaced by
+`Internal Server Error` when `NODE_ENV` is `production`.
+
+`onError(handler)` overrides the boundary:
+- Call a writer, or return a value. A returned value is sent with the status of
+  the error, or 500.
+- Throw to delegate to the default boundary. Returning nothing without writing
+  does the same.
 
 ## Composition lifecycle
 
@@ -156,13 +289,20 @@ All extend `IngeniumError`. Default boundary serializes:
 - First request (or explicit `app.compose()`) triggers composition of every leaf.
 - Any registration after composition sets a dirty flag → next request recomposes.
 - This is NOT frozen-after-listen; tests that register routes after `listen()` work.
+- Async `app.scope()` registrars and plugins finish first, awaited or not. If one
+  rejects and nobody handles it, `listen()` and all requests fail. A plugin must not
+  await `app.listen()` or `app.inject()`.
 
 ## Path syntax
 
-- `/users/:id` — required param
-- `/users/:id?` — optional param
-- `/files/*path` — wildcard tail
-- Static segments win over `:param` over `*wild` (deterministic precedence).
+- `/users/:id`: required param
+- `/users/:id?`: optional param; also serves `/users`
+- `/users/:id(\\d+)`: constrained param
+- `/files/*path`: wildcard tail
+- Static segments win over `:param` over `*wild`. If a branch leads nowhere, the
+  router goes back and tries the next one
+  ([ADR 0007](docs/adr/0007-router-backtracking-and-optional-params.md)).
+- An optional param cannot be directly followed by a required one.
 
 ## Files an agent MAY NOT touch
 

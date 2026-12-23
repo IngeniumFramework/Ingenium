@@ -1,4 +1,5 @@
 import type { RateLimitStore } from './types.ts'
+import { sweepIntervalFor } from '../util/timers.ts'
 
 interface Entry {
   count: number
@@ -32,8 +33,9 @@ export interface MemoryStoreOptions {
  * deployments and tests; swap for a Redis-backed store when running
  * multiple replicas behind a load balancer.
  *
- * A periodic sweep removes expired entries every `windowMs` so long-lived
- * processes don't leak memory across forgotten keys. The sweep timer is
+ * A periodic sweep removes expired entries (every `windowMs`, bounded to between
+ * a second and a minute) so long-lived processes don't leak memory across
+ * forgotten keys. The sweep timer is
  * `.unref()`'d, so it never keeps the Node event loop alive.
  *
  * The `Map` itself is bounded by `maxEntries` (default 100k). When the cap
@@ -112,11 +114,17 @@ export class MemoryStore implements RateLimitStore {
     return this.map.size
   }
 
+  /**
+   * Re-arms only when a SHORTER interval is needed. Re-arming on any change
+   * meant two limiters sharing a store with different windows kept resetting
+   * each other's timer, so under steady traffic the sweep never ran.
+   */
   private ensureSweeper(windowMs: number): void {
-    if (this.sweeper && this.sweepIntervalMs === windowMs) return
+    const interval = sweepIntervalFor(windowMs)
+    if (this.sweeper && this.sweepIntervalMs <= interval) return
     if (this.sweeper) clearInterval(this.sweeper)
-    this.sweepIntervalMs = windowMs
-    this.sweeper = setInterval(() => this.sweep(), windowMs)
+    this.sweepIntervalMs = interval
+    this.sweeper = setInterval(() => this.sweep(), interval)
     if (typeof this.sweeper.unref === 'function') this.sweeper.unref()
   }
 

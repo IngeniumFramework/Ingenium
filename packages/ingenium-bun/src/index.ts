@@ -1,33 +1,27 @@
 import type { IncomingHttpHeaders } from 'node:http'
-import { Transform, type TransformCallback } from 'node:stream'
-import {
-  IngeniumPayloadTooLargeError,
-  type ListeningServer,
-  type IngeniumContext,
-  type Transport,
-  type TransportHooks,
+import type { Readable } from 'node:stream'
+import type {
+  CloseOptions,
+  HttpMethod,
+  IngeniumContext,
+  ListeningServer,
+  Transport,
+  TransportHooks,
 } from 'ingenium'
-import type { HttpMethod } from 'ingenium'
-import { nodeReadableToWebStream, webStreamToNodeReadable } from './web-streams.ts'
+import {
+  ignoreError,
+  nodeReadableToWebStream,
+  waitForFirstByte,
+  webStreamToNodeReadable,
+} from './web-streams.ts'
 
-/**
- * Local copy of `createByteLimit` — kept inline rather than importing the deep
- * core path so this adapter has zero coupling to Ingenium private modules.
- * Behaves identically: aborts the stream with `IngeniumPayloadTooLargeError`
- * the moment cumulative throughput exceeds `maxBytes`.
- */
-function createByteLimit(maxBytes: number): Transform {
-  let total = 0
-  return new Transform({
-    transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback) {
-      total += chunk.length
-      if (total > maxBytes) {
-        callback(new IngeniumPayloadTooLargeError(`Request body exceeded ${maxBytes} bytes`))
-        return
-      }
-      callback(null, chunk)
-    },
-  })
+/** The parts of Bun's `Server` this adapter uses. */
+interface BunServer {
+  port: number
+  hostname: string
+  stop(closeActiveConnections?: boolean): Promise<void> | void
+  requestIP(req: Request): { address: string } | null
+  timeout(req: Request, seconds: number): void
 }
 
 /**
@@ -41,14 +35,33 @@ declare const Bun:
       serve(opts: {
         port?: number
         hostname?: string
-        fetch: (req: Request) => Promise<Response> | Response
-      }): {
-        port: number
-        hostname: string
-        stop(closeActiveConnections?: boolean): Promise<void> | void
-      }
+        idleTimeout?: number
+        maxRequestBodySize?: number
+        fetch: (req: Request, server: BunServer) => Promise<Response> | Response
+        error?: (err: unknown) => Response
+      }): BunServer
     }
   | undefined
+
+/** Options for {@link BunAdapter}. */
+export interface BunAdapterOptions {
+  /**
+   * Seconds a connection may go without traffic before Bun closes it, 0 to 255
+   * (`0` disables). Default 120. Bun's own default is 10, which cuts off any
+   * handler that takes longer than that to answer. Event streams are exempt.
+   */
+  idleTimeoutSeconds?: number
+}
+
+/** Bun's own default for `maxRequestBodySize`. */
+const BUN_DEFAULT_MAX_BODY = 128 * 1024 * 1024
+
+/**
+ * Peer address when Bun cannot tell us who connected. Never a loopback address:
+ * the context's default is `127.0.0.1`, which IP allowlists and
+ * `trustProxy: 'loopback'` would take for a local client.
+ */
+const UNKNOWN_PEER = '0.0.0.0'
 
 /**
  * `Bun.serve()` transport. Mirrors the contract of `NodeAdapter`: on each
@@ -57,6 +70,15 @@ declare const Bun:
  */
 export class BunAdapter implements Transport {
   private hooks: TransportHooks | null = null
+  private readonly idleTimeoutSeconds: number
+
+  constructor(options: BunAdapterOptions = {}) {
+    const idle = options.idleTimeoutSeconds ?? 120
+    if (!Number.isInteger(idle) || idle < 0 || idle > 255) {
+      throw new RangeError(`BunAdapter: idleTimeoutSeconds must be an integer from 0 to 255, got ${String(idle)}`)
+    }
+    this.idleTimeoutSeconds = idle
+  }
 
   attach(hooks: TransportHooks): void {
     this.hooks = hooks
@@ -68,58 +90,115 @@ export class BunAdapter implements Transport {
       throw new Error('BunAdapter requires the Bun runtime — run with `bun` instead of `node`.')
     }
     const hooks = this.hooks
+    const maxBytes = hooks.maxRequestBytes ?? Number.POSITIVE_INFINITY
+    // Every check below is a comparison, and comparisons with NaN are false, so
+    // NaN would disable the cap.
+    if (!(maxBytes >= 0)) {
+      throw new RangeError(`BunAdapter: maxRequestBytes must be a non-negative number, got ${String(maxBytes)}`)
+    }
 
     const server = Bun.serve({
       port,
       hostname: host,
-      fetch: (req: Request) => handleRequest(req, hooks),
+      idleTimeout: this.idleTimeoutSeconds,
+      // Bun refuses bodies over 128 MiB by itself. Raise that when the app asks
+      // for more, otherwise `maxRequestBytes` could not go above it.
+      maxRequestBodySize: Math.min(Math.max(maxBytes, BUN_DEFAULT_MAX_BODY), Number.MAX_SAFE_INTEGER),
+      fetch: (req, self) => handleRequest(req, self, hooks, maxBytes),
+      // Bun's default error page prints the exception, stack and source.
+      error: internalError,
     })
 
     return {
       port: server.port,
       host: server.hostname,
-      close: async () => {
-        await server.stop(true)
-      },
+      close: (opts?: CloseOptions) => closeServer(server, opts),
     }
   }
 }
 
-async function handleRequest(req: Request, hooks: TransportHooks): Promise<Response> {
-  // Content-Length pre-check — reject oversized bodies BEFORE acquiring a
-  // context or bridging the WinterCG body. Chunked / unknown-length bodies
-  // and missing Content-Length fall through to the byte-limit Transform.
-  const maxBytes = hooks.maxRequestBytes ?? Number.POSITIVE_INFINITY
-  if (Number.isFinite(maxBytes)) {
-    const cl = req.headers.get('content-length')
-    if (cl !== null && cl.length > 0) {
-      const n = Number(cl)
-      if (Number.isFinite(n) && n > maxBytes) {
-        return new Response(
-          JSON.stringify({
-            error: `Request body exceeded ${maxBytes} bytes`,
-            code: 'PAYLOAD_TOO_LARGE',
-          }),
-          {
-            status: 413,
-            headers: { 'content-type': 'application/json; charset=utf-8' },
-          },
-        )
-      }
-    }
+/**
+ * `stop(false)` refuses new connections and lets requests in flight finish;
+ * `stop(true)` cuts them off. Same contract as the Node adapters: wait without
+ * a limit, or force-close after `gracefulTimeoutMs`.
+ */
+async function closeServer(server: BunServer, opts?: CloseOptions): Promise<void> {
+  const drained = Promise.resolve(server.stop(false))
+  const timeoutMs = opts?.gracefulTimeoutMs
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
+    await drained
+    return
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      // Not awaited: resolution of stop(true) is not needed once every
+      // connection has been told to close.
+      void server.stop(true)
+      resolve()
+    }, Math.min(Math.max(0, timeoutMs), 2 ** 31 - 1))
+  })
+  await Promise.race([drained, deadline])
+  clearTimeout(timer)
+}
+
+function json(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  })
+}
+
+/** Generic 500. The cause goes to the log, never to the client. */
+function internalError(err: unknown): Response {
+  try {
+    const message = err instanceof Error ? err.message : String(err)
+    process.emitWarning(`ingenium-bun: could not write response: ${message}`)
+  } catch {
+    /* reporting must not fail the request a second time */
+  }
+  return json(500, { error: 'Internal Server Error', code: 'INTERNAL_ERROR' })
+}
+
+/** Only `1*DIGIT` is a length; `Number()` would also accept `-1`, `1e3` and `0x10`. */
+function parseContentLength(raw: string | undefined | null): number | undefined {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return undefined
+  return Math.min(Number(raw), Number.MAX_SAFE_INTEGER)
+}
+
+async function handleRequest(
+  req: Request,
+  server: BunServer,
+  hooks: TransportHooks,
+  maxBytes: number,
+): Promise<Response> {
+  // Reject a declared length over the ceiling BEFORE acquiring a context or
+  // bridging the WinterCG body. Bodies of unknown length are capped by
+  // `ctx.body` as they are read.
+  const contentLength = parseContentLength(req.headers.get('content-length'))
+  if (contentLength !== undefined && contentLength > maxBytes) {
+    return json(413, { error: `Request body exceeded ${maxBytes} bytes`, code: 'PAYLOAD_TOO_LARGE' })
   }
 
   const ctx = hooks.acquire()
   try {
-    populateContext(ctx, req, maxBytes)
+    populateContext(ctx, req, server, contentLength, maxBytes)
     await hooks.dispatch(ctx)
-    return buildResponse(ctx)
+    return await buildResponse(ctx, req, server)
+  } catch (err) {
+    return internalError(err)
   } finally {
     hooks.release(ctx)
   }
 }
 
-function populateContext(ctx: IngeniumContext, req: Request, maxRequestBytes: number): void {
+function populateContext(
+  ctx: IngeniumContext,
+  req: Request,
+  server: BunServer,
+  contentLength: number | undefined,
+  maxBytes: number,
+): void {
   ctx.method = req.method.toUpperCase() as HttpMethod
 
   // Parse path + raw query straight from the URL string — avoid building a
@@ -144,39 +223,17 @@ function populateContext(ctx: IngeniumContext, req: Request, maxRequestBytes: nu
     headers[k.toLowerCase()] = v
   }
   ctx.headers = headers
+  ctx.remoteAddress = server.requestIP(req)?.address ?? UNKNOWN_PEER
+  ctx.baseProtocol = fullUrl.startsWith('https:') ? 'https' : 'http'
 
   // Bridge the body LAZILY: wrap the WinterCG ReadableStream in a Node
-  // Readable, but do not read from it until something downstream pulls.
-  // Then layer the byte-limit Transform on top so the cap fires for EVERY
-  // consumer (including `ctx.body.stream()`). When the cap is disabled
-  // (Infinity), we skip the wrap entirely.
-  const cl = headers['content-length']
-  const contentLength = cl ? Number(cl) : undefined
-  const ct = headers['content-type']
-  // Skip body wiring entirely for body-less methods even when req.body is
-  // a non-null empty stream — saves the WinterCG-to-node bridge AND the
-  // byte-limit Transform on every GET/HEAD/OPTIONS / Content-Length: 0
-  // request. Dominant case on read-heavy APIs.
-  const noBody =
-    contentLength === 0 ||
-    ctx.method === 'GET' ||
-    ctx.method === 'HEAD' ||
-    ctx.method === 'OPTIONS'
-  // Skip the byte-limit Transform when Content-Length is declared and within
-  // cap — the pre-check already verified, and the WinterCG stream is bounded
-  // by the declared length.
-  const knownSafe =
-    contentLength !== undefined &&
-    Number.isFinite(contentLength) &&
-    contentLength <= maxRequestBytes
-  let source = noBody || !req.body ? null : webStreamToNodeReadable(req.body)
-  if (source && Number.isFinite(maxRequestBytes) && !knownSafe) {
-    source = source.pipe(createByteLimit(maxRequestBytes))
-  }
-  ctx.body._attach(source, ct, Number.isFinite(contentLength) ? contentLength : undefined)
+  // Readable, but do not read from it until something downstream pulls. Skipped
+  // entirely for requests without a body, the dominant case on read-heavy APIs.
+  const source = contentLength === 0 || !req.body ? null : webStreamToNodeReadable(req.body)
+  ctx.body._attach(source, headers['content-type'], contentLength, maxBytes)
 }
 
-function buildResponse(ctx: IngeniumContext): Response {
+async function buildResponse(ctx: IngeniumContext, req: Request, server: BunServer): Promise<Response> {
   const headers = new Headers()
   for (const name in ctx._headers) {
     const value = ctx._headers[name]
@@ -187,26 +244,68 @@ function buildResponse(ctx: IngeniumContext): Response {
       headers.set(name, value)
     }
   }
+  // Framing belongs to the transport; a handler that copies upstream headers
+  // must not be able to send both framings.
+  headers.delete('transfer-encoding')
 
   const body = ctx._body
   const status = ctx._statusCode
 
-  // 204/304 must not carry a body — let `Response` handle that itself by
-  // passing `null`, otherwise WinterCG runtimes throw.
+  // These must not carry a body: `new Response('x', { status: 204 })` throws.
+  if (ctx.method === 'HEAD' || status === 204 || status === 205 || status === 304) {
+    if (status === 204 || status === 205) headers.delete('content-length')
+    else if (status !== 304 && !headers.has('content-length')) {
+      // HEAD: report the length the same GET would have had.
+      if (body.kind === 'string') headers.set('content-length', String(Buffer.byteLength(body.data)))
+      else if (body.kind === 'buffer') headers.set('content-length', String(body.data.length))
+    }
+    if (body.kind === 'stream') discard(body.data)
+    return new Response(null, { status, headers })
+  }
+
   switch (body.kind) {
     case 'none':
+      headers.delete('content-length')
       return new Response(null, { status, headers })
     case 'string':
-      return new Response(body.data, { status, headers })
-    case 'buffer': {
-      // `Buffer` is a `Uint8Array` subclass; copy view into a fresh
-      // `Uint8Array` so the response sees a plain typed array.
-      const view = new Uint8Array(body.data.buffer, body.data.byteOffset, body.data.byteLength)
-      return new Response(view, { status, headers })
-    }
+    case 'buffer':
+      // Bun derives the length from the body. A stale header left over from a
+      // replaced body must not contradict it.
+      headers.delete('content-length')
+      // `Buffer` is a `Uint8Array` subclass; hand over a plain view of the same bytes.
+      return new Response(
+        body.kind === 'string'
+          ? body.data
+          : new Uint8Array(body.data.buffer as ArrayBuffer, body.data.byteOffset, body.data.byteLength),
+        { status, headers },
+      )
     case 'stream': {
-      const webStream = nodeReadableToWebStream(body.data)
-      return new Response(webStream, { status, headers })
+      if ((headers.get('content-type') ?? '').toLowerCase().startsWith('text/event-stream')) {
+        // Quiet is normal for an event stream; the idle timeout would cut it.
+        server.timeout(req, 0)
+      } else {
+        await waitForFirstByte(body.data, req.signal)
+      }
+      if (req.signal.aborted) {
+        // The client is gone; this response goes nowhere.
+        discard(body.data)
+        return new Response(null, { status: 499 })
+      }
+      return new Response(
+        nodeReadableToWebStream(body.data, {
+          signal: req.signal,
+          onError: (err) => {
+            void internalError(err)
+          },
+        }),
+        { status, headers },
+      )
     }
   }
+}
+
+/** Dispose of a stream body that will not be sent. */
+function discard(source: Readable): void {
+  source.on('error', ignoreError)
+  if (!source.destroyed) source.destroy()
 }

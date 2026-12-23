@@ -3,6 +3,10 @@
 ## Status
 Accepted (2026-05-29)
 
+Two details changed later: constraints are tested against the decoded value (0.0.5),
+and a miss continues with full backtracking, see
+[ADR 0007](0007-router-backtracking-and-optional-params.md).
+
 Extends ADR 0001 (radix trie router). Does **not** change the static > param >
 wildcard precedence baked into the trie.
 

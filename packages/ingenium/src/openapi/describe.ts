@@ -13,9 +13,9 @@ import type {
  *
  * Anything you put here ends up on the operation object verbatim, except:
  * - `hidden: true` skips the route entirely (won't appear in the spec).
- * - `parameters` are *appended* to the path-param parameters extracted from
- *   the route syntax, so you typically only put `query`, `header`, or
- *   `cookie` parameters here.
+ * - `parameters` are merged with the path-param parameters extracted from
+ *   the route syntax. An entry with the same `in` and `name` refines the
+ *   extracted one (e.g. an integer schema for `:id`); the rest are appended.
  */
 export interface RouteDescriptor {
   summary?: string
@@ -32,9 +32,33 @@ export interface RouteDescriptor {
   [extension: `x-${string}`]: unknown
 }
 
-/** Stable lookup key used by the descriptor map. */
+/**
+ * Stable lookup key used by the descriptor map. Adds a missing leading slash
+ * the way the router does, or metadata on `app.get('users', { tags }, h)`
+ * would be filed under a path no route has.
+ */
 export function descriptorKey(method: HttpMethod, path: string): string {
-  return `${method} ${path}`
+  return `${method} ${path[0] === '/' ? path : `/${path}`}`
+}
+
+/**
+ * Combine parameter lists by identity (`in` + `name`). OpenAPI forbids two
+ * entries with the same identity, and refining an extracted path param is the
+ * documented way to give it a tighter schema.
+ */
+function mergeParameters(base: Parameter[], extra: Parameter[]): Parameter[] {
+  const out = [...base]
+  for (const param of extra) {
+    // `$ref` entries have neither; they can only be appended.
+    const i = param.name === undefined
+      ? -1
+      : out.findIndex((p) => p.in === param.in && p.name === param.name)
+    const merged = i === -1 ? { ...param } : { ...out[i]!, ...param }
+    if (merged.in === 'path') merged.required = true
+    if (i === -1) out.push(merged)
+    else out[i] = merged
+  }
+  return out
 }
 
 /**
@@ -43,8 +67,9 @@ export function descriptorKey(method: HttpMethod, path: string): string {
  * the base operation for caller convenience.
  *
  * Order rules:
- * - `parameters` are concatenated (path params first, descriptor params after).
- * - `responses` map keys are normalized to strings (200 → '200').
+ * - `parameters` keep path params first; see {@link mergeParameters}.
+ * - `responses` map keys are normalized to strings (200 → '200'). An empty map
+ *   leaves the default response in place: OpenAPI requires at least one.
  * - Extensions (`x-*`) are copied verbatim.
  */
 export function mergeDescriptor(
@@ -60,9 +85,9 @@ export function mergeDescriptor(
   if (desc.security !== undefined) base.security = desc.security
   if (desc.requestBody !== undefined) base.requestBody = desc.requestBody
   if (desc.parameters && desc.parameters.length > 0) {
-    base.parameters = [...(base.parameters ?? []), ...desc.parameters]
+    base.parameters = mergeParameters(base.parameters ?? [], desc.parameters)
   }
-  if (desc.responses) {
+  if (desc.responses && Object.keys(desc.responses).length > 0) {
     const out: Record<string, Response> = {}
     for (const k of Object.keys(desc.responses)) {
       out[String(k)] = desc.responses[k as keyof typeof desc.responses] as Response

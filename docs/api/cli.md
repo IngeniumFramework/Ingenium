@@ -14,12 +14,12 @@ Or run on demand without installing:
 npx ingenium-cli new my-api
 ```
 
-**Requires Node 22+** — the CLI runs `.ts` sources via `--experimental-strip-types`.
+**Requires Node 20+.** Projects made with `--bun` also need Bun 1.1 or later.
 
 ## Usage
 
 ```sh
-ingenium new <name> [--bun] [--minimal] [--force]
+ingenium new <name> [--bun | --minimal] [--force]
 ingenium routes
 ingenium --version
 ingenium --help
@@ -27,27 +27,27 @@ ingenium --help
 
 ### `ingenium new <name>`
 
-Scaffold a new Ingenium project at `./<name>`.
+Scaffold a new Ingenium project at `./<name>`. The name is also the package name, so npm's rules apply: lowercase letters, digits, `-`, `_` and `.`, starting with a letter or digit. `@scope/name` works; a path such as `../api` does not.
 
 | Flag | Effect |
 |---|---|
 | `--minimal` | Bare hello-world template (10-line `src/index.ts`). |
 | `--bun` | Bun.serve adapter template (`ingenium-bun`). |
-| `--force` | Overwrite an existing directory at the target path. |
+| `--force` | Write into a directory that is not empty. Template files are replaced, other files are kept. |
 
-Without `--bun` or `--minimal`, the default template is used.
+Without `--bun` or `--minimal`, the default template is used. The two cannot be combined.
 
 Templates available (in `packages/ingenium-cli/src/templates/`):
 
-- `default` — full skeleton: `package.json`, `tsconfig.json`, `.gitignore`, `src/index.ts`, `README.md`.
+- `default` — logger, sub-router and error handler: `package.json`, `tsconfig.json`, `.gitignore`, `src/index.ts`, `README.md`.
 - `minimal` — same skeleton with a tiny hello-world `src/index.ts`.
 - `bun` — Bun.serve variant wired through `BunAdapter`.
 
-Argv is parsed by hand — `--key` and `-k` are both flag-only (no values consumed), and the first non-flag argument is the command, with the rest accumulated as positionals.
+The server listens on port 3000, or on `$PORT` when that is set.
 
 ### `ingenium routes`
 
-Placeholder in v0.0.1 — prints a "not implemented" notice. Will print the registered route table once the route-introspection API ships.
+Placeholder: prints a "not implemented" notice. Will print the registered route table once the route-introspection API ships.
 
 ### `ingenium --version` / `ingenium -v`
 
@@ -62,8 +62,8 @@ Prints the help banner.
 | Code | Meaning |
 |---|---|
 | `0` | Success. |
-| `1` | Scaffold failed (filesystem error, target exists without `--force`, etc.). |
-| `2` | Argv error — unknown command, missing project name. |
+| `1` | Scaffold failed (filesystem error, target not empty without `--force`). |
+| `2` | Bad arguments: unknown command or option, missing or invalid name, `--bun` with `--minimal`. |
 
 ## Examples
 
@@ -71,7 +71,7 @@ Prints the help banner.
 ingenium new my-api                      # default template
 ingenium new my-bun-api --bun            # Bun.serve adapter
 ingenium new tiny --minimal              # minimal hello-world
-ingenium new my-api --force              # overwrite existing dir
+ingenium new my-api --force              # write into an existing dir
 ```
 
-After scaffolding, the CLI prints `Next steps:` with the conventional three-line `cd / npm install / npm run dev` instructions.
+After scaffolding, the CLI prints `Next steps:` with the commands to install and start the project (`bun` commands for `--bun`).

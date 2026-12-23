@@ -1,6 +1,6 @@
 # Express → Ingenium Migration Guide
 
-Ingenium (`ingenium`) is a small, typed HTTP framework with an Express-shaped API and a lazy-composed middleware pipeline. Most Express code ports over by renaming `app` → `ingenium()` and dropping the `req, res, next` triple for a single `ctx`. There is **one intentional breaking change**: handlers return values instead of calling `res.send` / `res.json`. Whatever you `return` from a handler is reflected to the wire (object → JSON, string → text/html, `Buffer` → octet-stream, `Readable` → stream, `undefined` → 204). You can still call `ctx.json(...)` etc. explicitly when you want control over status or headers.
+Ingenium (`ingenium`) is a small, typed HTTP framework with an Express-shaped API and a lazy-composed middleware pipeline. Most Express code ports over by renaming `app` → `ingenium()` and dropping the `req, res, next` triple for a single `ctx`. There is **one intentional breaking change**: handlers return values instead of calling `res.send` / `res.json`. Whatever you `return` from a handler is reflected to the wire (object → JSON, string → text, or HTML if it starts with `<`, `Buffer` → octet-stream, `Readable` → stream, `undefined` → 204). You can still call `ctx.json(...)` etc. explicitly when you want control over status or headers.
 
 ---
 
@@ -47,6 +47,9 @@ app.get('/users/:id?', (ctx) => ctx.params.id ?? 'list')
 app.get('/files/*path',  (ctx) => ctx.params.path)
 ```
 
+`/users/:id?` serves both `/users` and `/users/42`. Param values are URL-decoded, as
+in Express.
+
 ---
 
 ## Query strings
@@ -59,9 +62,12 @@ app.get('/search', (req, res) => {
 ```
 
 ```ts
-// Ingenium — ctx.query is a URLSearchParams (lazy parsed)
+// Ingenium — ctx.query is a URLSearchParams with an extra parse(schema)
 app.get('/search', (ctx) => ({ q: ctx.query.get('q') }))
 ```
+
+There are no nested objects as in `?a[b]=1`. A repeated key gives an array with
+`ctx.query.getAll('tag')` or `ctx.query.parse(schema)`.
 
 If you need the raw string, use `ctx.rawQuery`.
 
@@ -112,7 +118,11 @@ app.post('/users', async (ctx) => {
 })
 ```
 
-A failed parse throws `IngeniumValidationError` with a `fields` map.
+A failed parse throws `IngeniumValidationError` with a `fields` map. Without a schema
+the result has type `unknown`.
+
+Bodies are limited to 100 kB per call (the second argument raises that) and 2 MiB for
+the whole app (`ingenium({ maxRequestBytes })`).
 
 ---
 
@@ -164,17 +174,24 @@ app.use(async (req, res, next) => {
 ```
 
 ```ts
-// Ingenium — single signature, await next() instead of calling next()
+// Ingenium — single signature, and next() must be awaited or returned
 app.use(async (ctx, next) => {
   ctx.state.startedAt = Date.now()
   await next()
 })
 
 app.use(async (ctx, next) => {
-  ctx.state.user = await loadUser(ctx.headers.authorization)
+  ctx.state.user = await findUser(ctx.headers.authorization)
   await next()
 })
 ```
+
+**Do not port a bare `next()` call.** Without `await` or `return` the request ends
+while the handler is still running. See
+[Calling `next()`](./api/middleware.md#calling-next).
+
+`app.use('/admin', mw)` covers `/admin` and everything below it, as in Express, but
+`ctx.path` stays the full path: there is no stripped `req.url`.
 
 Per-request scratch space lives on `ctx.state` (typed as `Record<string, unknown>`).
 
@@ -237,7 +254,8 @@ app.onError((err, ctx) => {
 ```
 
 Re-throwing falls back to the default JSON error boundary
-(`{ error, code, fields? }`).
+(`{ error, code, fields? }`). You can also return a value, which is sent with the
+status of the error.
 
 ---
 
@@ -257,15 +275,6 @@ app.onError((err, ctx) => {
 })
 ```
 
-You can also register a catch-all last:
-
-```ts
-app.use(async (ctx, next) => {
-  await next()
-  if (!ctx.getHeader('content-type')) ctx.json({ error: 'not found' }, 404)
-})
-```
-
 ---
 
 ## Static files
@@ -280,27 +289,31 @@ app.use(express.static('./public'))
 app.use(ingenium.static('./public'))
 ```
 
-`ingenium.static(root, opts?)` ships with ETag, conditional GET (`If-None-Match`),
+`ingenium.static(root, opts?)` ships with `HEAD`, conditional GET,
 range requests, MIME detection from extension, and a configurable directory
-index (default `index.html`). Options include `index`, `maxAge` (milliseconds,
+index (default `index.html`). Options include `prefix`, `index`, `maxAge` (milliseconds,
 matching Express's convention), `extensions`, and `dotfiles` (`'allow' |
 'deny' | 'ignore'`, default `'ignore'`).
 
 ```ts
 app.use('/assets', ingenium.static('./public', {
+  prefix: '/assets',
   maxAge: 60_000,
   extensions: ['html'],
   dotfiles: 'deny',
 }))
 ```
 
+`prefix` is needed when you mount under a path. Express removes the mount path before
+the lookup; Ingenium does not.
+
 ---
 
 ## Express-style middleware via the compat shim
 
-Pure-function Express middleware (cors, helmet, morgan, compression-ish
-logic) works through the compat shim, which adapts the `(req, res, next)`
-signature onto a `IngeniumContext`.
+Most Express middleware runs unchanged through the compat shim. It hands the
+middleware a `req` and `res` that are real Node streams on top of the
+`IngeniumContext`.
 
 ```ts
 import { ingenium } from 'ingenium'
@@ -313,25 +326,27 @@ app.use(expressCompat(cors({ origin: 'https://example.com' })))
 app.use(expressCompat(helmet()))
 ```
 
-The shim proxies enough of `req` / `res` to satisfy header-stamping and
-short-circuit responses. Anything that mutates `req.body`, owns the
-socket, or reaches into Express internals is **not** supported — see
-below.
+Tested: `cors`, `helmet`, `cookie-parser`, `morgan`, `express-rate-limit`,
+`compression`, `body-parser`, `express-session`, `multer`, `serve-static` and
+`passport.initialize`. `passport.authenticate` works for the common cases. What a
+middleware puts on `req`, such as `req.user`, ends up in `ctx.state`. See the
+[matrix](../packages/ingenium-compat/COMPATIBILITY.md) for details.
 
----
+Middleware that depends on Express itself (`req.app`, `res.render`, `next('route')`)
+does not work.
 
-## Known incompatibilities
+Once you have migrated, consider the native versions:
 
-These Express middleware packages will **not** work through the compat
-shim and need native ports (or replacement) before v1.0:
-
-| Package              | Why it doesn't shim                                         |
-| -------------------- | ----------------------------------------------------------- |
-| `multer`             | Owns the request stream and writes to `req.files`; clashes with lazy `ctx.body`. Needs a native `ctx.body.multipart()` API. |
-| `passport`           | Strategies mutate `req.user` and call `req.logIn` / session APIs the shim doesn't provide. |
-| `express-session`    | Hooks `res.end` to flush the session and depends on a cookie-jar contract we don't expose. |
-| `csurf`              | Deprecated by its own author; use **`ingenium.csrf({ secret })`** instead — see below. |
-| `express-rate-limit` | Patches `res` and uses Express response lifecycle hooks; needs a native limiter middleware (planned). |
+| Express | Ingenium |
+| --- | --- |
+| `cors` | `ingenium.cors()` |
+| `express.static`, `serve-static` | `ingenium.static()` |
+| `express-rate-limit` | `ingenium.rateLimit()` |
+| `express-session` | `sessionMiddleware()` |
+| `cookie-parser` | `ctx.cookies` |
+| `body-parser`, `multer` | `ctx.body` |
+| `csurf` | `ingenium.csrf()`, see below |
+| `passport` with JWT or API keys | [`ingenium-auth`](../packages/ingenium-auth) |
 
 ---
 
@@ -381,13 +396,17 @@ import { ingenium } from 'ingenium'
 
 app.use(ingenium.csrf({
   secret: process.env.CSRF_SECRET!,    // required for cookie storage
-  cookie: { sameSite: 'lax', secure: true },
+  cookie: { secure: process.env.NODE_ENV === 'production' },   // default true
 }))
 
-app.get('/form', (ctx) => `<form>
-  <input type="hidden" name="_csrf" value="${ctx.csrfToken()}">
+app.get('/form', (ctx) => `<form method="post">
+  <input type="hidden" name="_csrf" value="${ctx.state.csrfToken}">
 </form>`)
 ```
+
+Unlike `csurf`, the default reader does not look at the body. It checks the
+`X-CSRF-Token` and `X-XSRF-Token` headers and `?_csrf=`. For plain HTML forms, add a
+[`value` reader](api/csrf.md#reading-the-current-token).
 
 Two storage modes — `'cookie'` (default; double-submit with HMAC, no
 session needed) and `'session'` (synchronizer pattern; pair with
@@ -407,8 +426,8 @@ options: `app.register(plugin, opts?)`. Plugins can register lifecycle
 hooks (`onRoute`, `onCompose`, `onRequest`, `onResponse`, `onError`) and
 add typed properties to every `ctx` via `app.decorate(name, factory)`
 (lazy, computed on first read) or `app.decorateRequest(name, factory)`
-(eager, computed at request start). When no plugins are registered the
-plugin path short-circuits and adds zero overhead to the hot path.
+(eager, computed at request start). Without plugins none of this
+runs.
 
 See [`docs/plugins.md`](./plugins.md) for the full surface, lifecycle
 ordering, the `decorate` vs `decorateRequest` cost trade-off, and the
@@ -437,22 +456,21 @@ const server = await app.listen(3000)
 
 gracefulShutdown(server, {
   onShutdown: async () => {
-    await db.end()      // close pools, flush logs, drain queues
+    await db.end()      // close pools, flush logs
   },
 })
 ```
 
 On `SIGTERM` / `SIGINT` the helper:
 
-1. Stops accepting new connections (`server.close()`).
-2. Awaits your `onShutdown` hook.
-3. Waits up to `gracefulTimeoutMs` (default **10_000 ms**, matching
-   Kubernetes' default `terminationGracePeriodSeconds` headroom) for
-   in-flight requests and idle keep-alive sockets to finish naturally.
-4. Force-destroys any sockets still open after the timeout.
-5. Calls `process.exit(0)`.
+1. Stops accepting new connections, stops cron timers, and waits for requests and
+   queue jobs in progress.
+2. Destroys connections that are still open after `gracefulTimeoutMs` (default
+   **10_000 ms**).
+3. Awaits your `onShutdown` hook. No request needs the database any more.
+4. Exits with code 0, or 1 if a step failed.
 
-If a second `SIGTERM` arrives during step 2–4 (impatient operator,
+If a second `SIGTERM` arrives during these steps (impatient operator,
 double Ctrl+C), the helper bails immediately with `process.exit(1)`.
 
 Options:

@@ -26,6 +26,8 @@ interface AlgSpec {
   digest: string
   /** Expected raw signature length for ECDSA (r||s, two equal-sized halves). */
   ecSigLen?: number
+  /** OpenSSL name of the only curve RFC 7518 allows for this alg. */
+  curve?: string
 }
 
 const ALG_SPEC: Readonly<Record<JwtAlgorithm, AlgSpec>> = {
@@ -40,10 +42,27 @@ const ALG_SPEC: Readonly<Record<JwtAlgorithm, AlgSpec>> = {
   PS512: { family: 'rsa-pss', digest: 'sha512' },
   // ECDSA: r||s lengths come from the curve order — 32B for P-256,
   // 48B for P-384, 66B for P-521 (the curve is 521 bits, padded to 528 = 66B).
-  ES256: { family: 'ecdsa', digest: 'sha256', ecSigLen: 64 },
-  ES384: { family: 'ecdsa', digest: 'sha384', ecSigLen: 96 },
-  ES512: { family: 'ecdsa', digest: 'sha512', ecSigLen: 132 },
+  ES256: { family: 'ecdsa', digest: 'sha256', ecSigLen: 64, curve: 'prime256v1' },
+  ES384: { family: 'ecdsa', digest: 'sha384', ecSigLen: 96, curve: 'secp384r1' },
+  ES512: { family: 'ecdsa', digest: 'sha512', ecSigLen: 132, curve: 'secp521r1' },
 }
+
+/**
+ * Longest compact token we will look at. Everything before the signature check
+ * (base64, JSON.parse, hashing) runs on attacker-controlled input, and a custom
+ * `getToken` can read from a request body, where no header-size limit applies.
+ */
+export const MAX_TOKEN_LENGTH = 64 * 1024
+
+/**
+ * One base64url segment. `Buffer.from` silently skips every other character,
+ * so without this many different strings would decode to the same valid token.
+ * Trailing padding is tolerated because some issuers (AWS ALB) emit it.
+ */
+const SEGMENT_RE = /^[A-Za-z0-9_-]+={0,2}$/
+
+/** RFC 7518 section 3.3 floor for RS* and PS* keys. */
+const MIN_RSA_BITS = 2048
 
 /**
  * A verification key as supplied by the caller (post-resolution).
@@ -84,7 +103,7 @@ function decodeJsonSegment<T = unknown>(segment: string): T | null {
     const buf = Buffer.from(segment, 'base64url')
     if (buf.length === 0) return null
     const parsed = JSON.parse(buf.toString('utf8')) as unknown
-    if (parsed === null || typeof parsed !== 'object') return null
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     return parsed as T
   } catch {
     return null
@@ -100,16 +119,37 @@ function decodeJsonSegment<T = unknown>(segment: string): T | null {
  * (or any asymmetric `KeyObject`) is therefore NEVER eligible as an HMAC key.
  * Only a raw string/Buffer secret, or a `secret`-type `KeyObject`, qualifies.
  */
-function isSymmetricKey(key: VerifyKeyMaterial): boolean {
+export function isSymmetricKey(key: VerifyKeyMaterial): boolean {
   if (typeof key === 'string') return !looksLikePem(key)
-  if (Buffer.isBuffer(key)) return !looksLikePem(key.toString('latin1'))
+  if (Buffer.isBuffer(key)) return !looksLikePem(key.toString('latin1')) && !isDerPublicKey(key)
   // KeyObject: only the 'secret' type is HMAC-eligible; 'public'/'private' are not.
   return (key as KeyObject).type === 'secret'
 }
 
-/** A PEM-armored blob is asymmetric key material, never an HMAC secret. */
+/**
+ * A PEM-armored blob is asymmetric key material, never an HMAC secret. The
+ * armor line may sit anywhere: OpenSSL tools print text above it and its parser
+ * skips that text, so anchoring to the start would miss real public keys.
+ */
 function looksLikePem(s: string): boolean {
-  return s.trimStart().startsWith('-----BEGIN')
+  return s.includes('-----BEGIN ')
+}
+
+/** Binary (DER) public keys carry no armor line; the only way to tell is to parse. */
+function isDerPublicKey(key: Buffer): boolean {
+  if (key[0] !== 0x30) return false // every DER key starts with a SEQUENCE tag
+  try {
+    createPublicKey({ key, format: 'der', type: 'spki' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Byte length of an HMAC-eligible key. Zero means "no secret at all". */
+export function symmetricKeyLength(key: VerifyKeyMaterial): number {
+  if (typeof key === 'string') return Buffer.byteLength(key)
+  return Buffer.isBuffer(key) ? key.length : (key.symmetricKeySize ?? 0)
 }
 
 /**
@@ -134,6 +174,8 @@ function hmacVerifies(
   sig: Buffer,
 ): boolean {
   try {
+    // An empty secret verifies anything an attacker signs with "".
+    if (symmetricKeyLength(secret) === 0) return false
     // HMAC accepts string or Buffer; a 'secret' KeyObject exports to a buffer.
     const secretInput: string | Buffer =
       typeof secret === 'string' || Buffer.isBuffer(secret)
@@ -161,7 +203,7 @@ function asymmetricVerifies(
   keyMaterial: VerifyKeyMaterial,
   signingInput: string,
   sig: Buffer,
-): boolean {
+): boolean | 'weak_key' {
   let key: KeyObject
   try {
     key =
@@ -170,6 +212,18 @@ function asymmetricVerifies(
         : keyMaterial
   } catch {
     return false
+  }
+
+  // Bind the alg to the key TYPE. OpenSSL picks the scheme from the key, so
+  // without this an `RS256` header checked against an EC key is verified as
+  // ECDSA, i.e. under an algorithm the allowlist never named.
+  const type = key.asymmetricKeyType
+  const details = key.asymmetricKeyDetails
+  if (spec.family === 'ecdsa') {
+    if (type !== 'ec' || details?.namedCurve !== spec.curve) return false
+  } else {
+    if (type !== 'rsa' && !(type === 'rsa-pss' && spec.family === 'rsa-pss')) return false
+    if ((details?.modulusLength ?? 0) < MIN_RSA_BITS) return 'weak_key'
   }
 
   // ECDSA: spec mandates raw r||s (concatenation of two fixed-length integers).
@@ -218,6 +272,47 @@ function isFiniteNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v)
 }
 
+/**
+ * An expected claim that is present but unusable (null, empty, wrong type)
+ * would either crash or reject every token.
+ *
+ * An explicit `undefined` counts as unusable too: `audience: process.env.X`
+ * with the variable unset would otherwise turn the check off without a trace,
+ * and tokens the issuer minted for other services would be accepted. Leaving
+ * the key out is how a caller says "don't check".
+ */
+export function assertExpectedClaim(
+  caller: string,
+  opts: object,
+  name: 'audience' | 'issuer',
+): void {
+  if (!(name in opts)) return
+  const value = (opts as Record<string, unknown>)[name]
+  if (value === undefined) {
+    throw new Error(
+      `${caller}: \`${name}\` is set to undefined, which would skip the check. ` +
+        'Is an environment variable missing? Omit the option to skip it on purpose.',
+    )
+  }
+  const list: unknown[] = Array.isArray(value) ? value : [value]
+  if (list.length === 0 || list.some((v) => typeof v !== 'string' || v.length === 0)) {
+    throw new Error(`${caller}: \`${name}\` must be a non-empty string or a list of them`)
+  }
+}
+
+/**
+ * Throw unless `value` is a finite, non-negative number.
+ *
+ * WHY throw instead of coercing: comparisons with NaN are always false, so a
+ * NaN leeway (say, from `Number(process.env.SKEW)`) would accept every expired
+ * token. A string would concatenate in `now + skew` and disable `nbf`.
+ */
+export function assertDuration(name: string, value: unknown): void {
+  if (!isFiniteNumber(value) || value < 0) {
+    throw new RangeError(`${name} must be a finite number >= 0`)
+  }
+}
+
 /** Allowed claim resolution — both single value and array forms are common in spec. */
 function audienceMatches(claim: unknown, expected: string | readonly string[]): boolean {
   const wanted = typeof expected === 'string' ? [expected] : expected
@@ -255,7 +350,16 @@ export function verifyJwt<T = Record<string, unknown>>(
   keys: readonly (VerifyKeyMaterial | KidTaggedKey)[],
   opts: VerifyOptions,
 ): JwtVerified<T> | JwtVerifyError {
-  if (typeof token !== 'string' || token.length === 0) return { error: 'malformed' }
+  // Misconfiguration, not a bad token: surface it instead of failing open.
+  const skew = opts.clockSkewSeconds ?? 5
+  assertDuration('clockSkewSeconds', skew)
+  if (opts.maxAgeSeconds !== undefined) assertDuration('maxAgeSeconds', opts.maxAgeSeconds)
+  assertExpectedClaim('verifyJwt', opts, 'audience')
+  assertExpectedClaim('verifyJwt', opts, 'issuer')
+
+  if (typeof token !== 'string' || token.length === 0 || token.length > MAX_TOKEN_LENGTH) {
+    return { error: 'malformed' }
+  }
 
   // Compact serialization: header.payload.signature
   const firstDot = token.indexOf('.')
@@ -271,8 +375,14 @@ export function verifyJwt<T = Record<string, unknown>>(
   const payloadB64 = token.slice(firstDot + 1, secondDot)
   const sigB64 = token.slice(secondDot + 1)
 
+  if (!SEGMENT_RE.test(headerB64) || !SEGMENT_RE.test(payloadB64) || !SEGMENT_RE.test(sigB64)) {
+    return { error: 'malformed' }
+  }
+
   const header = decodeJsonSegment<JwtHeader>(headerB64)
   if (!header || typeof header.alg !== 'string') return { error: 'malformed' }
+  // A `kid` of another type must not quietly become "no kid, try every key".
+  if (header.kid !== undefined && typeof header.kid !== 'string') return { error: 'malformed' }
 
   // Hard-reject 'none' BEFORE the allowlist check — even if a buggy caller
   // somehow lets it through. This is the canonical JWT-library footgun.
@@ -284,6 +394,10 @@ export function verifyJwt<T = Record<string, unknown>>(
   if (!opts.algorithms.includes(alg)) return { error: 'unsupported_alg' }
   const spec = ALG_SPEC[alg]
   if (!spec) return { error: 'unsupported_alg' }
+
+  // RFC 7515 section 4.1.11: `crit` lists extensions the recipient MUST
+  // understand. We implement none, so its presence alone means "reject".
+  if ('crit' in header) return { error: 'unsupported_crit' }
 
   const payload = decodeJsonSegment<T & Record<string, unknown>>(payloadB64)
   if (!payload) return { error: 'malformed' }
@@ -298,11 +412,15 @@ export function verifyJwt<T = Record<string, unknown>>(
     return { error: 'malformed' }
   }
   if (sig.length === 0) return { error: 'malformed' }
+  // The last character has spare bits that decoding ignores, so up to 16
+  // spellings of one signature would verify. A revocation list keyed on the raw
+  // token would then miss the respelled ones.
+  if (sig.toString('base64url') !== sigB64.replace(/=+$/, '')) return { error: 'malformed' }
 
   // Filter keys by kid when both sides advertise one. This both narrows the
   // candidate set (perf) and is required for JWKS — the resolver may have
   // returned the entire keyset.
-  const headerKid = typeof header.kid === 'string' ? header.kid : null
+  const headerKid = header.kid ?? null
   const candidates = selectCandidates(keys, headerKid)
   if (candidates.length === 0) {
     // If the caller supplied kid-tagged keys but none matched, we know
@@ -312,6 +430,7 @@ export function verifyJwt<T = Record<string, unknown>>(
   }
 
   let signatureOk = false
+  let sawWeakKey = false
   for (const candidate of candidates) {
     // Bind the algorithm family to the key family. An HMAC alg must never be
     // attempted against an asymmetric key (the algorithm-confusion / key-as-
@@ -327,17 +446,18 @@ export function verifyJwt<T = Record<string, unknown>>(
       }
     } else {
       if (candidateIsSymmetric) continue
-      if (asymmetricVerifies(spec, candidate, signingInput, sig)) {
+      const verdict = asymmetricVerifies(spec, candidate, signingInput, sig)
+      if (verdict === true) {
         signatureOk = true
         break
       }
+      if (verdict === 'weak_key') sawWeakKey = true
     }
   }
-  if (!signatureOk) return { error: 'bad_signature' }
+  if (!signatureOk) return { error: sawWeakKey ? 'weak_key' : 'bad_signature' }
 
   // Temporal claims.
   const now = (opts.nowSeconds ?? (() => Math.floor(Date.now() / 1000)))()
-  const skew = opts.clockSkewSeconds ?? 5
   const claims = payload as Record<string, unknown>
 
   // A present-but-non-numeric temporal claim is an attempt to slip past the

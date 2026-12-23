@@ -1,14 +1,65 @@
-import { Writable } from 'node:stream'
+import { PassThrough, Writable, type Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
+import { STATUS_CODES } from 'node:http'
 import { Buffer } from 'node:buffer'
 import type { IngeniumContext } from 'ingenium'
+import { currentDownstream, isOrphaned, type Downstream } from './orphan.ts'
+
+type HeaderValue = string | string[] | number
+
+/**
+ * Body size at which we stop collecting and start streaming.
+ *
+ * WHY: a middleware that pipes a file into `res` (`serve-static`, a proxy)
+ * would otherwise hold the whole file in memory for every concurrent request.
+ * Small bodies stay collected so they go out as one write.
+ */
+const STREAM_THRESHOLD_BYTES = 1024 * 1024
+
+/** `res.type('json')` shorthands. Anything else without a slash is binary. */
+const SHORT_TYPES: Readonly<Record<string, string>> = {
+  html: 'text/html; charset=utf-8',
+  text: 'text/plain; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  js: 'text/javascript; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  xml: 'application/xml; charset=utf-8',
+}
+
+function ignoreChunk(): void {}
+
+/** The part of the context a response lives in. */
+type ResponseTarget = Pick<IngeniumContext, '_statusCode' | '_headers' | '_body' | '_written'>
+
+interface ResState {
+  ctx: IngeniumContext
+  epoch: number
+  /** Set when the wrapper runs inside another one's `next()`. */
+  enclosing: Downstream | undefined
+  /**
+   * Private stand-in once this shim no longer owns the context.
+   *
+   * WHY: contexts are pooled. An Express middleware that keeps going after its
+   * request is over (it called `next(err)`, or the request timed out) would
+   * write its headers and body into whichever request holds the context now.
+   */
+  detached: ResponseTarget | null
+  chunks: Buffer[]
+  size: number
+  /** Set once the response is streaming; the context body reads from it. */
+  out: PassThrough | null
+  onStreaming: (() => void) | null
+  /** Replaying a response nobody wrote: do not turn a pending 404 into a 200. */
+  keepUnwritten: boolean
+}
 
 /**
  * A real `stream.Writable` (hence a real `EventEmitter`) presenting an
  * Express/`ServerResponse`-style response surface over a `IngeniumContext`.
  *
  * Why a real Writable (vs the old plain-object shim): the middleware that the
- * old shim couldn't support all need genuine stream/emitter behavior —
+ * old shim couldn't support all need genuine stream/emitter behavior:
  *
  *   - `compression` reassigns `res.write`/`res.end` to interpose a gzip
  *     stream, then calls the originals. On a plain object the patched
@@ -21,9 +72,9 @@ import type { IngeniumContext } from 'ingenium'
  *
  * Headers + status are proxied LIVE to the context (so header-only middleware
  * like `cors`/`helmet` that never end the response still land their headers,
- * and `removeHeader` works). Only the response BODY is buffered, and only when
- * the middleware actually writes one — flushed into `ctx._body` on `_final`,
- * just before `'finish'` fires.
+ * and `removeHeader` works). A small response body is collected and flushed
+ * into `ctx._body` on `_final`, just before `'finish'` fires; a large or
+ * streamed one is handed to the context as a stream (see `startStreaming`).
  */
 export class IngeniumResShim extends Writable {
   headersSent = false
@@ -36,47 +87,68 @@ export class IngeniumResShim extends Writable {
   constructor(ctx: IngeniumContext) {
     // decodeStrings:true (default) means `_write` always receives Buffers.
     super()
-    RES_CTX.set(this, ctx)
+    RES_STATE.set(this, {
+      ctx,
+      epoch: ctx._epoch,
+      enclosing: currentDownstream(),
+      detached: null,
+      chunks: [],
+      size: 0,
+      out: null,
+      onStreaming: null,
+      keepUnwritten: false,
+    })
     this.socket = Object.assign(new EventEmitter(), {
       writable: true,
       remoteAddress: ctx.remoteAddress,
     })
+    // Newer Node versions let `source.pipe(dest)` skip `dest.write` and call
+    // `_write` directly when the pipe is the source's only 'data' listener. That
+    // bypasses a patched `write`: half the body would miss the gzip stream and
+    // corrupt the output. A second listener turns the shortcut off.
+    this.on('pipe', (source: Readable) => source.on('data', ignoreChunk))
+    this.on('unpipe', (source: Readable) => source.off('data', ignoreChunk))
   }
 
   // ───── Status (proxied live to the context) ────────────────────────────
 
   get statusCode(): number {
-    return RES_CTX.get(this)!._statusCode
+    return targetOf(this)._statusCode
   }
   set statusCode(code: number) {
-    RES_CTX.get(this)!._statusCode = code
+    targetOf(this)._statusCode = code
   }
 
   /** Express-style chainable status setter. */
   status(code: number): this {
-    RES_CTX.get(this)!._statusCode = code
+    this.statusCode = code
     return this
   }
 
   sendStatus(code: number): this {
-    RES_CTX.get(this)!._statusCode = code
-    return this.end(String(code)) as unknown as this
+    this.statusCode = code
+    return this.type('txt').end(STATUS_CODES[code] ?? String(code)) as unknown as this
   }
 
   // ───── Headers (proxied live to the context) ───────────────────────────
 
-  setHeader(name: string, value: string | string[] | number): this {
-    const headers = RES_CTX.get(this)!._headers
-    headers[name.toLowerCase()] = Array.isArray(value)
-      ? value
-      : typeof value === 'number'
-        ? String(value)
-        : value
+  setHeader(name: string, value: HeaderValue): this {
+    // Node throws here too. Storing it would only move the failure to the
+    // adapter, where nothing points at the middleware any more.
+    if (value === undefined || value === null) {
+      throw new TypeError(`Invalid value "${String(value)}" for header "${name}"`)
+    }
+    const normalized = Array.isArray(value) ? value.map(String) : String(value)
+    const target = targetOf(this)
+    // `ctx.set` carries the CR/LF guard. Express middleware echoes request data
+    // into headers just like native code does.
+    if (target === stateOf(this).ctx) (target as IngeniumContext).set(name, normalized)
+    else target._headers[name.toLowerCase()] = normalized
     return this
   }
 
   /** Express alias for `setHeader`, with object form. */
-  set(name: string | Record<string, string | string[] | number>, value?: string | string[] | number): this {
+  set(name: string | Record<string, HeaderValue>, value?: HeaderValue): this {
     if (typeof name === 'object') {
       for (const k of Object.keys(name)) {
         const v = name[k]
@@ -84,15 +156,15 @@ export class IngeniumResShim extends Writable {
       }
       return this
     }
-    return this.setHeader(name, value as string | string[] | number)
+    return this.setHeader(name, value as HeaderValue)
   }
 
-  header(name: string, value: string | string[] | number): this {
+  header(name: string, value: HeaderValue): this {
     return this.setHeader(name, value)
   }
 
   getHeader(name: string): string | string[] | undefined {
-    return RES_CTX.get(this)!._headers[name.toLowerCase()]
+    return targetOf(this)._headers[name.toLowerCase()]
   }
 
   /** Express alias for `getHeader`. */
@@ -101,22 +173,22 @@ export class IngeniumResShim extends Writable {
   }
 
   getHeaderNames(): string[] {
-    return Object.keys(RES_CTX.get(this)!._headers)
+    return Object.keys(targetOf(this)._headers)
   }
 
   getHeaders(): Record<string, string | string[]> {
-    return { ...RES_CTX.get(this)!._headers }
+    return { ...targetOf(this)._headers }
   }
 
   hasHeader(name: string): boolean {
-    return name.toLowerCase() in RES_CTX.get(this)!._headers
+    return name.toLowerCase() in targetOf(this)._headers
   }
 
   removeHeader(name: string): void {
-    delete RES_CTX.get(this)!._headers[name.toLowerCase()]
+    delete targetOf(this)._headers[name.toLowerCase()]
   }
 
-  /** Append a value to a (possibly repeated) header, e.g. `Vary`, `Set-Cookie`. */
+  /** Append a value to a (possibly repeated) header, e.g. `Link`, `Set-Cookie`. */
   append(name: string, value: string | string[]): this {
     const existing = this.getHeader(name)
     if (existing === undefined) return this.setHeader(name, value)
@@ -124,33 +196,49 @@ export class IngeniumResShim extends Writable {
     return this.setHeader(name, merged)
   }
 
-  vary(field: string): this {
-    return this.append('vary', field)
+  /**
+   * Merge `field` into `Vary`, once per field. Every middleware in a stack adds
+   * the same few names, and caches treat the list as part of the lookup key.
+   */
+  vary(field: string | string[]): this {
+    const existing = this.getHeader('vary')
+    const seen = new Map<string, string>()
+    for (const part of [existing ?? [], field].flat().join(',').split(',')) {
+      const name = part.trim()
+      if (name !== '' && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name)
+    }
+    if (seen.size === 0) return this
+    return this.setHeader('vary', seen.has('*') ? '*' : [...seen.values()].join(', '))
   }
 
   type(contentType: string): this {
-    return this.setHeader('content-type', contentType)
+    return this.setHeader(
+      'content-type',
+      contentType.includes('/') ? contentType : (SHORT_TYPES[contentType] ?? 'application/octet-stream'),
+    )
   }
 
   /**
    * Express-style header commit point. `on-headers` reassigns this method to
    * run header-mutating listeners (e.g. `express-session`'s Set-Cookie) the
-   * first time it's called — so it MUST stay a normal, reassignable method.
+   * first time it's called, so it MUST stay a normal, reassignable method.
    * Our own `_final` calls it once if the middleware never did.
    */
   writeHead(
     code: number,
-    reasonOrHeaders?: string | Record<string, string | string[] | number>,
-    headers?: Record<string, string | string[] | number>,
+    reasonOrHeaders?: string | Record<string, HeaderValue> | HeaderValue[],
+    headers?: Record<string, HeaderValue> | HeaderValue[],
   ): this {
-    const ctx = RES_CTX.get(this)!
-    ctx._statusCode = code
+    if (!Number.isInteger(code) || code < 100 || code > 999) {
+      throw new RangeError(`Invalid status code: ${String(code)}`)
+    }
+    this.statusCode = code
     const hdrs = typeof reasonOrHeaders === 'object' ? reasonOrHeaders : headers
-    if (hdrs) {
-      for (const k of Object.keys(hdrs)) {
-        const v = hdrs[k]
-        if (v !== undefined) this.setHeader(k, v)
-      }
+    if (Array.isArray(hdrs)) {
+      // Node's flat `[name, value, name, value]` form.
+      for (let i = 0; i + 1 < hdrs.length; i += 2) this.setHeader(String(hdrs[i]), hdrs[i + 1]!)
+    } else if (hdrs) {
+      this.set(hdrs)
     }
     this.headersSent = true
     return this
@@ -167,7 +255,7 @@ export class IngeniumResShim extends Writable {
 
   // ───── Body writers ────────────────────────────────────────────────────
   //
-  // `write`/`end` are inherited from Writable (real, reassignable — this is
+  // `write`/`end` are inherited from Writable (real, reassignable: this is
   // what lets `compression` wrap them). The Express conveniences below just
   // set a default content-type and delegate to the (possibly patched) `end`.
 
@@ -195,42 +283,61 @@ export class IngeniumResShim extends Writable {
   }
 
   redirect(statusOrUrl: number | string, url?: string): this {
-    let status = 302
-    let location: string
-    if (typeof statusOrUrl === 'number') {
-      status = statusOrUrl
-      location = url ?? ''
-    } else {
-      location = statusOrUrl
-    }
-    const ctx = RES_CTX.get(this)!
-    ctx._statusCode = status
-    this.setHeader('location', location)
+    const [status, raw] = typeof statusOrUrl === 'number' ? [statusOrUrl, url ?? ''] : [302, statusOrUrl]
+    this.setHeader('location', raw) // CR/LF guard, before escaping can hide it
+    this.setHeader(
+      'location',
+      // Express escapes the target as well; Node refuses to send it otherwise.
+      // (The Buffer round trip replaces lone surrogates, which would throw.)
+      raw.replace(/[^\x21-\x7e]+/g, (s) => encodeURIComponent(Buffer.from(s).toString())),
+    )
+    this.statusCode = status
     return this.end() as unknown as this
   }
 
-  // ───── Buffering → context flush ───────────────────────────────────────
+  // ───── Body → context ──────────────────────────────────────────────────
 
   override _write(chunk: Buffer, _enc: BufferEncoding, cb: (err?: Error | null) => void): void {
-    chunksFor(this).push(chunk)
+    const state = stateOf(this)
+    if (state.out) {
+      // `cb` fires once the client side has taken the chunk: real backpressure.
+      state.out.write(chunk, () => cb())
+      return
+    }
+    if (targetOf(this) === state.ctx) {
+      state.chunks.push(chunk)
+      state.size += chunk.length
+      if (state.size > STREAM_THRESHOLD_BYTES && state.onStreaming) startStreaming(this)
+    }
     cb()
   }
 
   override _final(cb: (err?: Error | null) => void): void {
-    // Commit headers if nobody did — this runs any `on-headers` listeners
+    const state = stateOf(this)
+    if (state.out) {
+      state.out.end()
+      cb()
+      return
+    }
+    // Commit headers if nobody did. This runs any `on-headers` listeners
     // (e.g. express-session's Set-Cookie, compression's Content-Encoding
     // decision) before we read `ctx._headers` to ship.
     if (!this.headersSent) this.writeHead(this.statusCode)
 
-    const ctx = RES_CTX.get(this)!
-    const chunks = chunksFor(this)
-    if (chunks.length === 0) {
-      ctx._body = { kind: 'none' }
-    } else {
-      ctx._body = { kind: 'buffer', data: Buffer.concat(chunks) }
-    }
-    ctx._written = true
+    const target = targetOf(this)
+    const empty = state.chunks.length === 0
+    target._body = empty ? { kind: 'none' } : { kind: 'buffer', data: Buffer.concat(state.chunks) }
+    target._written = !(empty && state.keepUnwritten)
+    state.chunks = []
     cb()
+  }
+
+  override _destroy(err: Error | null, cb: (err?: Error | null) => void): void {
+    // An unfinished stream must reach the client as a truncated response, not
+    // as a complete one or as a connection that never ends.
+    const out = stateOf(this).out
+    if (out && !out.writableEnded) out.destroy(err ?? new Error('Response closed before it was complete'))
+    cb(err)
   }
 
   /** Legacy `res.finished` flag some middleware still read. */
@@ -245,16 +352,69 @@ export class IngeniumResShim extends Writable {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export interface IngeniumResShim { [key: string]: any }
 
-const RES_CTX = new WeakMap<IngeniumResShim, IngeniumContext>()
-const RES_CHUNKS = new WeakMap<IngeniumResShim, Buffer[]>()
+const RES_STATE = new WeakMap<IngeniumResShim, ResState>()
 
-function chunksFor(res: IngeniumResShim): Buffer[] {
-  let chunks = RES_CHUNKS.get(res)
-  if (!chunks) {
-    chunks = []
-    RES_CHUNKS.set(res, chunks)
+function stateOf(res: IngeniumResShim): ResState {
+  return RES_STATE.get(res)!
+}
+
+function targetOf(res: IngeniumResShim): ResponseTarget {
+  const state = stateOf(res)
+  if (!state.detached && (state.ctx._epoch !== state.epoch || isOrphaned(state.enclosing))) {
+    // Too late for a snapshot: the values in there belong to someone else.
+    state.detached = { _statusCode: 200, _headers: {}, _body: { kind: 'none' }, _written: false }
   }
-  return chunks
+  return state.detached ?? state.ctx
+}
+
+/**
+ * @internal Cut the shim loose from the context. It keeps a copy of the status
+ * and headers, because loggers read them from `'finish'`/`'close'` listeners
+ * that may run after the context has gone back to the pool.
+ */
+export function detachResShim(res: IngeniumResShim): void {
+  const { _statusCode, _headers } = targetOf(res)
+  stateOf(res).detached ??= { _statusCode, _headers: { ..._headers }, _body: { kind: 'none' }, _written: false }
+}
+
+/** @internal `onStreaming` runs when the context has its final headers and a stream body. */
+export function configureResShim(res: IngeniumResShim, onStreaming: () => void): void {
+  stateOf(res).onStreaming = onStreaming
+}
+
+/** @internal See `ResState.keepUnwritten`. */
+export function keepResShimUnwritten(res: IngeniumResShim): void {
+  stateOf(res).keepUnwritten = true
+}
+
+/** @internal Has this response been handed to the context as a stream? */
+export function isStreaming(res: IngeniumResShim): boolean {
+  return stateOf(res).out !== null
+}
+
+/**
+ * @internal Commit the headers and give the context a live stream, so what the
+ * middleware writes from here on reaches the client as it is produced.
+ */
+export function startStreaming(res: IngeniumResShim): void {
+  const state = stateOf(res)
+  const target = targetOf(res)
+  if (state.out || target !== state.ctx) return
+  if (!res.headersSent) res.writeHead(res.statusCode)
+  const out = new PassThrough()
+  // The adapter attaches its own handler later; an error before that must not
+  // be an unhandled 'error' event.
+  out.on('error', () => {})
+  // The client went away: stop the producer too.
+  out.once('close', () => {
+    if (!out.writableEnded) res.destroy()
+  })
+  target._body = { kind: 'stream', data: out }
+  target._written = true
+  state.out = out
+  for (const chunk of state.chunks) out.write(chunk)
+  state.chunks = []
+  state.onStreaming?.()
 }
 
 export function createResShim(ctx: IngeniumContext): IngeniumResShim {

@@ -13,10 +13,17 @@ underlying server changes.
 
 ## Run
 
+Bun loads the workspace packages from their compiled `dist/`, so build them
+once first:
+
 ```sh
-bun install
+npm install          # from the repo root
+npm run build        # from the repo root
+cd examples/with-bun
 bun run start
 ```
+
+In your own project, `bun add ingenium ingenium-bun` is all you need.
 
 Then:
 

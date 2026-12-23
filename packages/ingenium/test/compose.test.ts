@@ -104,3 +104,15 @@ describe('compose()', () => {
     expect(order).toEqual(['mw:in', 'handler', 'mw:out'])
   })
 })
+
+describe('compose(): INGENIUM_DEBUG', () => {
+  it('reports a second next() call', async () => {
+    process.env.INGENIUM_DEBUG = '1'
+    try {
+      const chain = compose([async (_ctx, next) => { await next(); await next() }])
+      await expect(chain(new IngeniumContext())).rejects.toThrow(/next\(\) called multiple times/)
+    } finally {
+      delete process.env.INGENIUM_DEBUG
+    }
+  })
+})

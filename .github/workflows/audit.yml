@@ -4,55 +4,82 @@ on:
   push:
     branches:
       - "**"
+  pull_request:
+    branches:
+      - main
   schedule:
-    # Weekly on Mondays at 07:00 UTC
-    - cron: "0 7 * * 1"
+    # Daily at 07:00 UTC. Advisories and malware reports appear after a version
+    # is already in the lockfile, so this has to run without a code change.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  banned-packages:
-    name: Banned package check
+  # Runs on the checked-in files only, before anything is installed.
+  lockfile:
+    name: Lockfile and banned packages
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Check lockfile sources, integrity, install scripts and known malware
+        run: node .github/scripts/check-lockfile.mjs
 
       - name: Scan for banned packages
         shell: bash
         run: |
           set -u
-          # Banned package list (see CLAUDE.md). Match across manifests + lockfile.
+          # Namespaces this project never uses and that were hit by past npm
+          # compromises. Known-bad versions in general are covered by the OSV
+          # lookup above; this list only stops these names from creeping in.
           PATTERN='@tanstack/router|@tanstack/react-router|@tanstack/router-core|@tanstack/router-utils|@tanstack/start|@opensearch-project/opensearch|@mistralai/mistralai|@uipath/|@squawk/'
 
-          FILES=(
-            "package.json"
-            "package-lock.json"
-            "benchmarks/package.json"
-          )
-          # Discover workspace + example manifests dynamically
-          for f in packages/*/package.json examples/*/package.json; do
-            [ -f "$f" ] && FILES+=("$f")
-          done
-
           fail=0
-          for f in "${FILES[@]}"; do
-            if [ ! -f "$f" ]; then
-              echo "skip (missing): $f"
-              continue
-            fi
-            if grep -E -n "$PATTERN" "$f" > /dev/null; then
+          while IFS= read -r f; do
+            if grep -E -n "$PATTERN" "$f"; then
               echo "::error file=$f::Banned package reference found in $f"
-              grep -E -n "$PATTERN" "$f" || true
               fail=1
             fi
-          done
+          done < <(git ls-files 'package.json' '*/package.json' 'package-lock.json')
 
           if [ "$fail" -ne 0 ]; then
             echo "Banned package(s) detected. Failing build."
             exit 1
           fi
           echo "OK: no banned packages found."
+
+  advisories:
+    name: npm audit and signatures
+    runs-on: ubuntu-latest
+    needs: lockfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Verify registry signatures and provenance attestations
+        run: npm audit signatures
+
+      - name: Check advisories
+        run: npm audit --audit-level=moderate

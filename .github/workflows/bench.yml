@@ -21,51 +21,59 @@ on:
 # version matrix below varies the Node that runs BOTH harness and servers; it
 # does not — and cannot, with this harness — cover Bun. Honest scope.
 
+permissions:
+  contents: read
+
 jobs:
   bench:
     name: Run v2 benchmarks (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     strategy:
-      # Don't cancel Node 22's leg if Node 20's leg fails — we want both data
-      # points for regression triage.
+      # Don't cancel one Node leg if the other fails: we want both data points
+      # for regression triage. Node 20 is not listed because the harness boots
+      # its servers with --experimental-strip-types, which Node 20 rejects.
       fail-fast: false
       matrix:
-        node: [20, 22]
+        node: [22, 24]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "${{ matrix.node }}"
           cache: npm
 
-      - name: Install root dependencies
-        run: npm ci
+      # benchmarks/ is a workspace, so the root lockfile covers it. A second
+      # `npm install` there could resolve versions the lockfile never saw.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
 
-      - name: Install benchmark dependencies
-        working-directory: benchmarks
-        run: npm install
+      # The servers import `ingenium`, which resolves to dist/.
+      - name: Build
+        run: npm run build -w packages/ingenium
 
       - name: Run v2 scenarios
         working-directory: benchmarks
         run: |
           {
             echo "=== hello ==="
-            npx tsx scenarios/v2/hello.ts
+            npx --no-install tsx scenarios/v2/hello.ts
             echo "=== body ==="
-            npx tsx scenarios/v2/body.ts
+            npx --no-install tsx scenarios/v2/body.ts
             echo "=== middleware ==="
-            npx tsx scenarios/v2/middleware.ts
+            npx --no-install tsx scenarios/v2/middleware.ts
             echo "=== payload-1kb ==="
-            npx tsx scenarios/v2/payload-1kb.ts
+            npx --no-install tsx scenarios/v2/payload-1kb.ts
             echo "=== payload-100kb ==="
-            npx tsx scenarios/v2/payload-100kb.ts
+            npx --no-install tsx scenarios/v2/payload-100kb.ts
           } | tee "bench-output-node${{ matrix.node }}.txt"
 
       - name: Upload bench output
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-output-node${{ matrix.node }}
           path: benchmarks/bench-output-node${{ matrix.node }}.txt

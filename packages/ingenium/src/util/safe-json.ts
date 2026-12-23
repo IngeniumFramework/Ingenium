@@ -3,7 +3,8 @@
  * throws on circular references or `BigInt` values.
  *
  * Behavior:
- * - Circular references → replaced with the string `'[Circular]'`.
+ * - Circular references → replaced with the string `'[Circular]'`. Only true
+ *   cycles: the same object appearing twice side by side is written twice.
  * - `BigInt` values     → serialized as a JSON string (e.g. `1n` → `"1"`).
  *   This preserves precision and is reversible by the caller; if you need a
  *   different convention, pass your own `replacer`.
@@ -42,19 +43,26 @@ export function safeJsonStringify(
   value: unknown,
   opts: SafeJsonStringifyOptions = {},
 ): string {
-  const seen = new WeakSet<object>()
+  // The chain of objects currently being serialized, outermost first. A cycle is
+  // a value that contains itself, so only ancestors matter; remembering every
+  // object ever seen would also flag harmless repeats and drop their data.
+  const ancestors: unknown[] = []
   const userReplacer = opts.replacer
 
-  const replacer = (key: string, val: unknown): unknown => {
+  // `function` because JSON.stringify passes the object holding `key` as `this`.
+  const replacer = function (this: unknown, key: string, val: unknown): unknown {
+    // Back out of the branches that finished since the last call.
+    while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop()
+
     let v: unknown = val
     if (typeof v === 'bigint') {
       // Preserve precision by emitting as a JSON string.
       v = v.toString()
-    } else if (typeof v === 'object' && v !== null) {
-      if (seen.has(v as object)) return '[Circular]'
-      seen.add(v as object)
+    } else if (typeof v === 'object' && v !== null && ancestors.includes(v)) {
+      return '[Circular]'
     }
     if (userReplacer) v = userReplacer(key, v)
+    if (typeof v === 'object' && v !== null) ancestors.push(v)
     return v
   }
 

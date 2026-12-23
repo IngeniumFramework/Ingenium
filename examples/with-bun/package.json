@@ -6,7 +6,8 @@
   "description": "Minimal Ingenium server running on Bun.serve() via the BunAdapter transport.",
   "scripts": {
     "start": "bun src/index.ts",
-    "dev": "bun --watch src/index.ts"
+    "dev": "bun --watch src/index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
     "bun": ">=1.1.0"

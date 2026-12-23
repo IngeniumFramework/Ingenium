@@ -20,11 +20,13 @@ export interface TransportHooks {
   release: TransportRelease
   dispatch: TransportDispatch
   /**
-   * Hard ceiling (bytes) on the total request body. Adapters SHOULD wrap the
-   * inbound body stream in `createByteLimit(maxRequestBytes)` before handing
-   * it to `ctx.body._attach(...)`, AND reject with a 413 immediately when
-   * the request advertises a `Content-Length` greater than this value (no
-   * need to read the body). `Number.POSITIVE_INFINITY` disables the cap.
+   * Hard ceiling (bytes) on the total request body. An adapter has two duties:
+   * answer 413 at once when the request declares a larger `Content-Length`, and
+   * pass this value as the 4th argument of `ctx.body._attach(...)`, which
+   * enforces it on every consumer (including `ctx.body.stream()`) as the bytes
+   * are read. Do not wrap the body stream yourself.
+   * `Number.POSITIVE_INFINITY` disables the cap; `NaN` and negative values are
+   * rejected because they would disable it by accident.
    *
    * Optional for backward compatibility with adapters / test fixtures that
    * predate this hook. The framework's `app.listen()` always populates the

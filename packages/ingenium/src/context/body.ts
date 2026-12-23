@@ -1,7 +1,13 @@
 import type { Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import { IngeniumBadRequestError, IngeniumPayloadTooLargeError, IngeniumValidationError } from '../errors.ts'
-import { createByteLimit } from '../body/limit.ts'
+import {
+  assertByteLimit,
+  bodyTooLarge,
+  RequestBodyStream,
+  consumeSource,
+  discardSource,
+} from '../body/limit.ts'
 import { parseMultipart } from '../body/multipart.ts'
 import type { MultipartOptions, MultipartResult } from '../body/multipart-types.ts'
 import {
@@ -58,6 +64,23 @@ function standardPathToField(path: StandardIssue['path']): string {
  */
 const DEFAULT_MAX_BYTES = 100_000
 
+/** Room for boundaries, part headers and plain fields next to one large file. */
+const MULTIPART_OVERHEAD_BYTES = DEFAULT_MAX_BYTES
+
+/**
+ * Total cap for `multipart()`. Asking for `{ maxFileSize: 5_000_000 }` used to
+ * reject every file over 100 KB anyway, because the untouched total cap was the
+ * smaller of the two. When the caller states a file size but no total, the
+ * total makes room for one such file; stating `maxBytes` always wins, and the
+ * transport's `maxRequestBytes` still applies on top.
+ */
+function resolveMultipartMaxBytes(opts: MultipartOptions): number {
+  if (opts.maxBytes !== undefined) return opts.maxBytes
+  if (opts.maxFileSize === undefined) return DEFAULT_MAX_BYTES
+  assertByteLimit('maxFileSize', opts.maxFileSize)
+  return Math.max(DEFAULT_MAX_BYTES, opts.maxFileSize + MULTIPART_OVERHEAD_BYTES)
+}
+
 /**
  * Lazy body accessor. Bytes are not read until one of the consume methods
  * (`json`, `text`, `urlencoded`, `buffer`, `stream`) is called.
@@ -70,6 +93,11 @@ export class IngeniumBody {
   /** @internal */ _consumed = false
   /** @internal */ _contentType: string | undefined = undefined
   /** @internal */ _contentLength: number | undefined = undefined
+  /**
+   * @internal Transport-level ceiling for this request. Applies on top of every
+   * per-call `maxBytes`, and to `stream()`, which has no per-call limit.
+   */
+  _maxBytes = Number.POSITIVE_INFINITY
   /**
    * @internal
    * Parse cache. Stores the raw body bytes after the first successful
@@ -92,12 +120,25 @@ export class IngeniumBody {
    */
   /** @internal */ _cached: Buffer | null = null
 
-  /** @internal Adapter calls this on each request before dispatch. */
-  _attach(source: Readable | null, contentType: string | undefined, contentLength: number | undefined): void {
+  /**
+   * @internal Adapter calls this on each request before dispatch.
+   *
+   * `maxBytes` is the transport's request ceiling. It is enforced here, when a
+   * consumer actually reads, rather than by wrapping the source up front: an
+   * eager wrapper starts pulling the body of requests whose handler never looks
+   * at it, and leaves the connection stuck once its buffer fills.
+   */
+  _attach(
+    source: Readable | null,
+    contentType: string | undefined,
+    contentLength: number | undefined,
+    maxBytes: number = Number.POSITIVE_INFINITY,
+  ): void {
     this._source = source
     this._consumed = false
     this._contentType = contentType
     this._contentLength = contentLength
+    this._maxBytes = maxBytes
     this._cached = null
   }
 
@@ -107,6 +148,7 @@ export class IngeniumBody {
     this._consumed = false
     this._contentType = undefined
     this._contentLength = undefined
+    this._maxBytes = Number.POSITIVE_INFINITY
     this._cached = null
   }
 
@@ -114,13 +156,27 @@ export class IngeniumBody {
    * Returns the raw request body stream. Throws if already consumed OR
    * if the body has already been buffered (cached) — once we hold the
    * bytes, we can't hand the caller back a fresh Readable to own.
+   *
+   * Reading past the transport ceiling errors with
+   * `IngeniumPayloadTooLargeError`, and a client that disconnects mid-body errors
+   * with `IngeniumBadRequestError`. Either one also destroys what the stream was
+   * piped into, unless that was done with `{ end: false }`. A handler that only
+   * waits for the destination's `'finish'` never learns about it: use
+   * `pipeline()` from `node:stream/promises`, which rejects.
    */
   stream(): Readable {
     if (this._cached !== null) throw new IngeniumBadRequestError('Request body already consumed')
     if (this._consumed) throw new IngeniumBadRequestError('Request body already consumed')
     if (!this._source) throw new IngeniumBadRequestError('Request has no body')
+    const source = this._source
+    const max = this._maxBytes
+    const cl = this._contentLength
     this._consumed = true
-    return this._source
+    if (cl !== undefined && cl > max) {
+      discardSource(source)
+      throw bodyTooLarge(max)
+    }
+    return new RequestBodyStream(source, max)
   }
 
   /**
@@ -132,17 +188,15 @@ export class IngeniumBody {
    * passing a tighter cap than the original still gets a 413.
    */
   async buffer(maxBytes: number = DEFAULT_MAX_BYTES): Promise<Buffer> {
+    assertByteLimit('maxBytes', maxBytes)
     // Cached path: reuse bytes, but honor the caller's ceiling.
     if (this._cached !== null) {
-      if (this._cached.length > maxBytes) {
-        throw new IngeniumPayloadTooLargeError(
-          `Request body exceeded ${maxBytes} bytes`,
-        )
-      }
+      if (this._cached.length > maxBytes) throw bodyTooLarge(maxBytes)
       return this._cached
     }
     if (this._consumed) throw new IngeniumBadRequestError('Request body already consumed')
-    if (!this._source) {
+    const source = this._source
+    if (!source) {
       // Empty body — cache the empty buffer so subsequent consumers
       // also hit the cached path (consistent semantics).
       this._cached = Buffer.alloc(0)
@@ -150,65 +204,69 @@ export class IngeniumBody {
     }
     this._consumed = true
 
+    const max = Math.min(maxBytes, this._maxBytes)
     const cl = this._contentLength
-    if (cl !== undefined && cl > maxBytes) {
+    if (cl !== undefined && cl > max) {
       // Drain source so the connection can be reused.
-      this._source.resume()
-      throw new IngeniumPayloadTooLargeError(
-        `Request body exceeded ${maxBytes} bytes`,
-      )
+      discardSource(source)
+      throw bodyTooLarge(max)
     }
 
-    const source = this._source
-
-    // Fast path: Content-Length is known and within cap. Pre-allocate exactly
-    // one Buffer and copy chunks directly into it — eliminates the chunks[]
-    // array, the per-chunk push, and the final Buffer.concat copy. Same
-    // observable behavior, ~2-3 fewer allocations per request, and a single
-    // contiguous write instead of a copy-then-walk.
-    //
-    // The transport-layer Transform may already be installed; that's fine —
-    // it just no-ops for in-bounds bodies. We do not install a second one
-    // here when we know the length (the transport already enforced).
-    if (cl !== undefined && cl >= 0) {
-      const buf = Buffer.allocUnsafe(cl)
-      let offset = 0
-      return new Promise<Buffer>((resolve, reject) => {
-        source.on('data', (chunk: Buffer) => {
-          // Defensive: clamp to declared length so a misbehaving stream
-          // can't write past our pre-allocated buffer. (`node:http` itself
-          // already enforces Content-Length, so this is belt + suspenders.)
-          const remaining = cl - offset
-          if (remaining <= 0) return
-          const n = chunk.length <= remaining ? chunk.length : remaining
-          chunk.copy(buf, offset, 0, n)
-          offset += n
-        })
-        source.on('end', () => {
-          // If the client truncated, return the partial buffer (matches the
-          // chunks-then-concat path's behavior pre-optimization).
-          const result = offset === cl ? buf : buf.subarray(0, offset)
-          // Cache before resolving so a follow-up consumer that awaits this
-          // same promise can read `_cached` immediately after.
-          this._cached = result
-          resolve(result)
-        })
-        source.on('error', reject)
-      })
-    }
-
-    // Unknown length (chunked encoding, no Content-Length) — fall back to
-    // the chunks + Buffer.concat path with the byte-limit Transform on top.
-    const limited = source.pipe(createByteLimit(maxBytes))
-    const chunks: Buffer[] = []
     return new Promise<Buffer>((resolve, reject) => {
-      limited.on('data', (chunk: Buffer) => chunks.push(chunk))
-      limited.on('end', () => {
-        const result = Buffer.concat(chunks)
-        this._cached = result
-        resolve(result)
-      })
-      limited.on('error', reject)
+      // Known length: one exact-size buffer, filled in place, which avoids the
+      // chunk array and the final concat copy. Allocated on the first byte, not
+      // up front, so a client that declares a large body and then goes silent
+      // costs nothing.
+      let exact: Buffer | null = null
+      const chunks: Buffer[] = []
+      let received = 0
+
+      const fail = (err: Error): void => {
+        discardSource(source)
+        reject(err)
+      }
+
+      const detach = consumeSource(
+        source,
+        (chunk) => {
+          const next = received + chunk.length
+          if (cl !== undefined) {
+            if (next > cl) {
+              detach()
+              fail(new IngeniumBadRequestError('Request body is longer than its Content-Length'))
+              return
+            }
+            if (exact === null) exact = Buffer.allocUnsafe(cl)
+            exact.set(chunk, received)
+          } else {
+            // Written as a negation so a NaN ceiling rejects instead of passing.
+            if (!(next <= max)) {
+              detach()
+              fail(bodyTooLarge(max))
+              return
+            }
+            chunks.push(chunk)
+          }
+          received = next
+        },
+        (err) => {
+          if (err !== null) {
+            fail(err)
+            return
+          }
+          if (cl !== undefined && received !== cl) {
+            fail(new IngeniumBadRequestError('Request body is shorter than its Content-Length'))
+            return
+          }
+          const result = cl !== undefined ? (exact ?? Buffer.alloc(0)) : Buffer.concat(chunks, received)
+          // This object is pooled. If the handler returned without awaiting us,
+          // it may already serve another request, and caching now would hand
+          // this body to that request's handler. The source identifies the
+          // request we were started for.
+          if (this._source === source) this._cached = result
+          resolve(result)
+        },
+      )
     })
   }
 
@@ -287,11 +345,16 @@ export class IngeniumBody {
    * {@link MAX_URLENCODED_FIELDS}). Without this cap an attacker could send an
    * arbitrarily long `a=1&b=2&...` body to force unbounded object growth — the
    * multipart parser already enforces an equivalent field cap.
+   *
+   * The result has a null prototype, like `multipart()` fields and parsed
+   * queries: field names are chosen by the client, so `__proto__` must be plain
+   * data and `result.constructor` must be `undefined` unless it was sent.
    */
   async urlencoded(maxBytes?: number, maxFields: number = MAX_URLENCODED_FIELDS): Promise<Record<string, string>> {
+    assertByteLimit('maxFields', maxFields)
     const text = await this.text(maxBytes)
     const params = new URLSearchParams(text)
-    const out: Record<string, string> = {}
+    const out = Object.create(null) as Record<string, string>
     let count = 0
     for (const [k, v] of params) {
       if (++count > maxFields) {
@@ -331,14 +394,25 @@ export class IngeniumBody {
     // `_consumed = true` so subsequent .json()/.text()/.multipart()/.stream()
     // calls throw "already consumed".
     const contentType = this._contentType
-    const buf = await this.buffer(opts.maxBytes ?? DEFAULT_MAX_BYTES)
-    this._cached = null
-    this._consumed = true
+    const source = this._source
+    const buf = await this.buffer(resolveMultipartMaxBytes(opts))
+    // Released to another request while we were reading (the handler did not
+    // await us): `this` no longer belongs to this call.
+    const stillOurs = this._source === source
+    if (stillOurs) {
+      this._cached = null
+      this._consumed = true
+    }
     try {
       return parseMultipart(buf, contentType, opts)
     } catch (err) {
-      // Preserve framework errors (415/413/400) as-is.
-      if (err instanceof IngeniumPayloadTooLargeError || err instanceof IngeniumBadRequestError) {
+      // Preserve framework errors (415/413/400) as-is, and the RangeError for an
+      // invalid limit: that is a mistake in the app, not in the request.
+      if (
+        err instanceof IngeniumPayloadTooLargeError ||
+        err instanceof IngeniumBadRequestError ||
+        err instanceof RangeError
+      ) {
         throw err
       }
       throw new IngeniumBadRequestError('Malformed multipart body', err)

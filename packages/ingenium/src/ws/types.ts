@@ -24,13 +24,16 @@ export type WebSocketHandler = (socket: WsWebSocket, ctx: IngeniumContext) => vo
 /**
  * Custom Origin verifier. Receives the request's `Origin` header (or
  * `undefined` when absent, e.g. a non-browser client) plus the raw upgrade
- * request. Return `true` to allow the upgrade, `false` to reject it with a
+ * request. Return `true` to allow the upgrade; anything else rejects it with a
  * `403` handshake.
+ *
+ * May be async. The check fails closed: only the exact value `true` passes, and
+ * a verifier that throws or rejects refuses the upgrade.
  */
 export type WebSocketOriginVerifier = (
   origin: string | undefined,
   req: IncomingMessage,
-) => boolean
+) => boolean | Promise<boolean>
 
 /**
  * Origin allowlist policy for a WebSocket upgrade. WS handlers run OUTSIDE the
@@ -55,7 +58,10 @@ export type WebSocketOriginOption =
 
 /** Per-handler options forwarded to `WebSocketServer({ noServer: true, ... })`. */
 export interface WebSocketHandlerOptions {
-  /** Max payload size (bytes) for incoming frames. */
+  /**
+   * Max payload size (bytes) for incoming messages. Default 1 MiB. `0` or
+   * `Infinity` disables the limit.
+   */
   maxPayload?: number
   /** Enable permessage-deflate. Defaults to false (matches `ws` default). */
   perMessageDeflate?: boolean
@@ -82,7 +88,14 @@ export interface WsIntegrator {
 export interface WsRegistrar {
   add(path: string, handler: WebSocketHandler, options?: WebSocketHandlerOptions): void
   attach(httpServer: import('node:http').Server): void
-  close(): Promise<void>
+  /** Undo `attach()` for this server, e.g. because it failed to bind. No-op for any other server. */
+  detach(httpServer: import('node:http').Server): void
+  /**
+   * Stop accepting upgrades and close every open socket. With
+   * `gracefulTimeoutMs`, clients get a 1001 close frame and that long to finish
+   * the closing handshake; without it they are terminated immediately.
+   */
+  close(opts?: { gracefulTimeoutMs?: number }): Promise<void>
 }
 
 /** Re-export so consumers can build minimal contexts in tests. */

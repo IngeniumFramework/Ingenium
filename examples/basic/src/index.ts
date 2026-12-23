@@ -2,28 +2,36 @@
 // If you've used Express, this should look very familiar — same shape,
 // just a `ctx` object instead of `(req, res)` and async-aware return values.
 
-import { ingenium, gracefulShutdown, type IngeniumMiddleware } from 'ingenium'
+import { ingenium, gracefulShutdown, IngeniumError, type IngeniumMiddleware } from 'ingenium'
+
+// Tells TypeScript about the `startedAt` decorator registered below.
+declare module 'ingenium' {
+  interface IngeniumContext {
+    startedAt: number
+  }
+}
 
 const app = ingenium()
 
-// Decorator: lazily attach an app start time to every ctx (read once, cached).
-// Express equivalent: stash on `app.locals` and read manually in handlers.
+// Eager decorator: stamps the arrival time on every ctx before middleware runs.
+// Express equivalent: a first middleware that assigns `req.startedAt`.
 app.decorateRequest('startedAt', () => Date.now())
 
 // Middleware: same `(ctx, next)` pattern Koa users will recognize.
 // Express equivalent: app.use((req, res, next) => { ...; next() })
 const logger: IngeniumMiddleware = async (ctx, next) => {
   await next()
-  console.log(`${ctx.method} ${ctx.path} -> ${Date.now() - (ctx as any).startedAt}ms`)
+  console.log(`${ctx.method} ${ctx.path} -> ${Date.now() - ctx.startedAt}ms`)
 }
 app.use(logger)
 
 // Static-file middleware. Drop assets in ./public and they'll be served at /.
+// The path is relative to the working directory, so run from examples/basic.
 // Express equivalent: app.use(express.static('./public'))
 app.use(ingenium.static('./public'))
 
-// Health check — return value is reflected to the wire as JSON.
-app.use('/health', () => ({ ok: true }))
+// Health check: the return value is reflected to the wire as JSON.
+app.get('/health', () => ({ ok: true }))
 
 // GET / — return a value, Ingenium reflects it to the wire as JSON/text/html.
 // Express equivalent: app.get('/', (req, res) => res.send('Hello'))
@@ -40,10 +48,14 @@ app.post('/echo', async (ctx) => {
   return { youSent: payload }
 })
 
-// Centralized error handler — same idea as Express's 4-arg error middleware.
+// Centralized error handler, the same idea as Express's 4-arg error middleware.
+// Framework errors (404, 405, invalid JSON, ...) already know their status, so
+// rethrow them to the built-in boundary. Anything else is a bug: log it, and
+// keep its message off the wire.
 app.onError((err, ctx) => {
+  if (err instanceof IngeniumError) throw err
   console.error('handler error:', err)
-  ctx.json({ error: err instanceof Error ? err.message : 'unknown' }, 500)
+  ctx.json({ error: 'internal server error' }, 500)
 })
 
 const server = await app.listen(3000)

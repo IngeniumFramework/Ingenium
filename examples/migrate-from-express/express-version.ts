@@ -56,12 +56,16 @@ api.get('/health', (_req: Request, res: Response) => {
 })
 app.use('/api', api)
 
-// Custom error handler — Express identifies these by 4-arg signature.
+// Custom error handler. Express identifies these by their 4-arg signature.
+// Body-parser errors carry a `status` (400 for invalid JSON).
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const status = (err as { status?: number } | null)?.status ?? 500
+  if (status < 500) {
+    res.status(status).json({ error: 'bad request' })
+    return
+  }
   console.error('handler error:', err)
-  res.status(500).json({
-    error: err instanceof Error ? err.message : 'unknown',
-  })
+  res.status(500).json({ error: 'internal server error' })
 })
 
 app.listen(3001, () => {

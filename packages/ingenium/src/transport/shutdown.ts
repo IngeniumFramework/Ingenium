@@ -9,6 +9,7 @@
  * process into a clean drain instead.
  */
 
+import { describeError } from '../util/warn.ts'
 import type { ListeningServer } from './types.ts'
 
 /** Options for {@link gracefulShutdown}. */
@@ -26,9 +27,12 @@ export interface ShutdownOptions {
   signals?: NodeJS.Signals[]
 
   /**
-   * User cleanup hook — runs AFTER the server stops accepting new
-   * connections but BEFORE the process exits. Use for closing DB pools,
-   * flushing logs, etc. Awaited; throwing exits with code 1.
+   * User cleanup hook: runs AFTER the server has stopped accepting
+   * connections and in-flight requests have finished (or were force-closed at
+   * `gracefulTimeoutMs`), but BEFORE the process exits. Use for closing DB
+   * pools, flushing logs, etc. It has to come last: requests that are still
+   * running need the database. Runs even if closing the server failed.
+   * Awaited; throwing exits with code 1.
    */
   onShutdown?: () => void | Promise<void>
 
@@ -66,15 +70,19 @@ export function gracefulShutdown(
     log(`ingenium: received ${signal}, shutting down (timeout ${gracefulTimeoutMs}ms)`)
 
     void (async () => {
-      try {
-        if (opts.onShutdown) await opts.onShutdown()
-        await server.close({ gracefulTimeoutMs })
-        log('ingenium: shutdown complete')
-        process.exit(0)
-      } catch (err) {
-        log(`ingenium: shutdown failed: ${(err as Error)?.message ?? String(err)}`)
-        process.exit(1)
+      let failed = false
+      const attempt = async (step: () => void | Promise<void>): Promise<void> => {
+        try {
+          await step()
+        } catch (err) {
+          failed = true
+          log(`ingenium: shutdown failed: ${describeError(err)}`)
+        }
       }
+      await attempt(() => server.close({ gracefulTimeoutMs }))
+      if (opts.onShutdown) await attempt(opts.onShutdown)
+      if (!failed) log('ingenium: shutdown complete')
+      process.exit(failed ? 1 : 0)
     })()
   }
 

@@ -1,22 +1,42 @@
 import { Buffer } from 'node:buffer'
 import { createPublicKey, type KeyObject } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+import { isIP } from 'node:net'
+
+type Keyset = Map<string, KeyObject>
+
+interface ResolvedAddress {
+  address: string
+  family: number
+}
 
 /**
- * In-memory JWKS cache.
+ * In-memory JWKS cache, one entry per URL and permission (see `cacheKey`).
  *
- * One entry per URL. Each entry holds the parsed `Map<kid, KeyObject>` and
- * the absolute timestamp at which it expires. A `pending` promise is stored
- * alongside so concurrent callers for the same URL share a single in-flight
- * fetch — we never stampede the upstream IdP.
+ * `pending` lets concurrent callers share a single in-flight fetch, so a burst
+ * of requests never stampedes the upstream IdP. `keys` stays readable while a
+ * refresh is pending: a slow refresh triggered by one unknown `kid` must not
+ * stall requests whose key is already cached. `keys: null` marks a URL whose
+ * last fetch failed.
  */
 interface CacheEntry {
-  keys: Map<string, KeyObject>
+  keys: Keyset | null
   expiresAt: number
-  pending: Promise<Map<string, KeyObject>> | null
+  /** When the last fetch settled. Drives both cooldowns below. */
+  lastFetchAt: number
+  pending: Promise<Keyset> | null
 }
 
 const cache = new Map<string, CacheEntry>()
+
+/**
+ * The `alg` each JWK declared. Held off to the side because the public
+ * `fetchJwks` return type is `Map<kid, KeyObject>` and a KeyObject has nowhere
+ * to carry it.
+ */
+const declaredAlgs = new WeakMap<KeyObject, string>()
 
 /**
  * Hard cap on distinct JWKS URLs we cache.
@@ -33,7 +53,7 @@ const MAX_JWKS_CACHE_ENTRIES = 50
 /**
  * Hard cap on the JWKS response body we will buffer (1 MiB).
  *
- * WHY: the 5s fetch timeout bounds wall-clock but NOT bytes — a malicious or
+ * WHY: the fetch timeout bounds wall-clock but NOT bytes: a malicious or
  * compromised IdP (or a MITM on the `jwksUrl`) can stream a multi-GB body
  * within the timeout and OOM the process. We bound the read explicitly and
  * abort once the cap is crossed. A real JWKS is a few KB.
@@ -44,10 +64,239 @@ const MAX_JWKS_BODY_BYTES = 1024 * 1024
  * Hard cap on the number of JWKs we parse from one response.
  *
  * WHY: even under the byte cap, an attacker-controlled `keys` array forces a
- * `createPublicKey` per entry and bloats the cached Map — CPU/memory
- * amplification. No legitimate IdP publishes anywhere near 100 active keys.
+ * `createPublicKey` per entry and bloats the cached Map (CPU/memory
+ * amplification). No legitimate IdP publishes anywhere near 100 active keys.
  */
 const MAX_JWKS_KEYS = 100
+
+/** Deadline for one JWKS fetch, covering DNS, connect, headers AND body. */
+const FETCH_TIMEOUT_MS = 5000
+
+/**
+ * Minimum gap between refetches caused by a `kid` that is not in the cache.
+ *
+ * WHY: `kid` is read from an unverified header, so anyone can invent one. The
+ * refetch is what picks up a rotated key before the TTL runs out; the gap is
+ * what stops junk tokens from turning into a request flood against the IdP.
+ */
+const UNKNOWN_KID_COOLDOWN_MS = 30_000
+
+/**
+ * How long a failed fetch is remembered. Without it, every request (including
+ * unauthenticated junk) becomes an upstream request while the IdP is down.
+ * Short, so recovery is noticed quickly.
+ */
+const FAILURE_COOLDOWN_MS = 1000
+
+/** RFC 7518 section 3.3 floor for RS* and PS* keys. */
+const MIN_RSA_BITS = 2048
+
+/**
+ * Special-purpose IPv4 blocks (IANA registry) that must never be the target of
+ * a JWKS fetch.
+ */
+const BLOCKED_V4: ReadonlyArray<readonly [base: number, bits: number]> = (
+  [
+    ['0.0.0.0', 8], // "this host", reaches localhost on many stacks
+    ['10.0.0.0', 8],
+    ['100.64.0.0', 10], // carrier-grade NAT, also overlay networks and cloud metadata
+    ['127.0.0.0', 8],
+    ['169.254.0.0', 16], // link-local, cloud metadata
+    ['172.16.0.0', 12],
+    ['192.0.0.0', 24],
+    ['192.0.2.0', 24],
+    ['192.88.99.0', 24],
+    ['192.168.0.0', 16],
+    ['198.18.0.0', 15],
+    ['198.51.100.0', 24],
+    ['203.0.113.0', 24],
+    ['224.0.0.0', 4], // multicast
+    ['240.0.0.0', 4], // reserved and broadcast
+  ] as const
+).map(([base, bits]) => [v4ToInt(base), bits] as const)
+
+function v4ToInt(ip: string): number {
+  return ip.split('.').reduce((n, part) => n * 256 + Number(part), 0)
+}
+
+function isBlockedV4(n: number): boolean {
+  return BLOCKED_V4.some(([base, bits]) => {
+    const size = 2 ** (32 - bits)
+    return Math.floor(n / size) === Math.floor(base / size)
+  })
+}
+
+/** Expand any textual IPv6 form into its eight 16-bit groups. */
+function v6Groups(ip: string): number[] {
+  // The URL parser canonicalizes every spelling, embedded dotted IPv4 included.
+  const [head = '', tail] = new URL(`http://[${ip}]/`).hostname.slice(1, -1).split('::')
+  const parse = (s: string): number[] => (s === '' ? [] : s.split(':').map((g) => parseInt(g, 16)))
+  const left = parse(head)
+  if (tail === undefined) return left
+  const right = parse(tail)
+  return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right]
+}
+
+/**
+ * True when `ip` (an address, never a hostname) is not a public unicast
+ * destination.
+ *
+ * IPv6 is an allowlist, 2000::/3 minus its special-purpose blocks, so newly
+ * assigned internal ranges are refused by default. Forms that embed an IPv4
+ * address (mapped, compatible, NAT64, 6to4) are judged by the IPv4 address the
+ * packets would end up at.
+ */
+function isBlockedAddress(ip: string): boolean {
+  const zone = ip.indexOf('%')
+  const bare = zone === -1 ? ip : ip.slice(0, zone)
+  const family = isIP(bare)
+  if (family === 4) return isBlockedV4(v4ToInt(bare))
+  if (family !== 6) return true
+
+  const g = v6Groups(bare)
+  const [g0, g1, g2, , , g5, g6, g7] = g as [number, number, number, number, number, number, number, number]
+  const lowV4 = g6 * 65536 + g7
+  if (g.slice(0, 5).every((x) => x === 0) && (g5 === 0 || g5 === 0xffff)) return isBlockedV4(lowV4)
+  if (g0 === 0x64 && g1 === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return isBlockedV4(lowV4)
+  if (g0 === 0x2002) return isBlockedV4(g1 * 65536 + g2)
+
+  if ((g0 & 0xe000) !== 0x2000) return true // loopback, ULA, link-local, multicast, ...
+  if (g0 === 0x2001 && (g1 < 0x200 || g1 === 0xdb8)) return true // Teredo, ORCHID, documentation
+  if (g0 === 0x3fff && g1 < 0x1000) return true // documentation
+  return false
+}
+
+/** URL hosts wrap IPv6 literals in brackets; sockets and resolvers do not. */
+function stripBrackets(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+}
+
+/** Loopback/test hostnames we permit over plain `http:` (local test servers). */
+function isLocalhostHost(hostname: string): boolean {
+  const h = stripBrackets(hostname)
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1'
+}
+
+/**
+ * Resolve `hostname` and throw if ANY address is internal. Returns the vetted
+ * addresses, or `null` when the name does not resolve.
+ *
+ * WHY (SSRF): `jwksUrl` is frequently influenced by tenant or discovery input.
+ * Without this an attacker can aim the fetch at metadata endpoints, admin
+ * panels or other pods, either with a literal or with a hostname they point at
+ * an internal address. The range check runs on addresses only: applying it to
+ * names would refuse public hosts that happen to start with `fc` or `fd`.
+ */
+async function resolvePublic(hostname: string, signal: AbortSignal): Promise<ResolvedAddress[] | null> {
+  const host = stripBrackets(hostname)
+  const literal = isIP(host)
+  if (literal !== 0) {
+    if (isBlockedAddress(host)) throw new Error('jwks_fetch_failed')
+    return [{ address: host, family: literal }]
+  }
+  let addrs: ResolvedAddress[]
+  try {
+    // getaddrinfo cannot be cancelled and may hang far past our deadline.
+    addrs = await abortable(lookup(host, { all: true }), signal)
+  } catch {
+    return null
+  }
+  if (addrs.some((a) => isBlockedAddress(a.address))) throw new Error('jwks_fetch_failed')
+  return addrs.length > 0 ? addrs : null
+}
+
+function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(new Error('jwks_fetch_failed'))
+    if (signal.aborted) onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
+/**
+ * GET over a connection pinned to addresses that were already vetted.
+ *
+ * WHY not `fetch`: it resolves the hostname a second time when it connects, so
+ * a hostile resolver can answer "public" to our check and "127.0.0.1" to the
+ * connection (DNS rebinding). Here the socket can only go where we looked. The
+ * URL's hostname is still what TLS verifies. Redirects are never followed: any
+ * status outside 2xx is a failure.
+ */
+function pinnedGet(url: URL, addresses: ResolvedAddress[] | null, signal: AbortSignal): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const fail = (): void => reject(new Error('jwks_fetch_failed'))
+    const options = {
+      hostname: stripBrackets(url.hostname),
+      port: url.port,
+      path: url.pathname + url.search,
+      // `identity` rules out decompression bombs along with the decoder.
+      headers: { accept: 'application/json, */*;q=0.5', 'accept-encoding': 'identity', 'user-agent': 'ingenium-auth' },
+      agent: false as const,
+      signal,
+      ...(addresses && {
+        lookup: (
+          _host: string,
+          opts: { all?: boolean | undefined },
+          cb: (err: Error | null, address: string | ResolvedAddress[], family?: number) => void,
+        ): void => {
+          if (opts.all) cb(null, addresses)
+          else cb(null, addresses[0]!.address, addresses[0]!.family)
+        },
+      }),
+    }
+    const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(options, (res) => {
+      const status = res.statusCode ?? 0
+      const encoding = res.headers['content-encoding'] ?? 'identity'
+      if (
+        status < 200 ||
+        status > 299 ||
+        encoding !== 'identity' ||
+        Number(res.headers['content-length'] ?? 0) > MAX_JWKS_BODY_BYTES
+      ) {
+        res.destroy()
+        fail()
+        return
+      }
+      const chunks: Buffer[] = []
+      let total = 0
+      res.on('data', (chunk: Buffer) => {
+        total += chunk.length
+        if (total > MAX_JWKS_BODY_BYTES) {
+          res.destroy()
+          fail()
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => (res.complete ? resolve(Buffer.concat(chunks).toString('utf8')) : fail()))
+      res.on('error', fail)
+      res.on('close', fail) // no-op once settled; catches a cut-off body
+    })
+    req.on('error', fail)
+    req.end()
+  })
+}
+
+const nativeFetch = globalThis.fetch
+
+/**
+ * Has the application taken over outbound HTTP, by replacing `fetch` or by
+ * installing a proxying undici dispatcher (`NODE_USE_ENV_PROXY`,
+ * `setGlobalDispatcher(new ProxyAgent())`)?
+ *
+ * WHY: connecting straight to the resolved address would bypass a mandatory
+ * egress proxy and turn into an auth outage. In that setup the proxy does the
+ * resolving, so there is no connection of ours to pin.
+ */
+function appOwnsTransport(): boolean {
+  if (globalThis.fetch !== nativeFetch) return true
+  const slots = globalThis as unknown as Record<symbol, { constructor?: { name?: string } } | undefined>
+  return ['undici.globalDispatcher.1', 'undici.globalDispatcher.2'].some((key) => {
+    const name = slots[Symbol.for(key)]?.constructor?.name
+    return name !== undefined && name !== 'Agent' && name !== 'Dispatcher1Wrapper'
+  })
+}
 
 /**
  * Read a `fetch` Response body as text, aborting once `maxBytes` is exceeded.
@@ -86,18 +335,18 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
 }
 
 /**
- * Insert a fresh cache entry, evicting the oldest if we're at capacity.
+ * Insert a cache entry, evicting the oldest if we're at capacity.
  *
- * Only evicts when inserting a genuinely NEW url — re-`set`ting an existing
- * key (the common case: refresh / in-flight parking) updates in place and
- * never trips the cap, so the in-flight coalescing logic is untouched.
+ * Only evicts when inserting a genuinely NEW id. Re-`set`ting an existing
+ * key (refresh, in-flight parking) updates in place and never trips the cap,
+ * so the in-flight coalescing logic is untouched.
  */
-function setCacheEntry(url: string, entry: CacheEntry): void {
-  if (cache.size >= MAX_JWKS_CACHE_ENTRIES && !cache.has(url)) {
+function setCacheEntry(id: string, entry: CacheEntry): void {
+  if (cache.size >= MAX_JWKS_CACHE_ENTRIES && !cache.has(id)) {
     const oldest = cache.keys().next().value
     if (oldest !== undefined) cache.delete(oldest)
   }
-  cache.set(url, entry)
+  cache.set(id, entry)
 }
 
 /** JWK shape we accept. We tolerate extra fields and ignore unsupported `kty`. */
@@ -105,69 +354,125 @@ interface Jwk {
   kty?: string
   kid?: string
   use?: string
+  key_ops?: unknown
   alg?: string
-  n?: string
-  e?: string
   crv?: string
-  x?: string
-  y?: string
-  // RSA private parts / EC `d` are intentionally ignored — verifier-only.
+  // RSA private parts / EC `d` are intentionally ignored (verifier only).
   [k: string]: unknown
-}
-
-interface JwksResponse {
-  keys?: Jwk[]
 }
 
 /**
  * Fetch + cache a JWKS. Returns a `Map<kid, KeyObject>`.
  *
- * Concurrency: if a fetch is already in flight for `url` we await the same
- * promise, ensuring a thundering-herd of requests collapses to one upstream
- * call. After the fetch resolves, all waiters get the same keys.
+ * Failure mode: any error (network, JSON parse, malformed JWK, empty keyset)
+ * bubbles as a generic `Error('jwks_fetch_failed')`; the caller is responsible
+ * for translating to a wire-safe `IngeniumUnauthorizedError`. Once the TTL has
+ * passed we deliberately do NOT serve the old keys on failure: stale public
+ * keys can mean accepting tokens that the IdP has rotated away from.
  *
- * Failure mode: any thrown error (network, JSON parse, malformed JWK, empty
- * keyset) bubbles as a generic `Error('jwks_fetch_failed')` — the caller is
- * responsible for translating to a wire-safe `IngeniumUnauthorizedError`. We
- * deliberately do NOT serve a stale cache on failure: stale public keys can
- * mean accepting tokens that the IdP has rotated away from.
+ * The Map is a copy, so a caller editing it cannot change which keys other
+ * requests trust.
  */
-export async function fetchJwks(url: string, ttlMs: number): Promise<Map<string, KeyObject>> {
+export async function fetchJwks(
+  url: string,
+  ttlMs: number,
+  options: FetchJwksOptions = {},
+): Promise<Map<string, KeyObject>> {
+  return new Map(await getJwks(url, ttlMs, options.allowInsecureLocalJwks === true))
+}
+
+/** Options for {@link fetchJwks}. */
+export interface FetchJwksOptions {
+  /** Same meaning and same risk as `allowInsecureLocalJwks` in `JwtOptions`. */
+  allowInsecureLocalJwks?: boolean
+}
+
+/**
+ * Entries are kept apart by permission. Otherwise a middleware that may use a
+ * local sidecar would fill the cache for one that may not. The marker comes
+ * first so that no `url` can spell the key of a permitted entry.
+ */
+function cacheKey(url: string, allowLocal: boolean): string {
+  return (allowLocal ? '1 ' : '0 ') + url
+}
+
+/** @internal `fetchJwks` without the defensive copy, for the per-request path. */
+export async function getJwks(
+  url: string,
+  ttlMs: number,
+  allowLocal: boolean,
+): Promise<ReadonlyMap<string, KeyObject>> {
   const now = Date.now()
-  const entry = cache.get(url)
-
-  // Fresh cache hit — return synchronously-resolved map.
-  if (entry && entry.expiresAt > now && !entry.pending) {
-    return entry.keys
+  const entry = cache.get(cacheKey(url, allowLocal))
+  if (entry) {
+    if (entry.keys && entry.expiresAt > now) return entry.keys
+    if (entry.pending) return entry.pending
+    if (!entry.keys && now - entry.lastFetchAt < FAILURE_COOLDOWN_MS) throw new Error('jwks_fetch_failed')
   }
+  return startFetch(url, ttlMs, allowLocal)
+}
 
-  // In-flight coalescing: another caller already triggered the fetch.
-  if (entry?.pending) {
-    return entry.pending
+/**
+ * @internal Like {@link getJwks}, but refetches (rate limited) when `kid` is
+ * not in the cached set, so a key the IdP just rotated in works right away
+ * instead of after the TTL. A failed refetch keeps the still-valid keys:
+ * otherwise one junk token during an IdP hiccup would log everyone out.
+ */
+export async function getJwksForKid(
+  url: string,
+  ttlMs: number,
+  allowLocal: boolean,
+  kid: string,
+): Promise<ReadonlyMap<string, KeyObject>> {
+  const keys = await getJwks(url, ttlMs, allowLocal)
+  if (keys.has(kid)) return keys
+  const entry = cache.get(cacheKey(url, allowLocal))
+  if (!entry) return keys
+  if (!entry.pending && Date.now() - entry.lastFetchAt < UNKNOWN_KID_COOLDOWN_MS) return keys
+  try {
+    return await (entry.pending ?? startFetch(url, ttlMs, allowLocal))
+  } catch {
+    return keys
   }
+}
 
-  const pending = doFetch(url).then(
+/** @internal The `alg` the JWK behind `key` was published with, if any. */
+export function declaredAlgOf(key: KeyObject): string | undefined {
+  return declaredAlgs.get(key)
+}
+
+function startFetch(url: string, ttlMs: number, allowLocal: boolean): Promise<Keyset> {
+  const id = cacheKey(url, allowLocal)
+  const previous = cache.get(id)
+  // Only the fetch that is still parked may write its result: one that was
+  // cleared or evicted in the meantime must not resurrect old keys.
+  const store = (entry: CacheEntry): void => {
+    if (cache.get(id)?.pending === pending) setCacheEntry(id, entry)
+  }
+  const pending: Promise<Keyset> = doFetch(url, allowLocal).then(
     (keys) => {
-      setCacheEntry(url, { keys, expiresAt: Date.now() + ttlMs, pending: null })
+      const now = Date.now()
+      store({ keys, expiresAt: now + ttlMs, lastFetchAt: now, pending: null })
       return keys
     },
     (err) => {
-      // Drop the failed entry so the next caller retries (instead of being
-      // pinned to a rejected promise forever).
-      cache.delete(url)
+      const now = Date.now()
+      const keep = previous?.keys && previous.expiresAt > now
+      store({
+        keys: keep ? previous.keys : null,
+        expiresAt: keep ? previous.expiresAt : 0,
+        lastFetchAt: now,
+        pending: null,
+      })
       throw err
     },
   )
-
-  // Park the in-flight promise so concurrent callers within this tick share it.
-  // Preserve the existing `keys` map so reads during refresh have something
-  // to fall back on if needed (currently unused — we always await `pending`).
-  setCacheEntry(url, {
-    keys: entry?.keys ?? new Map(),
-    expiresAt: entry?.expiresAt ?? 0,
+  setCacheEntry(id, {
+    keys: previous?.keys ?? null,
+    expiresAt: previous?.expiresAt ?? 0,
+    lastFetchAt: previous?.lastFetchAt ?? 0,
     pending,
   })
-
   return pending
 }
 
@@ -176,197 +481,88 @@ export function clearJwksCache(): void {
   cache.clear()
 }
 
-/**
- * Collapse an IPv4-mapped (`::ffff:a.b.c.d` / `::ffff:hhhh:hhhh`) or deprecated
- * IPv4-compatible (`::a.b.c.d`) IPv6 form to its embedded dotted IPv4. Returns
- * the input unchanged when it isn't one of those forms. Input is assumed
- * already lowercased and bracket/zone-stripped.
- */
-function unwrapV4MappedV6(h: string): string {
-  // Dotted forms: ::ffff:1.2.3.4 (from getaddrinfo) and ::1.2.3.4 (deprecated).
-  const dotted = /^::(?:ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h)
-  if (dotted) return dotted[1]!
-  // Hex form: ::ffff:a9fe:a9fe (what `new URL()` canonicalizes the literal to).
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h)
-  if (hex) {
-    const hi = parseInt(hex[1]!, 16)
-    const lo = parseInt(hex[2]!, 16)
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
-  }
-  return h
-}
-
-/** Loopback/test hostnames we permit over plain `http:` (local test servers). */
-function isLocalhostHost(hostname: string): boolean {
-  // URL hosts wrap IPv6 literals in brackets; strip them before comparing.
-  const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
-  return h === 'localhost' || h === '127.0.0.1' || h === '::1'
+/** @internal Plain http to an explicit loopback host. */
+export function isInsecureLocalUrl(url: string): boolean {
+  if (!URL.canParse(url)) return false
+  const { protocol, hostname } = new URL(url)
+  return protocol === 'http:' && isLocalhostHost(hostname)
 }
 
 /**
- * Reject JWKS hostnames that point at private / loopback / link-local space.
- *
- * WHY (SSRF): `jwksUrl` is frequently operator config that can be influenced
- * by tenant / discovery input. Without this guard an attacker can aim the
- * fetch at internal services — cloud metadata endpoints, admin panels, other
- * pods — and use the JWKS fetcher as a request-forgery primitive. We block
- * the obviously-internal literal ranges here as a defense-in-depth layer on
- * top of the https-only + no-redirect policy in `doFetch`. This is a
- * best-effort literal check (it does NOT do DNS resolution), so it is paired
- * with `redirect: 'error'` so a public hostname can't 30x-pivot to an
- * internal one mid-chain.
- *
- * Note: the localhost test allowance is handled by the caller BEFORE this
- * runs, so `127.0.0.1` / `::1` reaching here means they were NOT the
- * explicitly-permitted local test host and are treated as blocked.
+ * Validate the destination, then GET it. https only, except plain http to an
+ * explicit loopback host: always outside production, so local test servers
+ * work, and in production only when the caller opted in. Otherwise a `jwksUrl`
+ * chosen by a tenant could send requests to services bound to localhost.
  */
-function isBlockedJwksHost(hostname: string): boolean {
-  // Strip IPv6 brackets and any zone id.
-  let h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
-  const pct = h.indexOf('%')
-  if (pct !== -1) h = h.slice(0, pct)
-  h = h.toLowerCase()
+async function fetchText(url: string, allowLocal: boolean): Promise<string> {
+  const parsed = new URL(url)
+  if (parsed.username !== '' || parsed.password !== '') throw new Error('jwks_fetch_failed')
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
+  const localAllowed = isInsecureLocalUrl(url) && (allowLocal || process.env.NODE_ENV !== 'production')
+  if (parsed.protocol !== 'https:' && !localAllowed) throw new Error('jwks_fetch_failed')
+  const addresses = localAllowed ? null : await resolvePublic(parsed.hostname, signal)
 
-  // Collapse IPv4-mapped / IPv4-compatible IPv6 to the embedded IPv4 BEFORE the
-  // checks below. Without this, `::ffff:169.254.169.254` (and the hex form
-  // `::ffff:a9fe:a9fe` that `new URL()` canonicalizes to) never matches the
-  // dotted-IPv4 regex and isn't in the IPv6 prefix list — so a colon-bearing
-  // literal pointing at loopback/metadata/RFC1918 would sail through. fetch
-  // still routes these to the embedded IPv4 host, so the guard must too.
-  h = unwrapV4MappedV6(h)
-
-  // IPv4 private / loopback / link-local literals.
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
-  if (v4) {
-    const a = Number(v4[1])
-    const b = Number(v4[2])
-    if (a === 0) return true // 0.0.0.0/8 "this host" — routes to localhost on many stacks
-    if (a === 10) return true // 10.0.0.0/8
-    if (a === 127) return true // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true // 169.254.0.0/16 link-local
-    if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
-    if (a === 192 && b === 168) return true // 192.168.0.0/16
-    return false
+  if (appOwnsTransport()) {
+    // An unresolvable name is fine here: behind a proxy only the proxy may be
+    // able to resolve external hosts.
+    const res = await fetch(url, { redirect: 'error', signal })
+    if (!res.ok) throw new Error('jwks_fetch_failed')
+    return readBoundedText(res, MAX_JWKS_BODY_BYTES)
   }
-
-  // IPv6 loopback / ULA (fc00::/7) / link-local (fe80::/10).
-  if (h === '::1' || h === '::') return true
-  if (h.startsWith('fc') || h.startsWith('fd')) return true // fc00::/7 ULA
-  if (h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb')) {
-    return true // fe80::/10 link-local
-  }
-  return false
+  if (!localAllowed && !addresses) throw new Error('jwks_fetch_failed')
+  return pinnedGet(parsed, addresses, signal)
 }
 
 /**
- * Resolve `hostname` and reject if ANY resolved address lands in private /
- * loopback / link-local space.
+ * Turn one JWK into a verification key, or `null` if it is not one we may use
+ * for checking signatures.
  *
- * WHY: `isBlockedJwksHost` only catches IP *literals*. A hostname that resolves
- * to 169.254.169.254 (cloud metadata), 127.0.0.1, or RFC1918 space sails
- * straight past the literal check — the exact bypass that bites once `jwksUrl`
- * is driven by tenant / discovery input rather than static operator config. We
- * resolve every A/AAAA record and block if any one is internal.
- *
- * Residual risk: this narrows but does not fully close DNS rebinding. There is
- * a TOCTOU window between this lookup and the resolution `fetch` performs when
- * it connects, so a hostile resolver could answer "public" here and "private"
- * to fetch. Fully closing it requires pinning the validated address into the
- * connection (a custom dispatcher). For a static, operator-controlled jwksUrl
- * resolve-and-check is sufficient; if you ever drive jwksUrl from untrusted
- * input, pin instead.
- *
- * A resolution *failure* is deliberately swallowed rather than treated as
- * blocked: if the name can't be resolved here, `fetch` can't connect to it
- * either, so there is no internal target to forge a request against. Throwing
- * would only turn transient DNS hiccups into auth outages.
+ * WHY the `use` / `key_ops` filter: IdPs publish encryption keys in the same
+ * document. Accepting those would let whoever holds a decryption key (often a
+ * different, less protected system) mint tokens.
  */
-async function assertResolvedHostAllowed(hostname: string): Promise<void> {
-  // Strip IPv6 brackets before handing the bare host to the resolver.
-  const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
-  let addrs: Array<{ address: string }>
+function toVerificationKey(jwk: Jwk): KeyObject | null {
+  if (jwk.kty !== 'RSA' && jwk.kty !== 'EC') return null
+  if (jwk.use !== undefined && jwk.use !== 'sig') return null
+  if (jwk.key_ops !== undefined && !(Array.isArray(jwk.key_ops) && jwk.key_ops.includes('verify'))) return null
+  // P-521 (521, not 512) is the curve JOSE uses for ES512.
+  if (jwk.kty === 'EC' && jwk.crv !== 'P-256' && jwk.crv !== 'P-384' && jwk.crv !== 'P-521') return null
+  let key: KeyObject
   try {
-    addrs = await lookup(h, { all: true })
+    key = createPublicKey({ key: jwk as never, format: 'jwk' })
   } catch {
-    return // unresolvable → fetch will fail anyway; nothing to guard against.
+    return null
   }
-  for (const { address } of addrs) {
-    if (isBlockedJwksHost(address)) {
-      throw new Error('jwks_fetch_failed')
-    }
-  }
+  if (jwk.kty === 'RSA' && (key.asymmetricKeyDetails?.modulusLength ?? 0) < MIN_RSA_BITS) return null
+  if (typeof jwk.alg === 'string') declaredAlgs.set(key, jwk.alg)
+  return key
 }
 
-async function doFetch(url: string): Promise<Map<string, KeyObject>> {
-  let res: Response
-  try {
-    // SSRF guard: parse + validate the destination before issuing the
-    // request. https-only, except an explicit localhost allowance for local
-    // test servers running plain http. Private/loopback/link-local literals
-    // are rejected, and the fetch itself refuses redirects and bounds the
-    // upstream wait so a slow-loris or 30x chain can't be used to pivot.
-    const parsed = new URL(url)
-    const localAllowed = parsed.protocol === 'http:' && isLocalhostHost(parsed.hostname)
-    if (parsed.protocol !== 'https:' && !localAllowed) {
-      throw new Error('jwks_fetch_failed')
-    }
-    if (!localAllowed) {
-      // Literal-IP block first (cheap, no I/O), then a resolve-and-check so a
-      // hostname that resolves into internal space can't slip past the literal
-      // guard. See `assertResolvedHostAllowed` for the rebinding caveat.
-      if (isBlockedJwksHost(parsed.hostname)) {
-        throw new Error('jwks_fetch_failed')
-      }
-      await assertResolvedHostAllowed(parsed.hostname)
-    }
-    res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000) })
-  } catch {
-    throw new Error('jwks_fetch_failed')
-  }
-  if (!res.ok) throw new Error('jwks_fetch_failed')
-
+async function doFetch(url: string, allowLocal: boolean): Promise<Keyset> {
   let body: unknown
   try {
-    body = JSON.parse(await readBoundedText(res, MAX_JWKS_BODY_BYTES))
+    body = JSON.parse(await fetchText(url, allowLocal))
   } catch {
     throw new Error('jwks_fetch_failed')
   }
 
-  if (!body || typeof body !== 'object') throw new Error('jwks_fetch_failed')
-  const jwks = body as JwksResponse
-  if (!Array.isArray(jwks.keys) || jwks.keys.length === 0) {
-    throw new Error('jwks_fetch_failed')
-  }
-  // Reject pathological keysets outright rather than parsing the first N — a
+  const keys = body && typeof body === 'object' ? (body as { keys?: unknown }).keys : undefined
+  // Reject pathological keysets outright rather than parsing the first N: a
   // huge `keys` array is itself the attack (CPU + cache bloat).
-  if (jwks.keys.length > MAX_JWKS_KEYS) {
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_JWKS_KEYS) {
     throw new Error('jwks_fetch_failed')
   }
 
-  const out = new Map<string, KeyObject>()
-  for (const jwk of jwks.keys) {
+  const out: Keyset = new Map()
+  for (const jwk of keys as Array<Jwk | null>) {
     if (!jwk || typeof jwk !== 'object') continue
     if (typeof jwk.kid !== 'string' || jwk.kid.length === 0) continue
-    if (jwk.kty !== 'RSA' && jwk.kty !== 'EC') continue
-    // EC: only accept the JWT-spec curves. P-521 (note: 521, not 512) is
-    // the curve name JOSE uses for ES512 — yes, the off-by-one is in the spec.
-    if (jwk.kty === 'EC' && jwk.crv !== 'P-256' && jwk.crv !== 'P-384' && jwk.crv !== 'P-521') {
-      continue
-    }
-    try {
-      // node:crypto accepts JWK directly when format is 'jwk'. For RSA it
-      // needs `n` + `e`; for EC it needs `crv` + `x` + `y`. Private fields
-      // are ignored when we createPublicKey.
-      const key = createPublicKey({ key: jwk as never, format: 'jwk' })
-      out.set(jwk.kid, key)
-    } catch {
-      // Skip individual bad keys rather than failing the whole keyset —
-      // an IdP rolling a new (broken) key shouldn't blow up verification of
-      // tokens signed with the still-valid old keys.
-      continue
-    }
+    // Skip individual bad keys rather than failing the whole keyset: an IdP
+    // rolling a new (broken) key shouldn't blow up verification of tokens
+    // signed with the still-valid old keys.
+    const key = toVerificationKey(jwk)
+    if (key) out.set(jwk.kid, key)
   }
-
   if (out.size === 0) throw new Error('jwks_fetch_failed')
   return out
 }

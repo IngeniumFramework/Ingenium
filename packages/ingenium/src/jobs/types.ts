@@ -3,8 +3,8 @@
  *
  * The core abstraction is a {@link QueueStore} — a pluggable persistence layer
  * for FIFO jobs with retries and a dead-letter list. The default implementation
- * ({@link MemoryQueueStore}) keeps everything in process; a Redis adapter can
- * land later by simply implementing this interface.
+ * ({@link MemoryQueueStore}) keeps everything in process; `ingenium-redis` ships
+ * a shared one that implements this same interface.
  *
  * A {@link IngeniumQueue} wraps a store with a worker pool, retry policy, and
  * pause/resume/drain controls; a {@link QueueRegistry} (held by `IngeniumApp`)
@@ -38,6 +38,7 @@ export interface RetryPolicy {
   /**
    * Delay (ms) before the NEXT attempt, given the attempt that just failed
    * (1-indexed). E.g. for `attempts: 3`, this is called with `1` then `2`.
+   * If it throws or returns a non-finite value, the default backoff is used.
    */
   backoffMs: (attempt: number) => number
 }
@@ -50,24 +51,36 @@ export interface RetryPolicy {
 export interface QueueOptions<TData> {
   /**
    * Max concurrent jobs processed in parallel by this queue's worker pool.
-   * Default `1` (strict FIFO). Bump this for I/O-bound work.
+   * Default `1` (strict FIFO). Bump this for I/O-bound work. Must be finite;
+   * `NaN` and `Infinity` throw at registration.
    */
   concurrency?: number
   /**
    * Retry policy on worker throw. Numeric shorthand `n` is equivalent to
    * `{ attempts: n, backoffMs: exponential }`. Default: 3 attempts at
-   * 100ms / 400ms / 1.6s.
+   * 100ms / 400ms / 1.6s. The default backoff never exceeds one hour.
    */
   retries?: number | RetryPolicy
+  /**
+   * How often (ms) an idle queue asks its store for work. Default `1000` for
+   * custom stores, off for {@link MemoryQueueStore}.
+   *
+   * A shared store can receive jobs from another process, and nothing tells
+   * this one about it, so without polling a worker-only replica would never
+   * wake up. An idle poll costs one `next()` call. `0` turns it off.
+   */
+  pollIntervalMs?: number
   /**
    * Custom store. Default {@link MemoryQueueStore}. Implement this to back
    * the queue with Redis / Postgres / SQS / etc.
    */
   store?: QueueStore<TData>
   /**
-   * Called once retries are exhausted, just before the job is moved to the
-   * dead-letter list. Throwing here is logged and swallowed — the job is
-   * still moved to the DLQ.
+   * Called once retries are exhausted, just after the job was moved to the
+   * dead-letter list. Throwing here is reported as a process warning and
+   * otherwise ignored: the job stays in the DLQ. Without this callback the
+   * give-up itself is reported as an `IngeniumQueueWarning`, so jobs never
+   * die silently.
    */
   onFailed?: (job: FailedJob<TData>) => void | Promise<void>
 }
@@ -90,7 +103,13 @@ export interface QueueStore<TData> {
    * many times this job has been delivered (1 on first delivery).
    */
   next(): Promise<{ id: string; data: TData; attempt: number } | null>
-  /** Mark an in-flight job as completed. Removes it from the store. */
+  /**
+   * Mark an in-flight job as completed. Removes it from the store.
+   *
+   * `ack`, `retry` and `fail` MUST be no-ops for a job that is not in-flight:
+   * the queue repeats a call that rejected, and the first one may have taken
+   * effect before the connection dropped.
+   */
   ack(id: string): Promise<void>
   /**
    * Re-enqueue the in-flight job for another attempt after `delayMs`.
@@ -104,6 +123,14 @@ export interface QueueStore<TData> {
   size(): Promise<number>
   /** Number of jobs in the dead-letter list. */
   failedCount(): Promise<number>
+  /** OPTIONAL: empty the dead-letter list. Backs `IngeniumQueue.clearFailed()`. */
+  clearFailed?(): void | Promise<void>
+  /**
+   * OPTIONAL: when the earliest pending job becomes due (epoch ms), or `null`
+   * if nothing is pending. Lets the pool sleep exactly that long instead of
+   * finding out through the poll interval.
+   */
+  earliestPendingAt?(): number | null | Promise<number | null>
 }
 
 /** Payload passed to {@link QueueOptions.onFailed} when retries are exhausted. */

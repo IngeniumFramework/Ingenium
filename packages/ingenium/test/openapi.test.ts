@@ -8,10 +8,8 @@ import { descriptorKey, type RouteDescriptor } from '../src/openapi/describe.ts'
 import type { StandardSchemaV1 } from '../src/schema/standard.ts'
 
 /**
- * Tests intentionally do NOT depend on an `app.describe()` method being
- * wired into IngeniumApp (that lives in `_pending-context-additions/openapi.ts`).
- * Instead, they install descriptors directly on the private map, which the
- * integration shim sets up. This lets the generator be exercised in isolation.
+ * Installs descriptors directly on the app's private map instead of going
+ * through `app.describe()`, so the generator is exercised in isolation.
  */
 function setDescriptor(
   app: IngeniumApp,
@@ -43,22 +41,24 @@ describe('extractPathParams()', () => {
     expect(out[0]).toMatchObject({ name: 'id', in: 'path', required: true, schema: { type: 'string' } })
   })
 
-  it('extracts an optional param with the x-rift-optional marker', () => {
+  it('marks an optional param with x-ingenium-optional and keeps it required', () => {
+    // OpenAPI 3.1: "If the parameter location is path, this property is
+    // REQUIRED and its value MUST be true."
     const out = extractPathParams('/users/:id?')
-    expect(out[0]).toMatchObject({ name: 'id', in: 'path', required: false })
-    expect(out[0]!['x-rift-optional']).toBe(true)
+    expect(out[0]).toMatchObject({ name: 'id', in: 'path', required: true })
+    expect(out[0]!['x-ingenium-optional']).toBe(true)
   })
 
   it('extracts a wildcard param', () => {
     const out = extractPathParams('/files/*path')
     expect(out[0]).toMatchObject({ name: 'path', in: 'path', required: true })
-    expect(out[0]!['x-rift-wildcard']).toBe(true)
+    expect(out[0]!['x-ingenium-wildcard']).toBe(true)
   })
 
   it('extracts multiple mixed params in order', () => {
     const out = extractPathParams('/orgs/:org/users/:id?/files/*rest')
     expect(out.map((p) => p.name)).toEqual(['org', 'id', 'rest'])
-    expect(out[1]!.required).toBe(false)
+    expect(out[1]!['x-ingenium-optional']).toBe(true)
   })
 
   it('handles edge cases: empty string and root', () => {

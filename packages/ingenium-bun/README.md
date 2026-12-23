@@ -6,7 +6,8 @@ same handler surface and the same per-request `IngeniumContext`.
 
 Requires the Bun runtime (`>=1.1.0`). `BunAdapter.listen()` throws if invoked
 under Node — run your server with `bun`, not `node`. `ingenium` is a peer
-dependency.
+dependency; upgrade both together, because the adapter relies on the core for
+its body limit.
 
 ## Install
 
@@ -34,6 +35,16 @@ Run with:
 bun run server.ts
 ```
 
+## Options
+
+`new BunAdapter({ idleTimeoutSeconds: 60 })` closes connections that see no
+traffic for that long (0 to 255, default 120, `0` disables). Bun's own default is
+10 seconds, which would also cut off any handler that takes longer to answer.
+Event streams are exempt.
+
+`server.close()` refuses new connections and waits for requests in flight. With
+`gracefulTimeoutMs` the remaining connections are closed after that time.
+
 ## How it works
 
 `BunAdapter` implements the framework's `Transport` interface. The app drives it
@@ -44,23 +55,20 @@ running on `node:http`. On each request, the adapter:
 1. **Pre-checks the request body size.** If `hooks.maxRequestBytes` is finite and
    the request declares a `Content-Length` over the cap, it returns `413` with
    `{ error, code: 'PAYLOAD_TOO_LARGE' }` *before* acquiring a context or
-   bridging the body. Chunked / unknown-length bodies fall through to a
-   byte-limit `Transform` that aborts mid-stream with the same error once the cap
-   is exceeded.
+   bridging the body. For bodies of unknown length `ctx.body` counts the bytes
+   as they are read and fails with the same error.
 2. Acquires a pooled `IngeniumContext` from the framework (`hooks.acquire()`).
 3. Populates it from the WinterCG `Request` (method, url, path, rawQuery,
    headers, and a lazy body bridge — the body is only consumed if your
-   handler calls `ctx.body.*`). Body wiring is skipped entirely for
-   `GET`/`HEAD`/`OPTIONS` and `Content-Length: 0` requests.
+   handler calls `ctx.body.*`). `ctx.remoteAddress` comes from Bun's
+   `server.requestIP()`.
 4. Awaits dispatch (`hooks.dispatch(ctx)`).
 5. Builds a `Response` from the context's status, headers, and body kind.
    Streamed bodies are converted from a `node:stream` `Readable` back to a
-   WinterCG `ReadableStream` via `Readable.toWeb`; `204`/`304` responses send a
-   `null` body so WinterCG runtimes don't throw.
+   WinterCG `ReadableStream`. If the source fails before its first byte, the
+   client gets a 500; later failures cut the connection. `HEAD` requests and
+   `204`/`304` responses have no body.
 6. Releases the context back to the pool (`hooks.release(ctx)`).
-
-The adapter keeps zero coupling to Ingenium private modules — the byte-limit
-helper is inlined rather than imported from a deep core path.
 
 ## Known limitations
 

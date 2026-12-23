@@ -1,97 +1,36 @@
 version: 2
+# The cooldown matches `min-release-age` in .npmrc. It applies to version
+# updates only; Dependabot security updates are not delayed.
 updates:
+  # The npm workspaces share one lockfile at the root, so a single root entry
+  # covers packages/*, examples/*, apps/* and any workspace added later.
   - package-ecosystem: npm
     directory: "/"
+    exclude-paths:
+      - "benchmarks/**"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+    # No `groups`: cooldown has been seen to be evaluated per group, so one old
+    # enough member can pull in a release that is hours old.
     open-pull-requests-limit: 10
-    groups:
-      dev-dependencies:
-        dependency-type: development
 
-  - package-ecosystem: npm
-    directory: "/packages/ingenium"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: "/packages/ingenium-compat"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: "/packages/ingenium-bun"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: "/packages/ingenium-cli"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
+  # Competitor versions are pinned on purpose (see "//competitor-pins" in
+  # benchmarks/package.json). Zero turns off version updates; security updates
+  # have their own limit and still arrive.
   - package-ecosystem: npm
     directory: "/benchmarks"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
+    open-pull-requests-limit: 0
 
-  - package-ecosystem: npm
-    directory: "/examples/basic"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: "/examples/migrate-from-express"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: "/examples/with-plugin"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: "/examples/with-bun"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-
+  # Keeps the commit SHAs and their version comments current.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5

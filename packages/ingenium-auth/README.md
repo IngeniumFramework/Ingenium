@@ -26,32 +26,66 @@ declare module 'ingenium' {
 
 const app = ingenium()
 
-// HMAC secret (default algorithm: HS256)
+// HMAC secret of at least 32 random bytes (default algorithm: HS256)
 app.use(jwtMiddleware({ secret: process.env.JWT_SECRET! }))
 
-// or asymmetric / JWKS (issuer's public keys, fetched + cached).
-// `secret: []` leans entirely on the JWKS endpoint; the default algorithm
-// becomes RS256 when `jwksUrl` is set.
+app.get('/me', (ctx) => ({ sub: ctx.jwt!.payload.sub }))
+```
+
+To verify tokens of an identity provider, use its JWKS endpoint instead. `secret: []`
+says that all keys come from there, and the default algorithm becomes RS256:
+
+```ts
 app.use(jwtMiddleware({
   secret: [],
   jwksUrl: 'https://issuer.example.com/.well-known/jwks.json',
   issuer: 'https://issuer.example.com/',
   audience: 'https://api.example.com',
 }))
-
-app.get('/me', (ctx) => ctx.json({ sub: ctx.jwt!.payload.sub }))
 ```
 
-Hardening built in: `alg: none` and HS/RS key-confusion are rejected (an HMAC
-algorithm paired with an asymmetric key throws `IngeniumJwtKeyAlgMismatchError`
-at construction); `exp`/`nbf`/`iat` are enforced (with configurable clock skew,
-default 5s; `requireExp` defaults to `true`); JWKS fetches block SSRF to internal
-addresses, refuse redirects, cap the response body and key count, and coalesce
-concurrent fetches behind a bounded cache (default TTL 10 minutes). The
-wire-facing error is always `Invalid token` regardless of which check failed —
-detailed reasons go to `opts.logger` (or `process.emitWarning`) to avoid handing
-attackers an oracle. Set `required: false` to make a missing token pass through
-without `ctx.jwt`.
+Set `required: false` to let requests without a token pass, without `ctx.jwt`.
+
+### What is checked
+
+- **Algorithms.** `alg: none` is rejected, and so is a key of the wrong kind for the
+  algorithm. An HMAC algorithm paired with an asymmetric key throws
+  `IngeniumJwtKeyAlgMismatchError` at startup. RSA keys need 2048 bits or more.
+- **Times.** `exp`, `nbf` and `iat` are enforced with a clock skew of 5 seconds
+  (`clockSkewSeconds`). Tokens without `exp` are rejected unless you set
+  `requireExp: false`.
+- **Audience and issuer**, if you pass them. A key that is present but `undefined`
+  or empty throws at startup, because an unset environment variable would
+  otherwise switch the check off. Leave the key out to skip the check.
+- **Form.** Tokens with a `crit` header and tokens over 64 KiB are rejected.
+- **Settings.** Empty secrets and durations that are negative or not finite throw at
+  startup. An HMAC secret under 32 bytes gives an `IngeniumJwtWeakSecretWarning`.
+
+The client always gets `Invalid token`, whichever check failed. The reason goes to
+`logger`, or to `process.emitWarning` without one.
+
+### JWKS
+
+Keys are cached for 10 minutes (`jwksCacheMs`). A token with an unknown key id
+triggers a new fetch, at most once every 30 seconds, so rotated keys work soon.
+
+`jwksUrl` must be `https:` and resolve to public addresses only. The connection goes
+to the address that was checked, and redirects are refused. For an issuer on a private
+network, load the key yourself:
+
+```ts
+app.use(jwtMiddleware({
+  algorithms: ['RS256'],
+  secret: async (header) => loadPublicKey(header.kid),
+}))
+```
+
+Plain `http:` to localhost works in development. In production it is refused unless
+you set `allowInsecureLocalJwks: true`, which is meant for a sidecar on the same
+machine. **Never combine it with a `jwksUrl` that a request or a tenant can
+influence**: they could make your server send requests to any local service. There
+is also no TLS, so whichever local process holds the port decides which tokens are
+valid.
 
 ## API key
 
@@ -61,20 +95,30 @@ with `apiKey?: string` for typed access).
 ```ts
 import { apiKeyMiddleware } from 'ingenium-auth'
 
-// Static allow-list (compared in constant time via timingSafeEqual)
-app.use(apiKeyMiddleware({ keys: [process.env.API_KEY!] }))
+// A list of keys, compared in constant time
+app.use('/partners', apiKeyMiddleware({
+  keys: process.env.API_KEYS!.split(',').map((key) => key.trim()).filter(Boolean),
+}))
 
-// or a custom validator (e.g. database lookup) — pass it as `keys`
-app.use(apiKeyMiddleware({ keys: async (key, ctx) => lookupTenant(key) }))
-
-// Read from a non-default surface: header, Authorization scheme, or query param
-app.use(apiKeyMiddleware({
-  keys: process.env.API_KEYS!.split(','),
-  header: 'x-api-key',   // default
-  scheme: 'ApiKey',      // also accept `Authorization: ApiKey <key>`
-  query: 'api_key',      // also accept `?api_key=<key>`
+// Or a function, for example a database lookup
+app.use('/tenants', apiKeyMiddleware({
+  keys: async (key) => (await findTenant(key)) !== null,
 }))
 ```
+
+Blank keys in the list throw at startup. The key is read from the `x-api-key` header.
+Other places are options:
+
+```ts
+app.use(apiKeyMiddleware({
+  keys: [process.env.API_KEY!],
+  header: 'x-partner-key',
+  scheme: 'ApiKey',      // also accept `Authorization: ApiKey <key>`
+}))
+```
+
+`query: 'api_key'` also accepts `?api_key=<key>`. Avoid it: URLs end up in logs, in
+the browser history and in `Referer` headers.
 
 The candidate key is read in priority order: header → `Authorization` scheme →
 query param. Like JWT, `required` defaults to `true`; set it `false` to let
@@ -86,14 +130,15 @@ missing keys pass through. The wire-facing error is always `Invalid API key`.
 | --- | --- | --- |
 | `jwtMiddleware` | middleware | Verify a bearer JWT (secret, public key, or JWKS). Attaches `ctx.jwt`. |
 | `verifyJwt` | function | Verify a token outside the request pipeline. |
-| `fetchJwks` / `clearJwksCache` | function | JWKS fetch + cache control. |
+| `fetchJwks(url, ttlMs, opts?)` / `clearJwksCache` | function | JWKS fetch + cache control. `opts` takes `allowInsecureLocalJwks`. |
 | `apiKeyMiddleware` | middleware | Authenticate via an API key (allow-list or validator). Attaches `ctx.apiKey`. |
 | `IngeniumJwtKeyAlgMismatchError` | error | Thrown at construction on key/algorithm misconfiguration. |
 
 ### Types
 
 `JwtAlgorithm`, `JwtHeader`, `JwtKey`, `JwtOptions`, `JwtSecret`,
-`JwtSecretResolver`, `JwtTokenReader`, `JwtVerified`, `JwtLogger` (JWT);
+`JwtSecretResolver`, `JwtTokenReader`, `JwtVerified`, `JwtLogger`,
+`FetchJwksOptions` (JWT);
 `ApiKeyOptions`, `ApiKeyValidator`, `ApiKeyLogger` (API key).
 
 See the [Ingenium docs](https://www.npmjs.com/package/ingenium) for the full middleware contract.

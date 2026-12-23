@@ -41,9 +41,28 @@ function normalizeEtag(tag: string): string {
   return t
 }
 
-/** Split an `If-None-Match` header value into individual ETag tokens. */
-function splitInm(header: string): string[] {
-  return header.split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+/**
+ * Weak-compare `etag` against an `If-None-Match` value: `*`, one tag or a list.
+ *
+ * Shared by `ctx.fresh`, `ctx.jsonWithEtag` and the static middleware so they
+ * cannot disagree. Commas split the list only outside quotes, because a comma is
+ * a legal character inside a tag.
+ */
+export function etagMatches(ifNoneMatch: string, etag: string): boolean {
+  if (ifNoneMatch.trim() === '*') return true
+  const target = normalizeEtag(etag)
+  let start = 0
+  let quoted = false
+  for (let i = 0; i <= ifNoneMatch.length; i++) {
+    const c = ifNoneMatch[i]
+    if (c === '"') quoted = !quoted
+    if (c === undefined || (c === ',' && !quoted)) {
+      const candidate = ifNoneMatch.slice(start, i).trim()
+      if (candidate !== '' && normalizeEtag(candidate) === target) return true
+      start = i + 1
+    }
+  }
+  return false
 }
 
 /**
@@ -66,12 +85,7 @@ export function isFresh(reqHeaders: HeaderBag, resHeaders: HeaderBag): boolean {
   if (ifNoneMatch) {
     if (ifNoneMatch.trim() === '*') return true
     const etag = getHeader(resHeaders, 'etag')
-    if (!etag) return false
-    const target = normalizeEtag(etag)
-    for (const candidate of splitInm(ifNoneMatch)) {
-      if (normalizeEtag(candidate) === target) return true
-    }
-    return false
+    return etag !== undefined && etagMatches(ifNoneMatch, etag)
   }
 
   // ───── Fallback: If-Modified-Since ─────

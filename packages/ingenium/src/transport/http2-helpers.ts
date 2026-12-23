@@ -1,9 +1,15 @@
-import type { ServerHttp2Stream, IncomingHttpHeaders as Http2IncomingHeaders } from 'node:http2'
+import type { Http2Session, ServerHttp2Stream, IncomingHttpHeaders as Http2IncomingHeaders } from 'node:http2'
 import { constants as h2 } from 'node:http2'
 import type { IncomingHttpHeaders } from 'node:http'
+import type { Socket } from 'node:net'
+import { Buffer } from 'node:buffer'
 import type { IngeniumContext } from '../context/context.ts'
 import type { HttpMethod } from '../router/types.ts'
-import { createByteLimit } from '../body/limit.ts'
+import { ignoreError, parseContentLength } from '../body/limit.ts'
+import { createStreamWriter } from './stall.ts'
+import { describeError, warnSafely } from '../util/warn.ts'
+import { applyRequestTarget, UNKNOWN_PEER } from './request-target.ts'
+import { discardResponseStream, isBodyless, isEventStream, pumpBody } from './stream-pump.ts'
 
 /**
  * HTTP/2 pseudo-headers (RFC 7540 §8.1.2.1). These appear as keys on the
@@ -11,12 +17,20 @@ import { createByteLimit } from '../body/limit.ts'
  * any setHeader-style API on outbound responses (Node throws). Strip them
  * from `ctx.headers` so user middleware sees a Node-http-compatible shape.
  */
-const PSEUDO_HEADERS = new Set<string>([':method', ':path', ':scheme', ':authority', ':status'])
+const PSEUDO_HEADERS = new Set<string>([
+  ':method',
+  ':path',
+  ':scheme',
+  ':authority',
+  ':status',
+  ':protocol',
+])
 
 /**
- * Some HTTP/1 hop-by-hop headers are forbidden in HTTP/2 (RFC 7540 §8.1.2.2).
- * Strip these from outbound responses if a handler set them — `Transfer-Encoding`
- * is the most common offender (Express habit) and `connection` is implicit.
+ * HTTP/1 connection-specific headers are forbidden in HTTP/2 (RFC 9113 §8.2.2)
+ * and `stream.respond()` throws on them. Strip them from outbound responses if a
+ * handler set them: `Transfer-Encoding` is the most common offender (Express
+ * habit) and `connection` is implicit.
  */
 const FORBIDDEN_RESPONSE_HEADERS = new Set<string>([
   'transfer-encoding',
@@ -24,12 +38,43 @@ const FORBIDDEN_RESPONSE_HEADERS = new Set<string>([
   'keep-alive',
   'proxy-connection',
   'upgrade',
+  'http2-settings',
+  'te',
 ])
+
+interface PeerInfo {
+  address: string
+  protocol: 'http' | 'https'
+}
+
+/**
+ * Per-session peer info. `session.socket` is a Proxy that throws or returns
+ * nothing once the session is torn down, so the answer is taken once, while the
+ * connection is alive, and reused for every stream on it.
+ */
+const PEERS = new WeakMap<Http2Session, PeerInfo>()
+
+/** Record who is on the other end of a session. Called on `'session'`. */
+export function rememberPeer(session: Http2Session): PeerInfo {
+  const known = PEERS.get(session)
+  if (known) return known
+  let address: string | undefined
+  let encrypted = false
+  try {
+    const socket = session.socket as (Socket & { encrypted?: boolean }) | undefined
+    address = socket?.remoteAddress
+    encrypted = session.encrypted === true || socket?.encrypted === true
+  } catch {
+    /* session already destroyed */
+  }
+  const peer: PeerInfo = { address: address ?? UNKNOWN_PEER, protocol: encrypted ? 'https' : 'http' }
+  PEERS.set(session, peer)
+  return peer
+}
 
 /**
  * Populate a pooled `IngeniumContext` from an inbound HTTP/2 stream + headers map.
- * Mirrors `node.ts`'s `populateContext` but unpacks pseudo-headers and
- * uppercases the method (HTTP/2 sends it lowercase per node:http2 convention).
+ * Mirrors the HTTP/1 path in `node-http.ts` but unpacks pseudo-headers.
  */
 export function populateFromH2(
   ctx: IngeniumContext,
@@ -41,18 +86,7 @@ export function populateFromH2(
   ctx.method = (typeof rawMethod === 'string' ? rawMethod.toUpperCase() : 'GET') as HttpMethod
 
   const rawPath = headers[h2.HTTP2_HEADER_PATH]
-  const url = typeof rawPath === 'string' ? rawPath : '/'
-  ctx.url = url
-
-  // Split path / query without allocating a URL object — same trick as NodeAdapter.
-  const qIdx = url.indexOf('?')
-  if (qIdx >= 0) {
-    ctx.path = url.slice(0, qIdx)
-    ctx.rawQuery = url.slice(qIdx + 1)
-  } else {
-    ctx.path = url
-    ctx.rawQuery = ''
-  }
+  applyRequestTarget(ctx, typeof rawPath === 'string' ? rawPath : '/')
 
   // Filter pseudo-headers out of the user-visible `ctx.headers` so middleware
   // sees an `IncomingHttpHeaders`-compatible bag.
@@ -61,88 +95,30 @@ export function populateFromH2(
     if (PSEUDO_HEADERS.has(name)) continue
     userHeaders[name] = headers[name]
   }
+  // HTTP/2 clients send `:authority` instead of `Host`. Everything downstream
+  // (`ctx.hostname`, CSRF and CORS origin checks) reads `host`. `:authority`
+  // wins when both are present, as RFC 9113 §8.3.1 requires.
+  const authority = headers[h2.HTTP2_HEADER_AUTHORITY]
+  if (typeof authority === 'string' && authority.length > 0) userHeaders.host = authority
   ctx.headers = userHeaders as IncomingHttpHeaders
 
-  const cl = userHeaders['content-length']
-  // Only treat a well-formed, non-negative integer as a known length. A
-  // negative/fractional/NaN/unsafe value must NOT flow into the `knownSafe`
-  // byte-cap short-circuit or into `_attach`'s pre-sizing hint — both would be
-  // corrupted by a bogus declared length.
-  const parsedCl = typeof cl === 'string' ? Number(cl) : undefined
-  const contentLength =
-    parsedCl !== undefined && Number.isSafeInteger(parsedCl) && parsedCl >= 0 ? parsedCl : undefined
-  const ct = typeof userHeaders['content-type'] === 'string' ? (userHeaders['content-type'] as string) : undefined
-
-  // The `ServerHttp2Stream` IS a Duplex with a Readable side — wrap it in the
-  // byte-limit Transform so the cap applies to EVERY consumer, including
-  // `ctx.body.stream()`. Three provably-safe skip conditions (mirror NodeAdapter):
-  //   1. Body-less method or Content-Length: 0
-  //   2. Cap disabled (Infinity)
-  //   3. Content-Length declared and ≤ cap (pre-check enforced; protocol
-  //      bounds the actual byte count to the declared length)
-  const noBody =
-    contentLength === 0 ||
-    ctx.method === 'GET' ||
-    ctx.method === 'HEAD' ||
-    ctx.method === 'OPTIONS'
-  const knownSafe =
-    contentLength !== undefined &&
-    Number.isFinite(contentLength) &&
-    contentLength <= maxRequestBytes
-  if (noBody || !Number.isFinite(maxRequestBytes) || knownSafe) {
-    ctx.body._attach(stream, ct, Number.isFinite(contentLength) ? contentLength : undefined)
-    return
+  const session = stream.session
+  if (session) {
+    const peer = rememberPeer(session)
+    ctx.remoteAddress = peer.address
+    ctx.baseProtocol = peer.protocol
+  } else {
+    // The pool default is loopback, which a vanished client must not inherit.
+    ctx.remoteAddress = UNKNOWN_PEER
   }
 
-  // Cap unknown-length (chunked) bodies with a byte-limit Transform that
-  // becomes `ctx.body`'s source. Two failure modes have to be defended here,
-  // both rooted in `Stream.prototype.pipe` NOT forwarding `'error'` events:
-  //
-  //  1. Unhandled-error crash. When the cap trips, the Transform emits
-  //     `'error'`. The `body.stream()` consumer attaches its own listener, but
-  //     the chunked path in `IngeniumBody.buffer` re-pipes THIS Transform into
-  //     a second limiter and only listens on the DOWNSTREAM pipe — so this
-  //     Transform's `'error'` has no listener and becomes a process-killing
-  //     unhandled error (h2c has no socket-level teardown to swallow it).
-  //
-  //  2. Hung request. Because `pipe()` drops errors, that re-piped downstream
-  //     limiter never sees the overrun: it stops receiving data but never
-  //     `end`s or `error`s, so `body.buffer()`'s promise never settles and the
-  //     request hangs until the test/clien­t timeout.
-  //
-  // Fix both by (a) attaching a guard `'error'` listener so the event is always
-  // handled, and (b) forwarding the cap error to every stream this Transform
-  // was piped into, so re-piping consumers reject promptly. We deliberately do
-  // NOT touch the underlying h2 `stream` here: the 413 is produced by the body
-  // consumer's `IngeniumPayloadTooLargeError`, which the error boundary
-  // serializes and `writeH2Response` must flush on the still-open stream.
-  const limited = createByteLimit(maxRequestBytes)
-  const downstream = new Set<{ destroy(err?: Error): void; destroyed: boolean }>()
-  const origPipe = limited.pipe.bind(limited) as typeof limited.pipe
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  limited.pipe = function pipe(dest: any, ...rest: any[]) {
-    downstream.add(dest)
-    return origPipe(dest, ...rest)
-  } as typeof limited.pipe
-  limited.on('error', (err: Error) => {
-    for (const dest of downstream) {
-      if (!dest.destroyed) dest.destroy(err)
-    }
-    // Drain whatever inbound bytes the client is still sending. We stopped
-    // reading at the cap, so the raw h2 stream's readable side is left with
-    // unconsumed (and incoming) DATA frames. The response (413) flushes on the
-    // WRITABLE side, but a half-closed stream whose readable side never ends
-    // keeps the h2 SESSION's stream count > 0 — so a later graceful
-    // `client.close()` / `server.close()` hangs waiting for it. Unpipe the dead
-    // Transform and resume the raw stream to discard the rest, letting it reach
-    // `end` and the session close cleanly. `stream.on('error')` below absorbs
-    // any RST that arrives while draining.
-    stream.unpipe(limited)
-    stream.on('error', () => {})
-    stream.resume()
-  })
-  stream.pipe(limited)
-  ctx.body._attach(limited, ct, Number.isFinite(contentLength) ? contentLength : undefined)
+  const ct = userHeaders['content-type']
+  ctx.body._attach(
+    stream,
+    typeof ct === 'string' ? ct : undefined,
+    parseContentLength(userHeaders['content-length']),
+    maxRequestBytes,
+  )
 }
 
 /**
@@ -150,58 +126,85 @@ export function populateFromH2(
  * Content-Length exceeds the cap. Mirrors the Node adapter pre-check —
  * called BEFORE `populateFromH2` so we don't even acquire a context for
  * a request we're going to reject. Missing / invalid Content-Length →
- * `false` (chunked-style framing, where the byte-limit catches the overrun).
+ * `false` (`IngeniumBody` then caps the bytes as they are read).
  */
 export function rejectH2IfContentLengthTooBig(
   stream: ServerHttp2Stream,
   headers: Http2IncomingHeaders,
   maxRequestBytes: number,
+  stallTimeoutMs = 0,
 ): boolean {
-  if (!Number.isFinite(maxRequestBytes)) return false
-  const raw = headers['content-length']
-  const cl = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw[0] : undefined
-  if (typeof cl !== 'string' || cl.length === 0) return false
-  const n = Number(cl)
-  // Reject only on a well-formed, non-negative integer over the cap. A
-  // negative/fractional/NaN/unsafe Content-Length is malformed and must not be
-  // accepted as "valid and in-range" (which would let a bogus length reach the
-  // body-sizing path) — treat it as missing here and let the byte-limit
-  // Transform police the actual bytes.
-  if (!Number.isSafeInteger(n) || n < 0) return false
-  if (n <= maxRequestBytes) return false
+  const declared = parseContentLength(headers['content-length'])
+  if (declared === undefined || declared <= maxRequestBytes) return false
 
   if (stream.destroyed || stream.closed) return true
 
-  // A client that declared an oversized Content-Length is, by definition,
-  // about to send (or has half-sent) body frames we will never read. When we
-  // respond + end early, the peer's continued DATA — or its own Content-Length
-  // bookkeeping if it later sends fewer bytes than declared — makes node:http2
-  // emit `ERR_HTTP2_STREAM_ERROR` on this stream. With no listener that is an
-  // unhandled-error crash. Absorb it: the 413 has already been delivered (or
-  // the stream is being torn down anyway), so there is nothing left to do.
-  stream.on('error', () => {
-    /* absorb late RST/protocol error from the rejected, never-read body */
-  })
-
+  stream.on('error', ignoreError)
   try {
-    stream.respond({
-      [h2.HTTP2_HEADER_STATUS]: 413,
-      'content-type': 'application/json; charset=utf-8',
+    respondJson(stream, stallTimeoutMs, 413, {
+      error: `Request body exceeded ${maxRequestBytes} bytes`,
+      code: 'PAYLOAD_TOO_LARGE',
     })
-    stream.end(
-      JSON.stringify({
-        error: `Request body exceeded ${maxRequestBytes} bytes`,
-        code: 'PAYLOAD_TOO_LARGE',
-      }),
-    )
+    refuseUpload(stream)
   } catch {
-    try {
-      stream.close(h2.NGHTTP2_INTERNAL_ERROR)
-    } catch {
-      stream.destroy()
-    }
+    abortStream(stream)
   }
   return true
+}
+
+/**
+ * Tell the client to stop uploading once the response is out: RFC 9113 §8.1 has
+ * the server send RST_STREAM(NO_ERROR) after a complete response. Without it the
+ * client keeps sending DATA nobody reads, the stream never closes, and the
+ * session cannot be shut down gracefully.
+ */
+function refuseUpload(stream: ServerHttp2Stream): void {
+  if (stream.readableEnded) return
+  stream.on('finish', () => {
+    // Deferred so the response frames are flushed ahead of the reset.
+    setImmediate(() => {
+      if (!stream.closed) stream.close(h2.NGHTTP2_NO_ERROR)
+    })
+  })
+}
+
+function respondJson(
+  stream: ServerHttp2Stream,
+  stallTimeoutMs: number,
+  status: number,
+  body: Record<string, unknown>,
+): void {
+  const payload = JSON.stringify(body)
+  stream.respond({
+    [h2.HTTP2_HEADER_STATUS]: status,
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(payload),
+  })
+  createStreamWriter(stream, stallTimeoutMs)(payload)
+  stream.end()
+}
+
+/**
+ * Reset a stream so the client sees a failure. `stream.close(code)` is not
+ * enough: Node first ends the writable side, and the END_STREAM flag that puts
+ * on the wire tells the client that the partial body is complete.
+ */
+function abortStream(stream: ServerHttp2Stream): void {
+  if (!stream.destroyed) stream.destroy(new Error('response aborted'))
+}
+
+/** Answer with a generic 500, or reset the stream if the headers are already out. */
+export function sendH2InternalError(stream: ServerHttp2Stream, stallTimeoutMs: number): void {
+  if (stream.destroyed || stream.closed) return
+  if (stream.headersSent) {
+    abortStream(stream)
+    return
+  }
+  try {
+    respondJson(stream, stallTimeoutMs, 500, { error: 'Internal Server Error', code: 'INTERNAL_ERROR' })
+  } catch {
+    abortStream(stream)
+  }
 }
 
 /**
@@ -209,11 +212,20 @@ export function rejectH2IfContentLengthTooBig(
  * `_body.kind` variants. HTTP/2 has no `Transfer-Encoding: chunked` (framing
  * is implicit) and no hop-by-hop headers, so we strip those before responding.
  */
-export function writeH2Response(ctx: IngeniumContext, stream: ServerHttp2Stream): void {
-  if (stream.destroyed || stream.closed) return
+export function writeH2Response(
+  ctx: IngeniumContext,
+  stream: ServerHttp2Stream,
+  stallTimeoutMs: number,
+): void {
+  const body = ctx._body
+  if (stream.destroyed || stream.closed) {
+    if (body.kind === 'stream') discardResponseStream(body.data)
+    return
+  }
 
+  const status = ctx._statusCode
   const responseHeaders: Record<string, string | string[] | number> = Object.create(null)
-  responseHeaders[h2.HTTP2_HEADER_STATUS] = ctx._statusCode
+  responseHeaders[h2.HTTP2_HEADER_STATUS] = status
 
   for (const name in ctx._headers) {
     const lc = name.toLowerCase()
@@ -223,30 +235,56 @@ export function writeH2Response(ctx: IngeniumContext, stream: ServerHttp2Stream)
     if (value !== undefined) responseHeaders[lc] = value
   }
 
-  const body = ctx._body
+  // node:http2 ends the stream inside respond() for these and errors on any
+  // later write, so the body has to be dropped here.
+  if (isBodyless(ctx.method, status) || status === 205) {
+    if (status === 204 || status === 205) delete responseHeaders['content-length']
+    else if (status !== 304 && responseHeaders['content-length'] === undefined) {
+      // HEAD: report the length the same GET would have had.
+      if (body.kind === 'string') responseHeaders['content-length'] = Buffer.byteLength(body.data)
+      else if (body.kind === 'buffer') responseHeaders['content-length'] = body.data.length
+    }
+    if (body.kind === 'stream') discardResponseStream(body.data)
+    stream.respond(responseHeaders, { endStream: true })
+    return
+  }
+
+  if (status === 413) refuseUpload(stream)
+
   switch (body.kind) {
     case 'none':
+      // Same correction as below: a stale length would make the client reject
+      // the response as malformed.
+      if (responseHeaders['content-length'] !== undefined) responseHeaders['content-length'] = 0
       stream.respond(responseHeaders, { endStream: true })
       return
-    case 'string': {
-      if (responseHeaders['content-length'] === undefined) {
-        responseHeaders['content-length'] = Buffer.byteLength(body.data)
-      }
+    case 'string':
+    case 'buffer':
+      // The size is known, so a stale header is corrected instead of trusted.
+      responseHeaders['content-length'] =
+        body.kind === 'string' ? Buffer.byteLength(body.data) : body.data.length
       stream.respond(responseHeaders)
-      stream.end(body.data)
+      createStreamWriter(stream, stallTimeoutMs)(body.data)
+      stream.end()
       return
-    }
-    case 'buffer': {
-      if (responseHeaders['content-length'] === undefined) {
-        responseHeaders['content-length'] = body.data.length
-      }
-      stream.respond(responseHeaders)
-      stream.end(body.data)
-      return
-    }
     case 'stream': {
-      stream.respond(responseHeaders)
-      body.data.pipe(stream)
+      const contentType = responseHeaders['content-type']
+      const declared = responseHeaders['content-length']
+      pumpBody(body.data, {
+        writable: stream,
+        write: createStreamWriter(stream, stallTimeoutMs),
+        expectedBytes: parseContentLength(typeof declared === 'number' ? String(declared) : declared),
+        eager: typeof contentType === 'string' && isEventStream(contentType),
+        sendHeaders: () => stream.respond(responseHeaders),
+        failBeforeHeaders: (err) => {
+          sendH2InternalError(stream, stallTimeoutMs)
+          warnSafely(`ingenium(h2): response stream failed: ${describeError(err)}`)
+        },
+        abort: (err) => {
+          abortStream(stream)
+          warnSafely(`ingenium(h2): response stream failed after headers were sent: ${describeError(err)}`)
+        },
+      })
       return
     }
   }

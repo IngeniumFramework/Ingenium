@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto'
 import type { IngeniumContext } from '../context/context.ts'
 import type { IngeniumMiddleware } from '../middleware/types.ts'
 import { MemoryStore } from './store.ts'
 import type { RateLimitOptions } from './types.ts'
+import { ipNetworkKey } from '../util/ip.ts'
 
 const IS_DEV = process.env.NODE_ENV !== 'production'
 
@@ -13,6 +15,13 @@ const IS_DEV = process.env.NODE_ENV !== 'production'
  * default so single-replica apps and tests keep zero-config behavior.
  */
 let warnedDefaultStore = false
+
+/**
+ * Longest key handed to the store verbatim. A custom `keyGenerator` often
+ * returns a request header, and headers can be 16 KB: across the store's 100k
+ * entries that is more than a gigabyte of attacker-chosen strings.
+ */
+const MAX_KEY_LENGTH = 256
 
 /**
  * Default key generator — buckets by client IP.
@@ -27,9 +36,9 @@ let warnedDefaultStore = false
  * returns the immediate socket peer. Trusting the header directly would make
  * the limiter trivially bypassable on any internet-facing deployment.
  */
-function defaultKeyGenerator(ctx: IngeniumContext): string {
+function defaultKeyGenerator(ctx: IngeniumContext, ipv6Subnet: number): string {
   const ip = ctx.ip
-  return ip && ip.length > 0 ? ip : 'unknown'
+  return ip && ip.length > 0 ? ipNetworkKey(ip, ipv6Subnet) : 'unknown'
 }
 
 /**
@@ -47,12 +56,26 @@ function defaultKeyGenerator(ctx: IngeniumContext): string {
 export function rateLimit(opts: RateLimitOptions = {}): IngeniumMiddleware {
   const windowMs = opts.windowMs ?? 60_000
   const max = opts.max ?? 100
-  const keyGenerator = opts.keyGenerator ?? defaultKeyGenerator
+  const ipv6Subnet = opts.ipv6Subnet ?? 64
+  const keyGenerator =
+    opts.keyGenerator ?? ((ctx: IngeniumContext) => defaultKeyGenerator(ctx, ipv6Subnet))
   const skip = opts.skip
   const store = opts.store ?? new MemoryStore()
 
-  if (windowMs <= 0) throw new Error('rateLimit: windowMs must be > 0')
-  if (max <= 0) throw new Error('rateLimit: max must be > 0')
+  // Checked by type, not just sign: `count > NaN` is always false, so a limit
+  // read from a missing env var would never trigger, and a string `windowMs`
+  // concatenates with the clock and never expires.
+  if (!Number.isFinite(windowMs) || windowMs <= 0) {
+    throw new Error(`rateLimit: windowMs must be > 0 and finite, got ${String(windowMs)}`)
+  }
+  if (!Number.isSafeInteger(max) || max <= 0) {
+    throw new Error(
+      `rateLimit: max must be > 0 and an integer, got ${String(max)} (use \`skip\` to turn the limit off)`,
+    )
+  }
+  if (!Number.isInteger(ipv6Subnet) || ipv6Subnet < 1 || ipv6Subnet > 128) {
+    throw new Error(`rateLimit: ipv6Subnet must be an integer from 1 to 128, got ${String(ipv6Subnet)}`)
+  }
 
   if (IS_DEV && opts.store === undefined && !warnedDefaultStore) {
     warnedDefaultStore = true
@@ -67,11 +90,17 @@ export function rateLimit(opts: RateLimitOptions = {}): IngeniumMiddleware {
   }
 
   return async (ctx, next) => {
-    if (skip && skip(ctx)) {
+    // Both callbacks are awaited because an un-awaited Promise fails open: it is
+    // truthy (every request skipped) and unique (every request its own key).
+    if (skip && (await skip(ctx))) {
       return next()
     }
 
-    const key = keyGenerator(ctx)
+    const generated = keyGenerator(ctx)
+    let key = typeof generated === 'string' ? generated : await generated
+    if (typeof key === 'string' && key.length > MAX_KEY_LENGTH) {
+      key = `sha256:${createHash('sha256').update(key).digest('base64url')}`
+    }
     const { count, resetAt } = await store.hit(key, windowMs)
 
     const remaining = Math.max(0, max - count)

@@ -2,6 +2,19 @@ import type { ComposedHandler } from '../middleware/types.ts'
 import type { HttpMethod } from './types.ts'
 
 /**
+ * Method → handler table whose prototype chain is empty. HTTP/2 lets a client
+ * send any token as `:method`; on a plain `{}` the lookup `handlers['constructor']`
+ * finds `Object`, which would then be "dispatched" and skip every middleware.
+ * A constructor with a null-prototype `prototype` keeps instances in V8's fast
+ * mode, unlike `Object.create(null)`, and this lookup runs on every request.
+ */
+const HandlerTable = function () {} as unknown as {
+  new (): Partial<Record<HttpMethod, ComposedHandler>>
+  prototype: object
+}
+HandlerTable.prototype = Object.create(null) as object
+
+/**
  * One node in the radix trie. Static segments win over `:param`, which wins
  * over `*wild`. Method-specific composed handlers live at the leaf.
  */
@@ -23,7 +36,7 @@ export class TrieNode {
   paramConstraint: RegExp | null = null
 
   /** Per-method composed handlers, populated by `RouteRegistry` after compose. */
-  handlers: Partial<Record<HttpMethod, ComposedHandler>> = {}
+  handlers: Partial<Record<HttpMethod, ComposedHandler>> = new HandlerTable()
 
   /**
    * Lazily-cached `Object.keys(handlers)` — the set of methods registered at
@@ -73,7 +86,7 @@ export class RouterTrie {
     if (path.length === 0 || path[0] !== '/') {
       throw new Error(`Route path must start with '/': ${path}`)
     }
-    const segments = splitPath(path)
+    const segments = splitPattern(path)
     let node = this.root
     const paramNames: string[] = []
 
@@ -139,126 +152,129 @@ export class RouterTrie {
   }
 
   /**
-   * Look up a route. Iterative with single-level wildcard backtrack — if the
-   * static/param walk dead-ends and an ancestor had a `*wildcard` child, we
-   * retry from the wildcard with the remaining segments. Backtrack frames
-   * are tracked in a small stack (one per wildcard ancestor encountered).
+   * Look up a route. At every level the order is static, `:param`, `*wild`;
+   * when the preferred branch leads nowhere, the walk returns to the nearest
+   * level that still has an untried branch. See ADR 0007.
+   *
+   * Cost: a frame is recorded only where a level offers more than one branch,
+   * so a lookup without ambiguity allocates nothing extra. Each trie node sits
+   * at a fixed depth and is entered at most once per lookup, so the work is
+   * bounded by the registered routes and never by what a client sends.
    */
   find(method: HttpMethod, path: string): MatchResult | MatchMiss {
     const segments = splitPath(path)
-
-    // Stack of wildcard fallback points. `paramCount` is paramValues.length
-    // captured at the moment the fallback was recorded — used to truncate
-    // any params collected past that point if we have to backtrack.
-    type Fallback = { node: TrieNode; segIdx: number; paramCount: number }
-    const fallbacks: Fallback[] = []
+    const paramValues: string[] = []
+    let frames: Frame[] | null = null
+    let allowed: readonly HttpMethod[] | null = null
 
     let node: TrieNode = this.root
-    const paramValues: string[] = []
-    let consumedWildcard = false
-
     let i = 0
-    walk: while (i < segments.length) {
-      const seg = segments[i]!
-      if (seg.length === 0) {
-        i++
-        continue
-      }
+    let stage: Stage = TRY_STATIC
 
-      // Record a wildcard fallback at this level *before* descending, so a
-      // later miss can rewind and consume from `i` greedily via the wildcard.
-      if (node.wildcardChild) {
-        fallbacks.push({ node: node.wildcardChild, segIdx: i, paramCount: paramValues.length })
-      }
-
-      const staticChild = node.staticChildren.get(seg)
-      if (staticChild) {
-        node = staticChild
-        i++
-        continue
-      }
-
-      if (node.paramChild) {
-        // Hot-path gate: only constrained params (a tiny minority of routes)
-        // run a regex. The field load + `!== null` is one branch; unconstrained
-        // routes never touch `.test()`, so they pay zero extra cost.
-        //
-        // SECURITY: a constrained param MUST be tested against the SAME string
-        // the handler receives — i.e. the DECODED value — not the raw
-        // percent-encoded segment. Testing the raw segment lets `%2f`/`%2e`/`%00`
-        // smuggle a '/' '.' or NUL past a constraint that was written to forbid
-        // them (e.g. `:file([^/]+)` used as a traversal guard). We decode first
-        // (cheap: `decodeParam` no-ops when there's no '%'), then test, then
-        // push the decoded value — so a decoded '/' fails `^(?:[^/]+)$` as the
-        // route author intended.
-        const constraint = node.paramChild.paramConstraint
-        const decoded = decodeParam(seg)
-        if (constraint === null || constraint.test(decoded)) {
-          paramValues.push(decoded)
-          node = node.paramChild
+    for (;;) {
+      let deadEnd = false
+      while (i < segments.length) {
+        const seg = segments[i]!
+        if (seg.length === 0) {
           i++
           continue
         }
-        // Constraint miss: this param branch is dead. Fall through to the
-        // wildcard child / backtrack stack exactly as a structural dead-end
-        // would, so a sibling `*wild` can still catch the segment, else 404.
+
+        if (stage === TRY_STATIC) {
+          const staticChild = node.staticChildren.get(seg)
+          if (staticChild) {
+            if (node.paramChild || node.wildcardChild) {
+              ;(frames ??= []).push({ node, segIdx: i, paramCount: paramValues.length, stage: TRY_PARAM })
+            }
+            node = staticChild
+            i++
+            continue
+          }
+        }
+
+        if (stage !== TRY_WILDCARD && node.paramChild) {
+          // Hot-path gate: only constrained params (a tiny minority of routes)
+          // run a regex; for the rest this is one field load and a branch.
+          //
+          // SECURITY: a constrained param MUST be tested against the SAME string
+          // the handler receives, i.e. the DECODED value, not the raw
+          // percent-encoded segment. Testing the raw segment lets `%2f`/`%2e`/`%00`
+          // smuggle a '/' '.' or NUL past a constraint that was written to forbid
+          // them (e.g. `:file([^/]+)` used as a traversal guard).
+          const constraint = node.paramChild.paramConstraint
+          const decoded = decodeParam(seg)
+          if (constraint === null || constraint.test(decoded)) {
+            if (node.wildcardChild) {
+              ;(frames ??= []).push({ node, segIdx: i, paramCount: paramValues.length, stage: TRY_WILDCARD })
+            }
+            paramValues.push(decoded)
+            node = node.paramChild
+            i++
+            stage = TRY_STATIC
+            continue
+          }
+        }
+
+        if (node.wildcardChild) {
+          paramValues.push(decodeParam(segments.slice(i).join('/')))
+          node = node.wildcardChild
+          break
+        }
+
+        deadEnd = true
+        break
       }
 
-      if (node.wildcardChild) {
-        const remaining = segments.slice(i).join('/')
-        paramValues.push(decodeParam(remaining))
-        node = node.wildcardChild
-        consumedWildcard = true
-        break walk
+      if (!deadEnd) {
+        const handler = node.handlers[method]
+        if (handler) {
+          return { handler, params: buildParams(node.paramNames, paramValues), allowed: methodsOf(node) }
+        }
+        // The path exists, but not for this method. A less specific route may
+        // still serve it; if none does, `Allow` has to name all of them.
+        const here = methodsOf(node)
+        if (here.length > 0) allowed = allowed === null ? here : [...new Set([...allowed, ...here])]
       }
 
-      // Dead end — try the most recent wildcard fallback.
-      const fb = fallbacks.pop()
-      if (!fb) return { kind: 'not-found' }
-      const remaining = segments.slice(fb.segIdx).join('/')
-      paramValues.length = fb.paramCount
-      paramValues.push(decodeParam(remaining))
-      node = fb.node
-      consumedWildcard = true
-      break walk
-    }
-
-    if (!consumedWildcard && !node.handlers[method] && fallbacks.length > 0) {
-      // Walked to the end via static/param but no handler at this leaf —
-      // try the most recent wildcard fallback.
-      const fb = fallbacks.pop()!
-      const remaining = segments.slice(fb.segIdx).join('/')
-      paramValues.length = fb.paramCount
-      paramValues.push(decodeParam(remaining))
-      node = fb.node
-    }
-
-    const handler = node.handlers[method]
-    if (!handler) {
-      const allowed = node.allowedMethods ?? (node.allowedMethods = Object.keys(node.handlers) as HttpMethod[])
-      if (allowed.length === 0) return { kind: 'not-found' }
-      return { kind: 'method-not-allowed', allowed }
-    }
-
-    // Build params object — one allocation per match. Stable key insertion
-    // order (driven by paramNames recorded at insert time) → V8 monomorphic
-    // hidden class per route.
-    let params: Record<string, string>
-    if (node.paramNames.length === 0) {
-      params = EMPTY_PARAMS
-    } else {
-      params = {}
-      for (let j = 0; j < node.paramNames.length; j++) {
-        params[node.paramNames[j]!] = paramValues[j]!
+      const frame = frames?.pop()
+      if (frame === undefined) {
+        return allowed === null ? { kind: 'not-found' } : { kind: 'method-not-allowed', allowed }
       }
-    }
-
-    return {
-      handler,
-      params,
-      allowed: node.allowedMethods ?? (node.allowedMethods = Object.keys(node.handlers) as HttpMethod[]),
+      node = frame.node
+      i = frame.segIdx
+      paramValues.length = frame.paramCount
+      stage = frame.stage
     }
   }
+}
+
+const TRY_STATIC = 0
+const TRY_PARAM = 1
+const TRY_WILDCARD = 2
+type Stage = typeof TRY_STATIC | typeof TRY_PARAM | typeof TRY_WILDCARD
+
+/** A level the walk can return to, and the next branch to try there. */
+interface Frame {
+  node: TrieNode
+  segIdx: number
+  /** `paramValues.length` at that level; later captures are dropped. */
+  paramCount: number
+  stage: Stage
+}
+
+function methodsOf(node: TrieNode): readonly HttpMethod[] {
+  return (node.allowedMethods ??= Object.keys(node.handlers) as HttpMethod[])
+}
+
+/**
+ * One allocation per match. Stable key insertion order (driven by the names
+ * recorded at insert time) keeps one V8 hidden class per route.
+ */
+function buildParams(names: readonly string[], values: readonly string[]): Record<string, string> {
+  if (names.length === 0) return EMPTY_PARAMS
+  const params: Record<string, string> = {}
+  for (let j = 0; j < names.length; j++) params[names[j]!] = values[j]!
+  return params
 }
 
 /** Shared frozen empty-params sentinel — exported so the dispatcher can identity-compare. */
@@ -280,6 +296,94 @@ function splitPath(path: string): string[] {
 }
 
 /**
+ * Split a route PATTERN into segments. Unlike a request path, a pattern may
+ * contain '/' inside a constraint group (`:file([^/]+)`, the traversal guard
+ * the docs recommend), which must not end the segment. Insert-time only.
+ */
+export function splitPattern(path: string): string[] {
+  if (path.indexOf('(') === -1) return splitPath(path)
+  const out: string[] = []
+  let depth = 0
+  let inClass = false
+  let current = ''
+  for (let i = 0; i < path.length; i++) {
+    const c = path[i]!
+    // Only a param segment can open a group: '(' elsewhere is literal text.
+    if (depth === 0) {
+      if (c === '/') {
+        out.push(current)
+        current = ''
+        continue
+      }
+      if (c === '(' && current[0] === ':') depth = 1
+    } else if (c === '\\') {
+      current += c + (path[++i] ?? '')
+      continue
+    } else if (inClass) {
+      if (c === ']') inClass = false
+    } else if (c === '[') {
+      inClass = true
+    } else if (c === '(') {
+      depth++
+    } else if (c === ')') {
+      depth--
+    }
+    current += c
+  }
+  // An unbalanced group is not a group: fall back to the plain split.
+  if (depth !== 0) return splitPath(path)
+  out.push(current)
+  // Same outer-slash trimming as splitPath.
+  if (out.length > 1 && out[0] === '') out.shift()
+  if (out.length > 0 && out[out.length - 1] === '') out.pop()
+  return out
+}
+
+/**
+ * Every concrete pattern an optional-param route stands for, the full one
+ * first: `/users/:id?` gives `['/users/:id?', '/users']`. Compose-time only, so
+ * the matcher needs no notion of "optional".
+ *
+ * In a run of optionals only the tail can be missing (`/:year?/:month?` never
+ * means "month without year"), which keeps the result unambiguous.
+ *
+ * `allowAmbiguous` is for middleware prefixes. A route has to decide which
+ * param a segment belongs to; a prefix only asks whether any form matches.
+ */
+export function expandOptionalParams(path: string, allowAmbiguous = false): string[] {
+  if (path.indexOf('?') === -1) return [path]
+  const segments = splitPattern(path).filter((s) => s.length > 0)
+  const isOptional = (s: string | undefined): boolean =>
+    s !== undefined && s[0] === ':' && s[s.length - 1] === '?'
+  if (!segments.some(isOptional)) return [path]
+
+  let variants: string[][] = [[]]
+  for (let i = 0; i < segments.length; ) {
+    if (!isOptional(segments[i])) {
+      for (const v of variants) v.push(segments[i]!)
+      i++
+      continue
+    }
+    let end = i
+    while (isOptional(segments[end])) end++
+    if (!allowAmbiguous && segments[end]?.[0] === ':') {
+      throw new Error(
+        `Optional param '${segments[end - 1]}' cannot be followed by the required param ` +
+          `'${segments[end]}' in '${path}': a single segment could mean either`,
+      )
+    }
+    const run = segments.slice(i, end)
+    const next: string[][] = []
+    for (let keep = run.length; keep >= 0; keep--) {
+      for (const v of variants) next.push(v.concat(run.slice(0, keep)))
+    }
+    variants = next
+    i = end
+  }
+  return variants.map((v) => '/' + v.join('/'))
+}
+
+/**
  * Parse a `:param` segment into its clean name and an optional compiled
  * constraint. Runs at *insert* time only (never on the request hot path), so
  * the regex compile cost is paid once per route.
@@ -295,7 +399,7 @@ function splitPath(path: string): string[] {
  * The `(?:...)` wrapper keeps the user's alternations (`a|b`) from binding
  * past the anchors.
  */
-function parseParamSegment(seg: string): { name: string; constraint: RegExp | null } {
+export function parseParamSegment(seg: string): { name: string; constraint: RegExp | null } {
   // Strip the leading ':'.
   let body = seg.slice(1)
 

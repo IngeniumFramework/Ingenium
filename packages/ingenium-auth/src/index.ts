@@ -18,7 +18,7 @@
 // ───── JWT middleware ──────────────────────────────────────────────────────
 export { jwtMiddleware, IngeniumJwtKeyAlgMismatchError } from './jwt/middleware.ts'
 export { verifyJwt } from './jwt/verify.ts'
-export { fetchJwks, clearJwksCache } from './jwt/jwks.ts'
+export { fetchJwks, clearJwksCache, type FetchJwksOptions } from './jwt/jwks.ts'
 export type {
   JwtAlgorithm,
   JwtHeader,

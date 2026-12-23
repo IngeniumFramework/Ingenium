@@ -113,16 +113,17 @@ export function sortByPreference(entries: readonly ParsedAccept[]): ParsedAccept
     .map((x) => x.e)
 }
 
-/** Does an offered concrete type match a parsed Accept entry (incl. wildcards)? */
-function entryMatches(entry: ParsedAccept, offered: string): boolean {
-  const offeredLower = offered.toLowerCase()
-  if (entry.type === '*/*' || entry.type === '*') return true
-  if (entry.type === offeredLower) return true
-  if (entry.type.endsWith('/*')) {
-    const prefix = entry.type.slice(0, -1) // keep trailing slash
-    return offeredLower.startsWith(prefix)
-  }
-  return false
+/**
+ * How precisely an Accept entry names `offered` (already lowercase); -1 for no
+ * match. An entry with parameters we do not evaluate (`text/html;level=1`)
+ * ranks below the bare type so it cannot override it.
+ */
+function matchPrecision(entry: ParsedAccept, offered: string): number {
+  const { type } = entry
+  if (type === offered) return Object.keys(entry.params).length === 0 ? 3 : 2
+  if (type === '*/*' || type === '*') return 0
+  if (type.endsWith('/*') && offered.startsWith(type.slice(0, -1))) return 1
+  return -1
 }
 
 /**
@@ -130,30 +131,51 @@ function entryMatches(entry: ParsedAccept, offered: string): boolean {
  *
  * Matching algorithm:
  *   1. If `acceptHeader` is missing/empty → first offered wins (Express behavior).
- *   2. Walk parsed entries sorted by quality + specificity.
- *   3. For each entry (in preference order), pick the first offered that matches.
- *      Among ties at the same Accept entry, the offered's listed order wins.
- *   4. Entries with `q=0` reject — never match.
+ *   2. Each offered type takes its quality from the MOST SPECIFIC entry that
+ *      names it (RFC 9110 §12.5.1), so `text/html;q=0, *\/*` excludes HTML even
+ *      though the wildcard would accept it. `q=0` means never.
+ *   3. Highest quality wins, then the more specific entry, then the entry listed
+ *      first by the client, then the server's own order.
  */
 export function selectBest(
   acceptHeader: string | undefined,
   offered: readonly string[],
 ): string | false {
   if (offered.length === 0) return false
-  const expanded = offered.map(expandShorthand)
-  if (!acceptHeader || acceptHeader.trim() === '') {
-    return offered[0] ?? false
-  }
-  const sorted = sortByPreference(parseAcceptHeader(acceptHeader))
-  if (sorted.length === 0) return offered[0] ?? false
+  if (!acceptHeader || acceptHeader.trim() === '') return offered[0] ?? false
+  const entries = parseAcceptHeader(acceptHeader)
+  if (entries.length === 0) return offered[0] ?? false
 
-  for (const entry of sorted) {
-    if (entry.quality === 0) continue
-    for (let i = 0; i < expanded.length; i++) {
-      if (entryMatches(entry, expanded[i] as string)) {
-        return offered[i] as string
+  let best: string | false = false
+  let bestQuality = 0
+  let bestPrecision = -1
+  let bestIndex = Infinity
+  for (const candidate of offered) {
+    const type = expandShorthand(candidate)
+    let precision = -1
+    let index = -1
+    for (let i = 0; i < entries.length; i++) {
+      const p = matchPrecision(entries[i]!, type)
+      if (p > precision) {
+        precision = p
+        index = i
       }
     }
+    if (index === -1) continue
+    const { quality } = entries[index]!
+    if (quality === 0) continue
+    const better =
+      quality !== bestQuality
+        ? quality > bestQuality
+        : precision !== bestPrecision
+          ? precision > bestPrecision
+          : index < bestIndex
+    if (better) {
+      best = candidate
+      bestQuality = quality
+      bestPrecision = precision
+      bestIndex = index
+    }
   }
-  return false
+  return best
 }

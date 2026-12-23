@@ -114,7 +114,7 @@ describe('requestTimeoutMs: late writes from orphaned handler do NOT corrupt nex
   it('a timed-out context is poisoned and NOT reused; orphan header/body writes hit the discarded ctx only', async () => {
     // The robust guarantee: a context whose dispatch timed out is dropped by
     // the pool instead of being recycled, so the orphan can write whatever it
-    // likes (including UN-guarded ctx.set/ctx.status) and it can never land on
+    // likes (including direct assignments no wrapper sees) and it can never land on
     // a subsequent request — that request runs on a DIFFERENT context.
     const app = new IngeniumApp({ poolSize: 1, requestTimeoutMs: 25 })
 
@@ -125,8 +125,7 @@ describe('requestTimeoutMs: late writes from orphaned handler do NOT corrupt nex
 
     app.get('/slow', async (ctx) => {
       await orphanPromise
-      // Header write is NOT epoch-guarded — pre-fix this could bleed onto the
-      // next request. It must now hit the discarded ctx only.
+      // Must never reach the next request.
       ctx.set('x-orphan-leak', 'from-orphan')
       // Body write IS epoch-guarded — must be swallowed (and warn).
       ctx.json({ orphan: 'leaked' }, 599)

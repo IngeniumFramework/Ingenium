@@ -1,9 +1,11 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { Buffer } from 'node:buffer'
+import { createHmac, randomBytes } from 'node:crypto'
 import type { IngeniumMiddleware } from '../middleware/types.ts'
 import type { IngeniumContext } from '../context/context.ts'
 import { MemoryStore } from './store-memory.ts'
 import type { Session, SessionCookieOptions, SessionOptions, SessionStore } from './types.ts'
+import { assertCookieParts, cookieEnum, cookieMaxAge } from '../util/cookie-attrs.ts'
+import { preventSharedCaching } from '../util/response-headers.ts'
+import { safeEqual } from '../util/safe-equal.ts'
 
 // ───── Constants ────────────────────────────────────────────────────────────
 
@@ -71,23 +73,24 @@ export function serializeCookie(
   value: string,
   opts: SessionCookieOptions & { maxAge?: number } = {},
 ): string {
+  assertCookieParts(name, opts.path, opts.domain)
   // Encode the value so semicolons / whitespace cannot break the header.
   const segments: string[] = [`${name}=${encodeURIComponent(value)}`]
   if (opts.domain) segments.push(`Domain=${opts.domain}`)
   segments.push(`Path=${opts.path ?? '/'}`)
 
-  if (typeof opts.maxAge === 'number') {
-    // Floor — Max-Age must be an integer.
-    const ma = Math.floor(opts.maxAge)
+  if (opts.maxAge !== undefined) {
+    const ma = cookieMaxAge(opts.maxAge)
     segments.push(`Max-Age=${ma}`)
     const expires = new Date(Date.now() + ma * 1000)
-    segments.push(`Expires=${expires.toUTCString()}`)
+    // A lifetime past the end of the Date range has no representable Expires;
+    // Max-Age alone is enough for any browser made since 2012.
+    if (!Number.isNaN(expires.getTime())) segments.push(`Expires=${expires.toUTCString()}`)
   }
 
   if (opts.httpOnly !== false) segments.push('HttpOnly')
   if (opts.secure) segments.push('Secure')
-  const sameSite = opts.sameSite ?? 'lax'
-  segments.push(`SameSite=${sameSite[0]!.toUpperCase()}${sameSite.slice(1)}`)
+  segments.push(`SameSite=${cookieEnum('sameSite', opts.sameSite ?? 'lax', ['lax', 'strict', 'none'])}`)
 
   return segments.join('; ')
 }
@@ -117,8 +120,6 @@ function signId(id: string, secret: string): string {
 /**
  * Verify `cookieValue` (`<id>.<sig>`) against any of the supplied secrets.
  * Returns the id and the index of the matching secret, or `null`.
- *
- * Uses {@link timingSafeEqual} to defeat byte-wise timing oracles.
  */
 function verifySigned(
   cookieValue: string,
@@ -128,13 +129,8 @@ function verifySigned(
   if (dot <= 0 || dot >= cookieValue.length - 1) return null
   const id = cookieValue.slice(0, dot)
   const sig = cookieValue.slice(dot + 1)
-  const sigBuf = Buffer.from(sig, 'base64url')
-  if (sigBuf.length === 0) return null
-
   for (let i = 0; i < secrets.length; i++) {
-    const expected = Buffer.from(signId(id, secrets[i]!), 'base64url')
-    if (expected.length !== sigBuf.length) continue
-    if (timingSafeEqual(expected, sigBuf)) return { id, secretIndex: i }
+    if (safeEqual(sig, signId(id, secrets[i]!))) return { id, secretIndex: i }
   }
   return null
 }
@@ -154,12 +150,17 @@ function newId(): string {
 class SessionImpl implements Session {
   /** Tracks whether the session needs to be persisted on response. */
   dirty: boolean
-  /** True when no record existed in the store at request start. */
-  readonly isNew: boolean
   /** True after `destroy()` — middleware will clear cookie + store. */
   destroyed = false
 
+  /** The id the store holds this session under; `null` when it holds none. */
+  storedId: string | null
+  /** True when `regenerate()` found the loaded session already destroyed. */
+  lost = false
+
   private _id: string
+  /** Keys that came from the store, as opposed to added by this request. */
+  private readonly loadedKeys: readonly string[]
   private _data: Record<string, unknown>
 
   constructor(
@@ -167,12 +168,14 @@ class SessionImpl implements Session {
     data: Record<string, unknown>,
     isNew: boolean,
     private readonly store: SessionStore,
+    private readonly maxAgeSeconds: number,
     /** Set to `true` when secret rotation requires re-signing on response. */
     public needsResign: boolean,
   ) {
     this._id = id
     this._data = data
-    this.isNew = isNew
+    this.storedId = isNew ? null : id
+    this.loadedKeys = Object.keys(data)
     // A brand-new session with no data is NOT dirty — we don't want to
     // create empty rows or cookies for every anonymous request.
     this.dirty = false
@@ -210,17 +213,34 @@ class SessionImpl implements Session {
   }
 
   async regenerate(): Promise<void> {
-    const oldId = this._id
-    this._id = newId()
+    const id = newId()
     // Old id must die so a stolen cookie cannot resurrect the session.
-    await this.store.destroy(oldId)
+    if (this.storedId !== null) {
+      if (await renameSession(this.store, this.storedId, id, this.snapshot(), this.maxAgeSeconds)) {
+        this.storedId = id
+      } else {
+        // Logged out while we were running. Carrying on under a new id would
+        // undo that, and hand whoever sent this request a working cookie.
+        this.storedId = null
+        this.lost = true
+        const kept = this.snapshot()
+        this._data = Object.assign(Object.create(null) as Record<string, unknown>, kept)
+      }
+    }
+    this._id = id
     this.dirty = true
     this.needsResign = true
   }
 
-  /** @internal Snapshot for persistence; cheap shallow clone. */
+  /**
+   * @internal What to persist; a shallow clone. After losing the session this
+   * leaves out every key that was loaded from it, including one the handler has
+   * written since: `set('user', get('user'))` must not bring the user back.
+   */
   snapshot(): Record<string, unknown> {
-    return { ...this._data }
+    const out = { ...this._data }
+    if (this.lost) for (const key of this.loadedKeys) delete out[key]
+    return out
   }
 }
 
@@ -271,10 +291,21 @@ export function sessionMiddleware(opts: SessionOptions): IngeniumMiddleware {
   }
 
   const cookieName = opts.cookieName ?? DEFAULT_COOKIE_NAME
-  const maxAgeSeconds = opts.maxAgeSeconds ?? DEFAULT_MAX_AGE_SECONDS
+  const maxAgeOpt = opts.maxAgeSeconds ?? DEFAULT_MAX_AGE_SECONDS
+  // NaN would make every session expire at `NaN`, i.e. never; zero or less
+  // would log everyone out on the response that logged them in.
+  if (!Number.isSafeInteger(Math.floor(maxAgeOpt)) || maxAgeOpt <= 0) {
+    throw new RangeError(
+      `sessionMiddleware: \`maxAgeSeconds\` must be a positive number, got ${String(maxAgeOpt)}`,
+    )
+  }
+  // Whole seconds: both Max-Age and Redis `EX` reject fractions.
+  const maxAgeSeconds = Math.max(1, Math.floor(maxAgeOpt))
   const rolling = opts.rolling ?? false
   const saveUninitialized = opts.saveUninitialized ?? false
   const baseCookieOpts: SessionCookieOptions = opts.cookie ?? {}
+  // Surface a bad cookie name or attribute at startup, not on the first login.
+  serializeCookie(cookieName, '', baseCookieOpts)
   const store: SessionStore = opts.store ?? new MemoryStore()
 
   // Safe-by-default `Secure`: when the caller didn't say either way, enable it
@@ -317,7 +348,9 @@ export function sessionMiddleware(opts: SessionOptions): IngeniumMiddleware {
         const loaded = await store.get(verified.id)
         if (loaded) {
           id = verified.id
-          data = { ...loaded }
+          // Null prototype: `session.get('constructor')` on a user-supplied key
+          // must be undefined, not something inherited from Object.prototype.
+          data = Object.assign(Object.create(null) as Record<string, unknown>, loaded)
           isNew = false
           // If verified by anything other than the active key, re-sign.
           if (verified.secretIndex !== 0) needsResign = true
@@ -339,22 +372,31 @@ export function sessionMiddleware(opts: SessionOptions): IngeniumMiddleware {
       isNew = true
     }
 
-    const session = new SessionImpl(id, data, isNew, store, needsResign)
+    const session = new SessionImpl(id, data, isNew, store, maxAgeSeconds, needsResign)
     // Decorator-by-assignment. Type augmentation (see JSDoc above) keeps
     // this typesafe in user code without polluting the shared prototype.
     ;(ctx as unknown as { session: Session }).session = session
 
+    const save = (): Promise<void> =>
+      commit(ctx, session, secrets[0]!, cookieName, maxAgeSeconds, rolling, cookieOpts, store, saveUninitialized)
     try {
       await next()
-    } finally {
-      await commit(ctx, session, secrets[0]!, cookieName, maxAgeSeconds, rolling, cookieOpts, store, saveUninitialized)
+    } catch (err) {
+      try {
+        await save()
+      } catch {
+        // The handler's error is the one worth reporting; a store that is also
+        // down must not replace it.
+      }
+      throw err
     }
+    await save()
   }
 }
 
 /**
  * Persist session changes and write the appropriate `Set-Cookie` header.
- * Runs in `finally` so we still clean up after handler errors.
+ * Runs after handler errors too, so a login that then throws is not lost.
  */
 async function commit(
   ctx: IngeniumContext,
@@ -367,12 +409,16 @@ async function commit(
   store: SessionStore,
   saveUninitialized: boolean,
 ): Promise<void> {
+  const writeCookie = (value: string, maxAge: number): void => {
+    appendSetCookie(ctx, serializeCookie(cookieName, value, { ...cookieOpts, maxAge }))
+    preventSharedCaching(ctx)
+  }
+  const writeSessionCookie = (): void =>
+    writeCookie(`${session.id}.${signId(session.id, signingSecret)}`, maxAgeSeconds)
+
   if (session.destroyed) {
     // Clear cookie. Max-Age=0 is the cross-browser way to expire immediately.
-    appendSetCookie(
-      ctx,
-      serializeCookie(cookieName, '', { ...cookieOpts, maxAge: 0 }),
-    )
+    writeCookie('', 0)
     return
   }
 
@@ -382,36 +428,65 @@ async function commit(
   // would create one full-TTL store entry per request. Defaulting off means anon
   // sessions are persisted lazily on first write; set `saveUninitialized: true`
   // to restore stable-anon-id behavior (CSRF tokens, A/B buckets).
-  const shouldPersist = session.dirty || (session.isNew && saveUninitialized)
+  const isNew = session.storedId === null
+  const data = session.snapshot()
+  // Lost to a parallel logout and nothing of this request's own to save. Stay
+  // silent: the logout response has already settled what the cookie should be.
+  if (session.lost && Object.keys(data).length === 0) return
+  const shouldPersist = session.dirty || (isNew && saveUninitialized)
 
   if (shouldPersist) {
-    await store.set(session.id, session.snapshot(), maxAgeSeconds)
-    const signed = `${session.id}.${signId(session.id, signingSecret)}`
-    appendSetCookie(
-      ctx,
-      serializeCookie(cookieName, signed, { ...cookieOpts, maxAge: maxAgeSeconds }),
-    )
+    if (isNew) {
+      // Nobody else can know this id yet.
+      await store.set(session.id, data, maxAgeSeconds)
+    } else if (!(await replaceSession(store, session.id, data, maxAgeSeconds))) {
+      // Destroyed or regenerated by a parallel request while we were running.
+      // Drop our changes, and do NOT send a cookie: the other response may have
+      // just issued a fresh id under the same name, and ours could arrive last.
+      return
+    }
+    writeSessionCookie()
     return
   }
 
-  // Re-sign without re-persisting (e.g. secret rotation on a clean read).
-  if (session.needsResign && !session.isNew) {
-    const signed = `${session.id}.${signId(session.id, signingSecret)}`
-    appendSetCookie(
-      ctx,
-      serializeCookie(cookieName, signed, { ...cookieOpts, maxAge: maxAgeSeconds }),
-    )
-    if (rolling && store.touch) await store.touch(session.id, maxAgeSeconds)
-    return
+  // Unchanged. Still refresh the cookie after secret rotation, and the cookie
+  // plus the store TTL for rolling sessions.
+  if (isNew || !(rolling || session.needsResign)) return
+  if (rolling && store.touch) {
+    if ((await store.touch(session.id, maxAgeSeconds)) === false) return
   }
+  writeSessionCookie()
+}
 
-  // Rolling: refresh TTL + cookie even when nothing changed.
-  if (rolling && !session.isNew) {
-    if (store.touch) await store.touch(session.id, maxAgeSeconds)
-    const signed = `${session.id}.${signId(session.id, signingSecret)}`
-    appendSetCookie(
-      ctx,
-      serializeCookie(cookieName, signed, { ...cookieOpts, maxAge: maxAgeSeconds }),
-    )
+/** Overwrite an existing session; `false` when it has since been destroyed. */
+async function replaceSession(
+  store: SessionStore,
+  id: string,
+  data: Record<string, unknown>,
+  ttlSeconds: number,
+): Promise<boolean> {
+  if (store.replace) return store.replace(id, data, ttlSeconds)
+  if ((await store.get(id)) === null) return false
+  await store.set(id, data, ttlSeconds)
+  return true
+}
+
+/** Move a session to `newId`; `false` when `oldId` has since been destroyed. */
+async function renameSession(
+  store: SessionStore,
+  oldId: string,
+  newId: string,
+  data: Record<string, unknown>,
+  ttlSeconds: number,
+): Promise<boolean> {
+  if (store.rename) return store.rename(oldId, newId, data, ttlSeconds)
+  // Write the new id first, so that the check is the last thing before the old
+  // id goes. Nobody has seen the new id, so taking it back is safe.
+  await store.set(newId, data, ttlSeconds)
+  if (!(await replaceSession(store, oldId, data, ttlSeconds))) {
+    await store.destroy(newId)
+    return false
   }
+  await store.destroy(oldId)
+  return true
 }

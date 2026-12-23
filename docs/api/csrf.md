@@ -30,20 +30,31 @@ app.use(ingenium.csrf({ storage: 'session' }))
 
 Double-submit cookie pattern with HMAC signing.
 
-1. On a safe request (`GET`/`HEAD`/`OPTIONS`/`TRACE`), the middleware ensures a token cookie exists. If absent, it mints `randomBytes(18)` (base64url) + an HMAC-SHA-256 signature, joined as `<raw>.<sig>`, and writes it as `Set-Cookie: ingenium.csrf=...`.
-2. On an unsafe request (`POST`/`PUT`/`PATCH`/`DELETE`/...), it:
+1. On any request without a valid token cookie, the middleware issues one. It mints `randomBytes(18)` (base64url) + an HMAC-SHA-256 signature, joined as `<raw>.<sig>`, and writes it as `Set-Cookie: ingenium.csrf=...`.
+2. On an unsafe request (anything but `GET`, `HEAD`, `OPTIONS` and `TRACE`), it:
    - Reads the cookie value, verifies the HMAC signature against `secret` (or any value in the rotation array)
    - Reads the submitted token from the configured value reader (default: `X-CSRF-Token` header → `X-XSRF-Token` header → `?_csrf=` query param)
    - Compares the two with `crypto.timingSafeEqual`
    - Throws `IngeniumCsrfError` (HTTP 403, code `CSRF_FAILED`) on any mismatch
 
-`secret` is **required** in this mode. Without it the middleware throws at construction.
+`secret` is **required** in this mode. Without it, or with an empty string (usually an unset environment variable), the middleware throws at construction.
+
+A rejected request also gets a fresh cookie, so the client can read it and try again. Other responses that set the cookie are marked `Cache-Control: private`, so that a shared cache does not hand one visitor's token to another.
 
 ### `'session'`
 
 Synchronizer pattern. The token is stored on `ctx.session.csrfToken`. Requires `sessionMiddleware` to run before the CSRF middleware. The signature step is skipped — the session id already authenticates the binding.
 
 If `ctx.session` isn't present when validation runs, you get a clear `Error("csrfMiddleware: storage='session' requires sessionMiddleware to run first")` rather than a silent failure.
+
+A token is valid for the session id it was issued under, so `ctx.session.regenerate()` voids it. This stops a token that was planted before login from working afterwards. `ctx.state.csrfToken` and `ctx.csrfToken()` give the new token as soon as `regenerate()` has resolved. A page rendered later has it already; a single-page app has to receive it:
+
+```ts
+app.post('/login', async (ctx) => {
+  await ctx.session.regenerate()
+  return { csrfToken: ctx.state.csrfToken }
+})
+```
 
 ---
 
@@ -54,6 +65,8 @@ interface CsrfOptions {
   secret?: string | string[]              // required for 'cookie'; first signs, all verify
   storage?: 'cookie' | 'session'          // default 'cookie'
   cookie?: CsrfCookieOptions
+  sessionBinding?: (ctx) => string | undefined | Promise<string | undefined>
+  allowedOrigins?: readonly string[]      // default: Origin is not checked
   ignoreMethods?: readonly string[]       // default ['GET','HEAD','OPTIONS','TRACE']
   value?: (ctx) => string | undefined | Promise<string | undefined>
   skip?: (ctx) => boolean | Promise<boolean>
@@ -64,11 +77,28 @@ interface CsrfCookieOptions {
   path?: string             // default '/'
   domain?: string
   sameSite?: 'lax' | 'strict' | 'none'   // default 'lax'
-  secure?: boolean          // default false; set true behind TLS
+  secure?: boolean          // default true; set false for plain-HTTP development
   httpOnly?: boolean        // default false — must be readable by client JS
   maxAgeSeconds?: number    // default 7 days
 }
 ```
+
+### `sessionBinding`
+
+Without it, a token is only known to come from this server, so any token is valid for any user. Return something that identifies the session, and a token works for that session only:
+
+```ts
+app.use(ingenium.csrf({
+  secret: process.env.CSRF_SECRET!,
+  sessionBinding: (ctx) => ctx.state.userId as string | undefined,
+}))
+```
+
+If the binding changes during a request, as on login or logout, the response carries a new token cookie. Without a binding you get an `IngeniumCsrfUnboundTokenWarning` in development. The option has no effect with `storage: 'session'`.
+
+### `allowedOrigins`
+
+Checks the `Origin` header of unsafe requests as well. Requests from the same host pass, and so do the origins you list; others get a 403. Pass `[]` to allow the same host only. This protects you from pages on sibling subdomains, which can set cookies for your domain. Requests without an `Origin` header still need a valid token.
 
 `httpOnly: false` is the default and intentional. The double-submit pattern requires the client to copy the cookie value into a request header, so the cookie must be readable from JS. Setting `httpOnly: true` only makes sense if you also pass a custom `value` reader that pulls the token from somewhere else (e.g. a meta tag rendered server-side).
 
@@ -80,7 +110,7 @@ Inside a handler, the active token is exposed two ways:
 
 ```ts
 app.get('/form', (ctx) => {
-  const token = (ctx as IngeniumContext & { csrfToken: () => string }).csrfToken()
+  const token = (ctx as typeof ctx & { csrfToken: () => string }).csrfToken()
   // or: const token = ctx.state.csrfToken as string
   return `<form method="POST" action="/submit">
     <input type="hidden" name="_csrf" value="${token}">
@@ -88,6 +118,22 @@ app.get('/form', (ctx) => {
   </form>`
 })
 ```
+
+The default reader looks at the `X-CSRF-Token` and `X-XSRF-Token` headers and the `_csrf` query parameter, not at the body. For a plain form like this one, add a reader for the field:
+
+```ts
+app.use(ingenium.csrf({
+  secret: process.env.CSRF_SECRET!,
+  value: async (ctx) => {
+    const header = ctx.headers['x-csrf-token']
+    if (typeof header === 'string') return header
+    if (!ctx.headers['content-type']?.startsWith('application/x-www-form-urlencoded')) return undefined
+    return (await ctx.body.urlencoded())._csrf
+  },
+}))
+```
+
+The handler can still read the body afterwards.
 
 For typed access without the cast, augment `IngeniumContext` in your project:
 
@@ -132,7 +178,7 @@ app.use(ingenium.csrf({
   secret: process.env.CSRF_SECRET!,
   skip: (ctx) =>
     ctx.path.startsWith('/api/webhooks/') ||  // signed by sender, not a browser
-    ctx.headers['authorization']?.startsWith('Bearer '), // pure-API call with bearer auth
+    ctx.headers['authorization']?.startsWith('Bearer ') === true, // pure-API call with bearer auth
 }))
 ```
 

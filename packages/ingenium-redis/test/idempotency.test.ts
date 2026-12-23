@@ -38,6 +38,15 @@ describe('RedisIdempotencyStore', () => {
     expect((await store.get('k3'))?.body).toBeNull()
   })
 
+  it('keeps bookkeeping headers whose name starts with a colon', async () => {
+    // The middleware stores the request fingerprint this way. Losing it would
+    // let a key be reused with a different body.
+    const store = new RedisIdempotencyStore({ client: new FakeRedisClient() })
+    const headers = { ':fingerprint': 'abc:def', ':list': ['a', 'b'], 'x-a': '1' }
+    await store.set('k', { statusCode: 200, headers, body: 'x' }, 60_000)
+    expect((await store.get('k'))?.headers).toEqual(headers)
+  })
+
   it('expires entries when PX elapses', async () => {
     const client = new FakeRedisClient()
     const store = new RedisIdempotencyStore({ client })

@@ -18,9 +18,10 @@
  * call `_resetDefaultApp()` to drop it (this throws in production).
  */
 
-import { IngeniumApp, type IngeniumErrorHandler } from '../app.ts'
+import { IngeniumApp, type IngeniumErrorHandler, type RouteOptions } from '../app.ts'
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
 import { Router } from '../router/router.ts'
+import type { HttpMethod, VerbParams } from '../router/types.ts'
 import type { ListeningServer } from '../transport/types.ts'
 
 let _defaultApp: IngeniumApp | null = null
@@ -52,24 +53,60 @@ export function _resetDefaultApp(): void {
 
 // ───── HTTP verb shorthand ──────────────────────────────────────────────────
 //
-// Signatures mirror `IngeniumApp.get/post/...` exactly (`(path, handler)`),
-// so the typed-ctx story (e.g. `IngeniumHandler<{ id: string }>`) is preserved
-// for users who import these as drop-in replacements for `app.get(...)`.
+// Signatures mirror `IngeniumApp.get/post/...` exactly, leading options object
+// and inline middleware included. Forwarding only two arguments would register
+// `get('/x', requireAuth, handler)` with `requireAuth` as the handler.
 
-export function get(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().get(path, handler)
+type RestArgs<P extends string> = [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+
+function register(method: HttpMethod, path: string, args: unknown[]): IngeniumApp {
+  const app = defaultApp()
+  return (app.method as (m: HttpMethod, p: string, ...a: unknown[]) => IngeniumApp).call(
+    app,
+    method,
+    path,
+    ...args,
+  )
 }
 
-export function post(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().post(path, handler)
+export function get<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function get<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function get(path: string, ...args: unknown[]): IngeniumApp {
+  return register('GET', path, args)
 }
 
-export function put(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().put(path, handler)
+export function post<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function post<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function post(path: string, ...args: unknown[]): IngeniumApp {
+  return register('POST', path, args)
 }
 
-export function patch(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().patch(path, handler)
+export function put<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function put<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function put(path: string, ...args: unknown[]): IngeniumApp {
+  return register('PUT', path, args)
+}
+
+export function patch<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function patch<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function patch(path: string, ...args: unknown[]): IngeniumApp {
+  return register('PATCH', path, args)
 }
 
 /**
@@ -78,16 +115,34 @@ export function patch(path: string, handler: IngeniumHandler): IngeniumApp {
  * cannot be used as a top-level identifier. `index.ts` re-exports this as
  * `{ del as delete }` so the public name is `delete`.
  */
-export function del(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().delete(path, handler)
+export function del<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function del<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function del(path: string, ...args: unknown[]): IngeniumApp {
+  return register('DELETE', path, args)
 }
 
-export function head(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().head(path, handler)
+export function head<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function head<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function head(path: string, ...args: unknown[]): IngeniumApp {
+  return register('HEAD', path, args)
 }
 
-export function options(path: string, handler: IngeniumHandler): IngeniumApp {
-  return defaultApp().options(path, handler)
+export function options<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): IngeniumApp
+export function options<P extends string>(
+  path: P,
+  optsOrFirst: RouteOptions | IngeniumMiddleware,
+  ...rest: RestArgs<P>
+): IngeniumApp
+export function options(path: string, ...args: unknown[]): IngeniumApp {
+  return register('OPTIONS', path, args)
 }
 
 // ───── use / onError / listen ───────────────────────────────────────────────

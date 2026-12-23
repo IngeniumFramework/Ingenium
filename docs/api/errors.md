@@ -1,6 +1,6 @@
 # Errors
 
-Every framework-emitted error extends `IngeniumError`. The default error boundary serializes any `IngeniumError` as `{ error, code, fields? }` with the matching HTTP status. Anything else becomes a 500.
+Every framework-emitted error extends `IngeniumError`. The default error boundary serializes any `IngeniumError` as `{ error, code, fields? }` with the matching HTTP status. Anything else becomes a 500, without its message in production.
 
 ```ts
 import {
@@ -11,6 +11,11 @@ import {
   IngeniumPayloadTooLargeError,
   IngeniumValidationError,
   IngeniumBadRequestError,
+  IngeniumHeaderInjectionError,
+  IngeniumUnserializableError,
+  IngeniumTimeoutError,
+  IngeniumHaltError,
+  IngeniumCsrfError,
 } from 'ingenium'
 ```
 
@@ -72,7 +77,7 @@ class IngeniumPayloadTooLargeError extends IngeniumError {
 // statusCode 413, code 'PAYLOAD_TOO_LARGE'
 ```
 
-Thrown by `ctx.body.json/text/urlencoded/buffer/multipart` when the body exceeds `maxBytes`, or by `ctx.body.multipart` when a single file exceeds `maxFileSize`.
+Thrown by `ctx.body.json/text/urlencoded/buffer/multipart` when the body exceeds `maxBytes`, or by `ctx.body.multipart` when a single file exceeds `maxFileSize`, and by any way of reading the body when it exceeds `maxRequestBytes`. The response carries `Connection: close`.
 
 ### `IngeniumValidationError` — 422
 
@@ -95,7 +100,27 @@ class IngeniumBadRequestError extends IngeniumError {
 // statusCode 400, code 'BAD_REQUEST'
 ```
 
-Thrown for malformed input — invalid JSON, body already consumed, missing body, malformed multipart, missing `Content-Type` for multipart, etc.
+Thrown for malformed input — invalid JSON, body already consumed, missing body, malformed multipart, missing `Content-Type` for multipart, an upload that breaks off, etc.
+
+### Others
+
+| Class | Status and code | Thrown when |
+|---|---|---|
+| `IngeniumTimeoutError` | 503 `REQUEST_TIMEOUT` | A handler exceeds `requestTimeoutMs`. |
+| `IngeniumCsrfError` | 403 `CSRF_FAILED` | The CSRF check fails. |
+| `IngeniumHaltError` | any `HALT` | `ctx.halt(status, body?)`. The boundary sends `body` as it is. |
+| `IngeniumHeaderInjectionError` | 500 `HEADER_INJECTION` | A response header contains a line break. |
+| `IngeniumUnserializableError` | 500 `UNSERIALIZABLE_RESPONSE` | A JSON body cannot be serialized. The message is fixed; the reason is in `cause`. |
+
+Some errors are plain `IngeniumError`s that you can tell apart by `code`:
+
+| Code | Status | Source |
+|---|---|---|
+| `NOT_ACCEPTABLE` | 406 | `ctx.format()` without a match |
+| `IDEMPOTENCY_KEY_REUSED` | 422 | An `Idempotency-Key` sent again with a different request |
+| `COOKIE_SECRET_MISSING` | 500 | A signed cookie without `cookieSecrets` |
+| `INVALID_COOKIE` | 500 | A cookie name or attribute that cannot be written |
+| `CORS_CREDENTIALS_WILDCARD` | 500 | `credentials` combined with an origin of `*` |
 
 ## Default boundary
 
@@ -109,7 +134,9 @@ Thrown for malformed input — invalid JSON, body already consumed, missing body
 }
 ```
 
-For unknown errors (anything not extending `IngeniumError`), the boundary writes a 500 with `{ error: <message-or-fallback>, code: 'INTERNAL_ERROR' }`.
+For unknown errors (anything not extending `IngeniumError`), the boundary writes a 500 with code `INTERNAL_ERROR`. The message of the error is included in development only; with `NODE_ENV=production` it is `Internal Server Error`, because messages from drivers and libraries often contain hosts, paths or credentials. Log errors with `hooks.onError`.
+
+Before any of this is written, the response the failed handler had started is dropped: its status, its body, and the headers that described it, such as `Content-Type` and `ETag`, plus `Cache-Control` values that would let a cache keep the error. Cookies, CORS headers and `Vary` stay.
 
 `IngeniumMethodNotAllowedError` additionally sets `Allow: <comma-joined methods>`.
 
@@ -128,7 +155,9 @@ app.onError((err, ctx) => {
 })
 ```
 
-The handler runs before the default boundary. Return value is ignored — write the response by calling a `ctx` writer. Throwing (or re-throwing the original) hands the error back to the default boundary. If your custom handler throws a *new* error, that new error is what the default boundary sees.
+The handler runs before the default boundary. You can answer in two ways. Call a `ctx` writer, or return a value, which is sent like a handler's return value with the status of the error (500 if it has none). Returning nothing without touching the response leaves it to the default boundary. If you only set a status, the response is empty.
+
+Throwing (or re-throwing the original) hands the error back to the default boundary. If your custom handler throws a *new* error, that new error is what the default boundary sees.
 
 `hooks.onError` listeners are observation only — they fire BEFORE the boundary writes a response and cannot swallow or replace the error. For logging, use `hooks.onError`; for response control, use `app.onError`.
 
@@ -141,7 +170,7 @@ The framework emits `process.emitWarning` for common misuse patterns when `NODE_
 | `IngeniumDoubleWriteWarning` | A `ctx.json/text/html/send/redirect/stream` writer was called after the response was already written (`ctx._written === true`). The second call wins; use `return` after the first write to short-circuit. | No — fires on every double write so each occurrence is observable. |
 | `IngeniumTrustProxyWarning` | `ctx.ip` / `ctx.ips` / `ctx.protocol` / `ctx.hostname` was read with `trustProxy: false` while the request carries `X-Forwarded-For`. Hints to configure `trustProxy` if running behind a reverse proxy. | Yes — first occurrence only. |
 | `IngeniumResponseObjectWarning` | A handler returned a fetch-style global `Response` object. Ingenium handlers return plain values or call `ctx.json/...`. The Response is ignored and the request falls through to 204. | Yes — first occurrence only. |
-| `IngeniumLateWriteWarning` | A `requestTimeoutMs`-orphaned handler eventually wrote to a context that has since been recycled (see ADR 0004). The write is swallowed. | No — every late write is observable. |
+| `IngeniumLateWriteWarning` | A handler wrote to the response after `requestTimeoutMs` had ended its request (see ADR 0004). The write is dropped, `ctx.status()` and `ctx.set()` included. | Once per request. |
 
 These warnings are non-fatal; the request continues. They surface as warnings (not errors) so existing test runners and process listeners can catch them with `process.on('warning', ...)`.
 

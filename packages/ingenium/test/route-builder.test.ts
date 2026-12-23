@@ -67,7 +67,8 @@ describe('app.route(path) — chainable verb builder', () => {
     const res = await app.inject({ method: 'DELETE', url: '/u' })
     expect(res.status).toBe(405)
     const allow = res.headers.allow
-    expect(typeof allow === 'string' ? allow.split(', ').sort() : allow).toEqual(['GET', 'POST'])
+    // HEAD is listed because every GET route answers it.
+    expect(typeof allow === 'string' ? allow.split(', ').sort() : allow).toEqual(['GET', 'HEAD', 'POST'])
   })
 
   it('scope.route() prefix-joins paths like the bare verbs do', async () => {

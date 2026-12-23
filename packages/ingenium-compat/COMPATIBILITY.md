@@ -1,7 +1,7 @@
 # Express Middleware Compatibility
 
 `ingenium-compat` lets you wrap Express-style `(req, res, next)` middleware
-with `expressCompat()` and run it inside a Ingenium middleware chain.
+with `expressCompat()` and run it inside an Ingenium middleware chain.
 
 As of this release the shims are **real Node streams** — `req` extends
 `stream.Readable`, `res` extends `stream.Writable` (and is therefore a real
@@ -23,18 +23,19 @@ middleware that previously could not work now work end-to-end, verified in
 | `cors`                | Supported   | Simple requests + OPTIONS preflight both verified. |
 | `helmet`              | Supported   | All default headers (X-Content-Type-Options, X-Frame-Options, CSP, HSTS, etc.) land on the response. |
 | `cookie-parser`       | Supported   | `req.cookies` is mirrored back into `ctx.state.cookies` for downstream Ingenium middleware. |
-| `morgan`              | Supported   | End-of-request tokens (`:status`, `:res[…]`, `:response-time`) work — the `res` shim emits `finish`, so `on-finished` fires. |
+| `morgan`              | Supported   | End-of-request tokens (`:status`, `:res[…]`, `:response-time`) work — the `res` shim emits `finish`, so `on-finished` fires. A request that ends in an error is logged with status `-`, because the final status is decided later, by `onError`. |
 | `express-rate-limit`  | Supported   | `req.ip` is populated from the context, so no custom `keyGenerator` is needed. 429 + `RateLimit-*` headers verified. |
-| `compression`         | Supported   | Patches `res.write`/`res.end` to interpose a gzip stream. The wrapper detects the patch and replays the downstream response through `res`, so the body is actually gzipped and `Content-Encoding: gzip` is set. |
-| `body-parser`         | Supported   | Reads the real request stream (`req.on('data')`/`req.on('end')`). `req.body` is mirrored into `ctx.state.body`. (You can still prefer `await ctx.body.json()` — it's native and slightly cheaper.) |
+| `compression`         | Supported   | Patches `res.write`/`res.end` to interpose a gzip stream. The wrapper detects the patch and replays the downstream response through `res`, so the body is actually gzipped and `Content-Encoding: gzip` is set. Streams and server-sent events are passed on as they are written. |
+| `body-parser`         | Supported   | Reads the real request stream (`req.on('data')`/`req.on('end')`). `req.body` is mirrored into `ctx.state.body`. Malformed JSON is a 400 and a body over the limit a 413; the original error is in `err.cause`. (You can still prefer `await ctx.body.json()` — it's native and slightly cheaper.) |
 | `passport.initialize` | Supported   | Runs and propagates `req._passport` to `ctx.state`. |
 | `passport.authenticate` | Partial   | The response surface it needs (`res.redirect`, header/cookie writes) now exists. Strategies that also require a persisted session need a session store (`express-session` via compat, or Ingenium-native `sessionMiddleware`). Test your specific strategy. |
 | `express-session`     | Supported   | Writes `Set-Cookie` via `on-headers` and saves on `res.end`; both fire through the real Writable shim. Verified that `connect.sid` is set. |
 | `multer`              | Supported   | `req.pipe(busboy)` works against the real Readable. `req.file`/`req.files` are mirrored into `ctx.state`. (Native alternative: `await ctx.body.multipart()`.) |
+| `serve-static`        | Supported   | Files are streamed. (Native alternative: `ingenium.static()`.) |
 
 ## How it works
 
-`expressCompat(mw)` returns a Ingenium middleware that, per request:
+`expressCompat(mw)` returns an Ingenium middleware that, per request:
 
 1. Builds an `IngeniumReqShim` (a `Readable`) and an `IngeniumResShim`
    (a `Writable`) over the `IngeniumContext`.
@@ -59,6 +60,17 @@ middleware that previously could not work now work end-to-end, verified in
    `req._passport`, …) back into `ctx.state` before the downstream chain reads
    them.
 
+## Limits
+
+- **Endless responses.** A response that the middleware writes itself is collected and
+  sent when it ends, or streamed from 1 MiB on. An Express middleware that sends its
+  own small, never-ending event stream does not work. Use `ingenium.sse()`.
+- **`res.flushHeaders()`** does not exist.
+- **After the request.** Once a request has ended, its `req` and `res` are
+  disconnected, and what the middleware or the handler does with them is dropped.
+- **State keys** that share a name with something on the request, such as `ip`,
+  `headers` or `query`, are not copied onto `req`.
+
 ## Performance
 
 The compat cost is **opt-in and localized** — it is paid only on requests that
@@ -78,8 +90,9 @@ fresh:
 - Body parsing → `await ctx.body.json()` / `ctx.body.urlencoded()` /
   `ctx.body.text()` / `ctx.body.buffer()` / `ctx.body.multipart()`
 - Sessions → `sessionMiddleware` from `ingenium`
-- CORS / CSRF / rate limiting / API keys / JWT → the native middleware exported
-  from `ingenium`
+- CORS / CSRF / rate limiting / static files → the native middleware exported from
+  `ingenium`
+- API keys / JWT → [`ingenium-auth`](https://www.npmjs.com/package/ingenium-auth)
 
 ## Running the suite
 

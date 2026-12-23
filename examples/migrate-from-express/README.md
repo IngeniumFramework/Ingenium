@@ -4,11 +4,11 @@ Side-by-side comparison of the same tiny app written in Express and in Ingenium.
 
 ## Run
 
-From this directory:
+Run `npm install` once at the repo root, then from this directory:
 
 ```
 npm run express       # http://localhost:3001
-npm run ingenium   # http://localhost:3002
+npm run ingenium      # http://localhost:3002
 ```
 
 Each server exposes the same routes:
@@ -17,13 +17,15 @@ Each server exposes the same routes:
 - `POST /users` — 201 with the new user, 400 if `id` or `name` aren't strings
 - `GET  /api/health` — 200 with `{ ok: true }` (mounted via a sub-router)
 
+Invalid JSON is a 400 in both. Unmatched routes are a 404 in both: Express answers with an HTML page, Ingenium with `{ error, code }`.
+
 ## Diffs to look for
 
-1. **Imports** — `express` -> `ingenium`. `Router` is named the same.
-2. **Handler signature** — `(req, res, next)` collapses into a single `ctx`. `req.params` -> `ctx.params`, `req.body` -> `await ctx.body.json()`, `res.json(x)` -> `ctx.json(x)` or just `return x`.
-3. **Body parsing** — `express.json()` is up-front and required; `ingenium.json()` is accepted for compatibility but body parsing is actually lazy (`ctx.body.json()` inside the handler).
-4. **Error handling** — Express's 4-arg middleware becomes `app.onError(handler)`.
-5. **Logger middleware** — Express needs a `res.on('finish')` hook to time the response. Ingenium just `await next()` and the timer naturally wraps the request.
+1. **Imports**: `express` -> `ingenium`. `express.Router()` -> `ingenium.Router()`.
+2. **Handler signature**: `(req, res, next)` collapses into a single `ctx`. `req.params` -> `ctx.params`, `req.body` -> `await ctx.body.json()`, `res.json(x)` -> `ctx.json(x)` or just `return x`.
+3. **Body parsing**: `express.json()` is up-front and required; `ingenium.json()` is accepted for compatibility but body parsing is actually lazy (`ctx.body.json()` inside the handler).
+4. **Error handling**: Express's 4-arg middleware becomes `app.onError(handler)`. Framework errors (404, invalid JSON) reach it with their status attached; rethrow them to use the built-in responses.
+5. **Logger middleware**: Express needs a `res.on('finish')` hook to time the response. Ingenium just `await next()` and the timer naturally wraps the request.
 
 ## The one intentional breaking change
 

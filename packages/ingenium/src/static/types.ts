@@ -3,6 +3,16 @@
  */
 export interface StaticOptions {
   /**
+   * URL prefix to remove before looking up a file, e.g. `'/assets'` to serve
+   * `./public/app.css` at `/assets/app.css`. Requests outside it call `next()`.
+   *
+   * WHY it is needed: unlike Express, `app.use('/assets', mw)` does not rewrite
+   * the path the middleware sees, so without this the file is looked up at
+   * `./public/assets/app.css`.
+   */
+  prefix?: string
+
+  /**
    * The file to serve when a directory is requested. Set to `false` to
    * disable directory-index resolution. Default: `'index.html'`.
    */
@@ -10,7 +20,7 @@ export interface StaticOptions {
 
   /**
    * `Cache-Control: max-age=<seconds>` to set on served files, in
-   * MILLISECONDS (Express convention). Default: `0` (no caching).
+   * MILLISECONDS (Express convention). Must be finite. Default: `0` (no caching).
    */
   maxAge?: number
 

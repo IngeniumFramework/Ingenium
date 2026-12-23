@@ -16,7 +16,7 @@ describe('ctx.json — strict serialization safety', () => {
     }
   })
 
-  it('circular reference throws IngeniumUnserializableError mentioning "circular"', () => {
+  it('circular reference throws IngeniumUnserializableError with the detail in cause', () => {
     const ctx = new IngeniumContext()
     type Node = { self: Node | null }
     const a: Node = { self: null }
@@ -29,12 +29,13 @@ describe('ctx.json — strict serialization safety', () => {
       caught = e
     }
     expect(caught).toBeInstanceOf(IngeniumUnserializableError)
-    expect((caught as Error).message).toMatch(/circular/i)
+    expect((caught as Error).message).toBe('Response body could not be serialized')
+    expect(String((caught as Error).cause)).toMatch(/circular/i)
     expect((caught as IngeniumUnserializableError).statusCode).toBe(500)
     expect((caught as IngeniumUnserializableError).code).toBe('UNSERIALIZABLE_RESPONSE')
   })
 
-  it('BigInt throws IngeniumUnserializableError mentioning "BigInt"', () => {
+  it('BigInt throws IngeniumUnserializableError with the detail in cause', () => {
     const ctx = new IngeniumContext()
     let caught: unknown
     try {
@@ -43,7 +44,8 @@ describe('ctx.json — strict serialization safety', () => {
       caught = e
     }
     expect(caught).toBeInstanceOf(IngeniumUnserializableError)
-    expect((caught as Error).message).toMatch(/BigInt/i)
+    expect((caught as Error).message).toBe('Response body could not be serialized')
+    expect(String((caught as Error).cause)).toMatch(/BigInt/i)
   })
 
   it('does not partially mutate ctx state when stringify fails (status not bumped before throw)', () => {

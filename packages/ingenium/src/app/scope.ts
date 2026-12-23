@@ -13,8 +13,8 @@
  *   a new `ScopedApp` with `parent.prefix + sub`.
  * - `scope.use(mw)` becomes `app.use(absolutePrefix, mw)` — the existing
  *   `Router.use(prefix, mw)` plumbing produces a `use-prefix` registration,
- *   and `flattenRouter` emits a `scopedMiddleware` entry that `app.compose()`
- *   intersects against route paths via `pathStartsWith`.
+ *   and `flattenRouter` emits a middleware entry that `app.compose()` matches
+ *   against routes and requests (see `router/scope-match.ts`).
  * - `scope.get(path, handler)` becomes `app.method('GET', absolutePrefix + path, handler)`.
  * - `scope.register(plugin, opts)` invokes the plugin with `this` as the
  *   target. Any `target.use(...)` inside the plugin body is therefore
@@ -43,7 +43,7 @@
 import type { IngeniumApp } from '../app.ts'
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
 import { RouteBuilder, type Router } from '../router/router.ts'
-import type { HttpMethod } from '../router/types.ts'
+import type { HttpMethod, ScopedParams } from '../router/types.ts'
 import type {
   EagerDecorator,
   Hooks,
@@ -72,6 +72,10 @@ export interface ScopeHost {
   readonly hooks: Hooks
   /** @internal Marks the app's compose-cache dirty. */
   _markDirty(): void
+  /** @internal Makes composition wait for (and fail with) an async registrar. */
+  _trackScope(ret: unknown): void
+  /** @internal Runs a plugin; composition waits for it like for a registrar. */
+  _runPlugin<T>(target: T, run: () => unknown): Promise<T>
 }
 
 /**
@@ -182,7 +186,8 @@ export class ScopedApp implements PluginTarget {
       const joined = this._prefix + normalizePrefix(arg1)
       // If both prefix and subPrefix were empty, fall through to global.
       if (joined === '') {
-        this._app.use(arg2 as IngeniumMiddleware)
+        // '/' keeps the two-argument form, the only one that accepts a Router.
+        this._app.use('/', arg2 as IngeniumMiddleware | Router)
       } else {
         this._app.use(joined, arg2 as IngeniumMiddleware | Router)
       }
@@ -200,53 +205,74 @@ export class ScopedApp implements PluginTarget {
 
   // ───── Verbs ───────────────────────────────────────────────────────────
 
-  get(path: string, handler: IngeniumHandler): this
-  get(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  get<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  get<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   get(path: string, ...args: unknown[]): this {
     return this.method('GET', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  post(path: string, handler: IngeniumHandler): this
-  post(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  post<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  post<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   post(path: string, ...args: unknown[]): this {
     return this.method('POST', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  put(path: string, handler: IngeniumHandler): this
-  put(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  put<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  put<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   put(path: string, ...args: unknown[]): this {
     return this.method('PUT', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  patch(path: string, handler: IngeniumHandler): this
-  patch(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  patch<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  patch<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   patch(path: string, ...args: unknown[]): this {
     return this.method('PATCH', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  delete(path: string, handler: IngeniumHandler): this
-  delete(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  delete<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  delete<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   delete(path: string, ...args: unknown[]): this {
     return this.method('DELETE', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  head(path: string, handler: IngeniumHandler): this
-  head(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  head<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  head<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   head(path: string, ...args: unknown[]): this {
     return this.method('HEAD', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  options(path: string, handler: IngeniumHandler): this
-  options(path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
+  options<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  options<P extends string>(
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
   options(path: string, ...args: unknown[]): this {
     return this.method('OPTIONS', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
 
-  method(method: HttpMethod, path: string, handler: IngeniumHandler): this
-  method(
+  method<P extends string>(method: HttpMethod, path: P, handler: IngeniumHandler<ScopedParams<P>>): this
+  method<P extends string>(
     method: HttpMethod,
-    path: string,
-    ...args: [...IngeniumMiddleware[], IngeniumHandler]
+    path: P,
+    ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
   method(method: HttpMethod, path: string, ...args: unknown[]): this {
     const absolute = joinScopePath(this._prefix, path)
@@ -307,41 +333,29 @@ export class ScopedApp implements PluginTarget {
   /**
    * Register a plugin against THIS scope. The plugin receives the `ScopedApp`
    * as its `target`, so any `target.use(...)` inside the plugin body is
-   * automatically prefix-scoped.
+   * automatically prefix-scoped. As with `IngeniumApp.register`, the app does
+   * not serve before an async plugin is done, even if the result is ignored.
    */
   register<O>(plugin: IngeniumPlugin<O>, opts: O): Promise<this>
   register(plugin: IngeniumPlugin<void>): Promise<this>
-  async register<O>(plugin: IngeniumPlugin<O>, opts?: O): Promise<this> {
-    await plugin(this, opts as O)
-    this._app._markDirty()
-    return this
+  register<O>(plugin: IngeniumPlugin<O>, opts?: O): Promise<this> {
+    return this._app._runPlugin(this, () => plugin(this, opts as O))
   }
 
   // ───── Nested scope ────────────────────────────────────────────────────
 
   /**
    * Open a nested scope. `subPrefix` is relative to this scope's prefix.
-   * The registrar may be async; the call returns a Promise that resolves
-   * once the registrar finishes if it returned one, otherwise resolves
-   * synchronously to `this`. We type-erase to `this` to match the
-   * `PluginTarget` interface, which can't express the sync-or-async return
-   * without polluting every caller.
+   * An async registrar behaves as in `IngeniumApp.scope`: composition waits
+   * for it and fails if it rejected.
    */
   scope(
     subPrefix: string,
     registrar: (scope: PluginTarget) => void,
   ): this {
     const child = new ScopedApp(this._app, this._prefix + normalizePrefix(subPrefix))
-    const ret: unknown = registrar(child)
-    if (ret && typeof (ret as Promise<void>).then === 'function') {
-      // Best-effort: surface async failures via the returned promise. We can't
-      // wait synchronously, so we annotate the chain to mark dirty after the
-      // registrar settles. Tests should `await app.scope(..., async (s) => {})`
-      // by chaining via the parent app or by awaiting the registrar themselves.
-      ;(ret as Promise<void>).then(() => this._app._markDirty())
-    } else {
-      this._app._markDirty()
-    }
+    this._app._trackScope(registrar(child))
+    this._app._markDirty()
     return this
   }
 

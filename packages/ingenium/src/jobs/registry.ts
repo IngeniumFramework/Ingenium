@@ -79,4 +79,13 @@ export class QueueRegistry {
     })
     return { clean, timedOut }
   }
+
+  /**
+   * Undo {@link drainAll}: every queue accepts and pulls jobs again. The app
+   * calls this when it listens again after a `close()`. Queues a user paused
+   * stay paused; queues that were never drained are untouched.
+   */
+  reopenAll(): void {
+    for (const q of this.queues.values()) q.reopen()
+  }
 }

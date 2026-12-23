@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { IngeniumContext } from '../src/context/context.ts'
@@ -29,12 +30,24 @@ beforeAll(() => {
   writeFileSync(path.join(ROOT, '.env'), 'SECRET=2')
 })
 
-afterAll(() => {
-  rmSync(path.dirname(ROOT), { recursive: true, force: true })
+const contexts: IngeniumContext[] = []
+
+afterAll(async () => {
+  // Nobody reads the bodies here, and Windows does not delete open files.
+  await Promise.all(
+    contexts.map(({ _body: body }) => {
+      if (body.kind !== 'stream' || body.data.closed) return
+      const closed = once(body.data, 'close')
+      body.data.destroy()
+      return closed
+    }),
+  )
+  rmSync(path.dirname(ROOT), { recursive: true, force: true, maxRetries: 5 })
 })
 
 function makeCtx(p: string): IngeniumContext {
   const ctx = new IngeniumContext()
+  contexts.push(ctx)
   ctx.method = 'GET'
   ctx.path = p
   ctx.url = p

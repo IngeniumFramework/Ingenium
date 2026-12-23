@@ -2,21 +2,26 @@
  * `formatResponse(ctx, handlers)` — Express's `res.format` for Ingenium.
  *
  * Picks the best handler key against the request `Accept` header, runs it,
- * sets `Content-Type` to the matched key, and writes the result as the
- * response body. If no handler matches and no `default` key is provided,
+ * sets `Content-Type` to the matched key (shorthand such as `json` is expanded
+ * to the full type), and writes the result as the response body. `Vary: Accept`
+ * is always added: the URL has several representations, and a cache that does
+ * not know would serve one client's JSON as another's HTML. If no handler matches and no `default` key is provided,
  * throws a `IngeniumError(406, 'NOT_ACCEPTABLE')`.
  *
  * Handlers may be sync or async — `formatResponse` always awaits.
  */
 
 import { Buffer } from 'node:buffer'
-import { selectBest } from './accept.ts'
+import { expandShorthand, selectBest } from './accept.ts'
+import { appendVary } from '../util/response-headers.ts'
 import type { NegotiableCtx } from './negotiate.ts'
 import { IngeniumError } from '../errors.ts'
 
 /** Minimal context shape required by `formatResponse` — narrower than full `IngeniumContext`. */
 export interface FormattableCtx extends NegotiableCtx {
   set(name: string, value: string | string[]): unknown
+  /** Optional so stubs stay small; without it an existing `Vary` is replaced. */
+  getHeader?(name: string): string | string[] | undefined
   json(body: unknown, status?: number): void
   send(body: Buffer | string, status?: number): void
 }
@@ -43,7 +48,12 @@ export async function formatResponse(
     return Array.isArray(v) ? v.join(',') : v
   })()
 
-  let chosenKey: string | false = selectBest(acceptHeader, keys)
+  appendVary(
+    { getHeader: (name) => ctx.getHeader?.(name), set: (name, value) => ctx.set(name, value) },
+    'Accept',
+  )
+
+  const chosenKey = selectBest(acceptHeader, keys)
 
   // No explicit match — fall back to `default`, else 406.
   if (chosenKey === false) {
@@ -65,7 +75,18 @@ export async function formatResponse(
     throw new IngeniumError(406, 'NOT_ACCEPTABLE', 'Internal: matched handler missing')
   }
   const result = await handler()
-  writeResult(ctx, result, chosenKey)
+  writeResult(ctx, result, contentTypeFor(chosenKey))
+}
+
+/**
+ * A full type is the caller's exact wording and is sent as is. Shorthand gets
+ * the same `charset` that `ctx.json` and `ctx.html` would have added.
+ */
+function contentTypeFor(key: string): string {
+  if (key.includes('/')) return key
+  const type = expandShorthand(key)
+  const textual = type.startsWith('text/') || type === 'application/json' || type === 'application/xml'
+  return textual ? `${type}; charset=utf-8` : type
 }
 
 function writeResult(ctx: FormattableCtx, result: unknown, contentType: string | undefined): void {

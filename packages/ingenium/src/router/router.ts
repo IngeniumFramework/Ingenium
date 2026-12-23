@@ -1,4 +1,5 @@
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
+import { assertUsablePrefix } from './scope-match.ts'
 import type { ExtractParams, HttpMethod } from './types.ts'
 
 /** A journal entry — replayed against the trie when the app composes. */
@@ -37,6 +38,17 @@ export type RouteArgs<P = Record<string, string>> =
  */
 export class Router {
   /** @internal */ readonly journal: Registration[] = []
+  /** @internal Called after every registration, here or in a nested router. */
+  private readonly _listeners: Set<() => void> = new Set()
+
+  /** @internal Subscribe to registrations; how a mounted router marks its app dirty. */
+  _onChange(listener: () => void): void {
+    this._listeners.add(listener)
+  }
+
+  private _changed(): void {
+    for (const listener of this._listeners) listener()
+  }
 
   /** Add middleware that runs for every request below this router. */
   use(mw: IngeniumMiddleware): this
@@ -45,8 +57,10 @@ export class Router {
   use(arg1: string | IngeniumMiddleware, arg2?: IngeniumMiddleware | Router): this {
     if (typeof arg1 === 'string') {
       const prefix = normalizePrefix(arg1)
+      assertUsablePrefix(prefix)
       if (arg2 instanceof Router) {
         this.journal.push({ kind: 'use-router', prefix, router: arg2 })
+        arg2._onChange(() => this._changed())
       } else if (typeof arg2 === 'function') {
         this.journal.push({ kind: 'use-prefix', prefix, mw: arg2 })
       } else {
@@ -57,6 +71,7 @@ export class Router {
     } else {
       throw new TypeError(`Router.use(): first argument must be a path string or middleware function`)
     }
+    this._changed()
     return this
   }
 
@@ -155,9 +170,22 @@ export class Router {
     }
     if (inline.length > 0) entry.inlineMiddleware = inline
     this.journal.push(entry)
+    this._changed()
     return this
   }
 }
+
+/**
+ * What the package exports as `Router`: the class, also callable without
+ * `new`, because `const api = Router()` is what Express code does and a class
+ * throws on it. A proxy rather than a wrapper function so that `new`,
+ * `extends` and `instanceof` keep working on the very same class.
+ */
+export const CallableRouter: typeof Router & (() => Router) = new Proxy(Router, {
+  apply: (target) => new target(),
+}) as typeof Router & (() => Router)
+/** Lets the exported name be used as a type as well: `(r: Router) => void`. */
+export type CallableRouter = Router
 
 /**
  * Per-path chainable builder returned by `app.route(path)` and
@@ -229,15 +257,21 @@ function normalizePath(p: string): string {
  * applying the given prefix and inheriting any router-scoped middleware.
  *
  * Returns:
- *   - global middleware to apply to ALL routes inside the prefix
- *   - prefix-scoped middleware (with its own sub-prefix relative to root)
+ *   - middleware with its absolute scope prefix, in registration order
  *   - routes with their final composed paths
  *
  * Used by the App at compose time.
  */
 export interface FlatRegistrations {
-  globalMiddleware: IngeniumMiddleware[]              // unscoped (matches every request)
-  scopedMiddleware: { prefix: string; mw: IngeniumMiddleware }[]
+  /**
+   * All middleware in REGISTRATION order; `prefix: ''` matches every request.
+   *
+   * One list rather than separate global and scoped ones: those ran every
+   * global middleware first, so in `app.use('/admin', auth)` followed by
+   * `app.use(ingenium.static('./public'))` the file was served before `auth`
+   * was asked.
+   */
+  middleware: { prefix: string; mw: IngeniumMiddleware }[]
   routes: {
     method: HttpMethod
     path: string
@@ -248,7 +282,7 @@ export interface FlatRegistrations {
 }
 
 export function flattenRouter(router: Router, prefix: string = ''): FlatRegistrations {
-  const out: FlatRegistrations = { globalMiddleware: [], scopedMiddleware: [], routes: [] }
+  const out: FlatRegistrations = { middleware: [], routes: [] }
   flattenInto(router, prefix, out)
   return out
 }
@@ -258,11 +292,10 @@ function flattenInto(router: Router, prefix: string, out: FlatRegistrations): vo
     switch (entry.kind) {
       case 'use-global':
         // A "global" registration inside a mounted router is actually scoped to the mount prefix.
-        if (prefix === '') out.globalMiddleware.push(entry.mw)
-        else out.scopedMiddleware.push({ prefix, mw: entry.mw })
+        out.middleware.push({ prefix, mw: entry.mw })
         break
       case 'use-prefix':
-        out.scopedMiddleware.push({ prefix: prefix + entry.prefix, mw: entry.mw })
+        out.middleware.push({ prefix: prefix + entry.prefix, mw: entry.mw })
         break
       case 'use-router':
         flattenInto(entry.router, prefix + entry.prefix, out)

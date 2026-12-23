@@ -12,8 +12,17 @@ import type {
   JwtTokenReader,
   JwtVerified,
 } from './types.ts'
-import { verifyJwt, type KidTaggedKey, type VerifyKeyMaterial } from './verify.ts'
-import { fetchJwks } from './jwks.ts'
+import {
+  MAX_TOKEN_LENGTH,
+  assertDuration,
+  assertExpectedClaim,
+  isSymmetricKey,
+  symmetricKeyLength,
+  verifyJwt,
+  type KidTaggedKey,
+  type VerifyKeyMaterial,
+} from './verify.ts'
+import { declaredAlgOf, getJwks, getJwksForKid, isInsecureLocalUrl } from './jwks.ts'
 
 const DEFAULT_ALGORITHMS: readonly JwtAlgorithm[] = ['HS256']
 // When the caller wires up JWKS (always asymmetric) but doesn't pin an
@@ -21,6 +30,8 @@ const DEFAULT_ALGORITHMS: readonly JwtAlgorithm[] = ['HS256']
 // the most common asymmetric default instead.
 const DEFAULT_ASYMMETRIC_ALGORITHMS: readonly JwtAlgorithm[] = ['RS256']
 const DEFAULT_JWKS_TTL_MS = 10 * 60 * 1000
+/** RFC 7518 section 3.2: an HMAC key should be at least as long as the hash output. */
+const MIN_HMAC_SECRET_BYTES = 32
 const SUPPORTED: ReadonlySet<JwtAlgorithm> = new Set([
   'HS256', 'HS384', 'HS512',
   'RS256', 'RS384', 'RS512',
@@ -73,16 +84,17 @@ const defaultGetToken: JwtTokenReader = (ctx) => {
  * ```ts
  * declare module 'ingenium' {
  *   interface IngeniumContext {
- *     jwt?: import('ingenium').JwtVerified<{ sub: string; roles: string[] }>
+ *     jwt?: import('ingenium-auth').JwtVerified<{ sub: string; roles: string[] }>
  *   }
  * }
  *
  * import { ingenium } from 'ingenium'
+ * import { jwtMiddleware } from 'ingenium-auth'
  * const app = ingenium()
  * // HMAC
- * app.use(ingenium.jwt({ secret: process.env.JWT_SECRET! }))
+ * app.use(jwtMiddleware({ secret: process.env.JWT_SECRET! }))
  * // RSA via JWKS (Auth0, Okta, Cognito, Clerk, Supabase, ...)
- * app.use(ingenium.jwt({
+ * app.use(jwtMiddleware({
  *   secret: [],
  *   algorithms: ['RS256'],
  *   jwksUrl: 'https://example.auth0.com/.well-known/jwks.json',
@@ -123,6 +135,9 @@ export function jwtMiddleware<T = Record<string, unknown>>(
       throw new Error('jwtMiddleware: `secret` (or `jwksUrl`) is required')
     }
   }
+  if (Array.isArray(opts.secret) && opts.secret.length === 0 && !hasJwks) {
+    throw new Error('jwtMiddleware: `secret` must not be an empty list unless `jwksUrl` is set')
+  }
 
   // Algorithm defaulting is family-aware. The historical `HS256` default is
   // only safe for symmetric (string-secret) setups; when the caller leans on
@@ -149,10 +164,31 @@ export function jwtMiddleware<T = Record<string, unknown>>(
   const requireExp = opts.requireExp ?? true
   const jwksCacheMs = opts.jwksCacheMs ?? DEFAULT_JWKS_TTL_MS
   const jwksUrl = hasJwks ? opts.jwksUrl! : null
+  // Strictly `true`: the string 'false' from an environment variable must not
+  // switch this on.
+  const allowLocalJwks = opts.allowInsecureLocalJwks === true
+  if (jwksUrl !== null && !allowLocalJwks && process.env.NODE_ENV === 'production' && isInsecureLocalUrl(jwksUrl)) {
+    // Not an error: the URL may belong to one tenant of many. Without a hint,
+    // the operator of a sidecar sees nothing but 401s.
+    warn(
+      'jwtMiddleware: a plain http `jwksUrl` on localhost is refused in production, so its tokens ' +
+        'will be rejected. Set `allowInsecureLocalJwks: true` if this is a sidecar you run.',
+      'IngeniumJwksLocalWarning',
+    )
+  }
   const getToken = opts.getToken ?? defaultGetToken
   const logger = opts.logger ?? ((event) => {
-    process.emitWarning(`jwt verification failed: ${event.reason}`, 'IngeniumJwtWarning')
+    warn(`jwt verification failed: ${event.reason}`, 'IngeniumJwtWarning')
   })
+  // Checked here as well as in verifyJwt so a bad value fails at boot rather
+  // than on the first request.
+  assertDuration('jwtMiddleware: `clockSkewSeconds`', clockSkewSeconds)
+  assertDuration('jwtMiddleware: `jwksCacheMs`', jwksCacheMs)
+  if (opts.maxAgeSeconds !== undefined) {
+    assertDuration('jwtMiddleware: `maxAgeSeconds`', opts.maxAgeSeconds)
+  }
+  assertExpectedClaim('jwtMiddleware', opts, 'audience')
+  assertExpectedClaim('jwtMiddleware', opts, 'issuer')
 
   const staticKeys = opts.secret != null && typeof opts.secret !== 'function'
     ? normaliseStaticKeys(opts.secret as JwtKey | JwtKey[])
@@ -171,7 +207,7 @@ export function jwtMiddleware<T = Record<string, unknown>>(
   // never runs HMAC against an asymmetric key.)
   if (algorithms.some(isHmacAlg)) {
     for (const k of staticKeys) {
-      if (staticKeyIsAsymmetric(k)) {
+      if (!isSymmetricKey(rawKeyOf(k))) {
         throw new IngeniumJwtKeyAlgMismatchError(
           'jwtMiddleware: an HMAC algorithm (HS256/384/512) was paired with an ' +
             'asymmetric key (PEM or public/private KeyObject). This enables an ' +
@@ -180,10 +216,11 @@ export function jwtMiddleware<T = Record<string, unknown>>(
         )
       }
     }
+    if (staticKeys.some((k) => symmetricKeyLength(rawKeyOf(k)) < MIN_HMAC_SECRET_BYTES)) warnWeakSecret()
   }
 
   return async (ctx, next) => {
-    const token = await getToken(ctx)
+    const token: unknown = await getToken(ctx)
     if (!token) {
       if (required) {
         // Missing token IS allowed to leak (no secret material involved).
@@ -193,9 +230,31 @@ export function jwtMiddleware<T = Record<string, unknown>>(
       return
     }
 
-    // Peek the header so resolvers / JWKS can route by `kid`. Malformed
-    // tokens still reach the verifier so they get the canonical error.
+    // A custom reader may hand back whatever the client put in a JSON body.
+    if (typeof token !== 'string') {
+      logger({ reason: 'malformed' })
+      throw new IngeniumUnauthorizedError('Invalid token')
+    }
+
+    // Build VerifyOptions without spreading undefined keys (exactOptionalPropertyTypes).
+    const verifyOpts: Parameters<typeof verifyJwt>[2] = { algorithms, clockSkewSeconds, requireExp }
+    if (opts.audience !== undefined) verifyOpts.audience = opts.audience
+    if (opts.issuer !== undefined) verifyOpts.issuer = opts.issuer
+    if (opts.maxAgeSeconds !== undefined) verifyOpts.maxAgeSeconds = opts.maxAgeSeconds
+
+    // Peek the header so resolvers / JWKS can route by `kid`. A token that no
+    // key could make valid goes straight to the verifier for its canonical
+    // error: junk must not cost a resolver call or an IdP request.
     const peeked = peekHeader(token)
+    if (
+      !peeked ||
+      !algorithms.includes(peeked.alg as JwtAlgorithm) ||
+      (peeked.kid !== undefined && typeof peeked.kid !== 'string')
+    ) {
+      const rejected = verifyJwt<T>(token, [], verifyOpts)
+      logger({ reason: 'error' in rejected ? rejected.error : 'malformed' })
+      throw new IngeniumUnauthorizedError('Invalid token')
+    }
 
     // Build the candidate key list for this request.
     let keys: (VerifyKeyMaterial | KidTaggedKey)[]
@@ -206,6 +265,7 @@ export function jwtMiddleware<T = Record<string, unknown>>(
         keyResolver,
         jwksUrl,
         jwksCacheMs,
+        allowLocalJwks,
       })
     } catch (err) {
       if (err instanceof IngeniumUnauthorizedError) throw err
@@ -219,11 +279,6 @@ export function jwtMiddleware<T = Record<string, unknown>>(
       throw new IngeniumUnauthorizedError('Invalid token')
     }
 
-    // Build VerifyOptions without spreading undefined keys (exactOptionalPropertyTypes).
-    const verifyOpts: Parameters<typeof verifyJwt>[2] = { algorithms, clockSkewSeconds, requireExp }
-    if (opts.audience !== undefined) verifyOpts.audience = opts.audience
-    if (opts.issuer !== undefined) verifyOpts.issuer = opts.issuer
-    if (opts.maxAgeSeconds !== undefined) verifyOpts.maxAgeSeconds = opts.maxAgeSeconds
     const result = verifyJwt<T>(token, keys, verifyOpts)
 
     if ('error' in result) {
@@ -257,47 +312,63 @@ function normaliseStaticKeys(secret: JwtKey | JwtKey[]): (VerifyKeyMaterial | Ki
 }
 
 function coerceJwtKey(k: JwtKey): VerifyKeyMaterial | KidTaggedKey {
-  if (typeof k === 'string') {
-    if (k.length === 0) {
-      throw new Error('jwtMiddleware: secret string must not be empty')
-    }
+  if (typeof k === 'string' || Buffer.isBuffer(k) || isKeyObject(k)) {
+    assertNotEmpty(k)
     return k
   }
-  if (Buffer.isBuffer(k)) return k
-  if (isKeyObject(k)) return k
   if (typeof k === 'object' && k !== null && 'kid' in k && 'key' in k) {
     if (typeof k.kid !== 'string' || k.kid.length === 0) {
       throw new Error('jwtMiddleware: keyed entry requires a non-empty `kid`')
     }
     const key = k.key
-    if (typeof key === 'string') {
-      if (key.length === 0) throw new Error('jwtMiddleware: keyed entry `key` must not be empty')
+    if (typeof key === 'string' || Buffer.isBuffer(key) || isKeyObject(key)) {
+      assertNotEmpty(key)
       return { kid: k.kid, key }
     }
-    if (Buffer.isBuffer(key) || isKeyObject(key)) return { kid: k.kid, key }
   }
-  throw new Error('jwtMiddleware: invalid `secret` entry — expected string, Buffer, KeyObject, or { kid, key }')
+  throw new Error('jwtMiddleware: invalid `secret` entry, expected string, Buffer, KeyObject, or { kid, key }')
+}
+
+/** Unwrap a `{ kid, key }` entry. */
+function rawKeyOf(entry: VerifyKeyMaterial | KidTaggedKey): VerifyKeyMaterial {
+  return typeof entry === 'object' && !Buffer.isBuffer(entry) && 'key' in entry
+    ? (entry as KidTaggedKey).key
+    : (entry as VerifyKeyMaterial)
 }
 
 /**
- * Classify a normalised static key as asymmetric (PEM blob or a public/private
- * KeyObject). Used by the construction-time family guard — a `kid`-tagged entry
- * is inspected by its inner `key`.
+ * Refuse an empty secret of any type. An unset env var that ends up as
+ * `Buffer.from('')` would otherwise accept tokens anyone can sign with "".
  */
-function staticKeyIsAsymmetric(entry: VerifyKeyMaterial | KidTaggedKey): boolean {
-  const key: VerifyKeyMaterial =
-    typeof entry === 'object' && entry !== null && !Buffer.isBuffer(entry) && 'key' in entry
-      ? (entry as KidTaggedKey).key
-      : (entry as VerifyKeyMaterial)
-  if (typeof key === 'string') return looksLikePem(key)
-  if (Buffer.isBuffer(key)) return looksLikePem(key.toString('latin1'))
-  // KeyObject: 'public' / 'private' are asymmetric; 'secret' is HMAC-eligible.
-  return (key as KeyObject).type === 'public' || (key as KeyObject).type === 'private'
+function assertNotEmpty(key: VerifyKeyMaterial): void {
+  if (isSymmetricKey(key) && symmetricKeyLength(key) === 0) {
+    throw new Error('jwtMiddleware: secret must not be empty')
+  }
 }
 
-/** A PEM-armored blob is asymmetric key material, never an HMAC secret. */
-function looksLikePem(s: string): boolean {
-  return s.trimStart().startsWith('-----BEGIN')
+/** `process.emitWarning` can throw in worker runtimes; a diagnostic must not change the response. */
+function warn(message: string, type: string): void {
+  try {
+    process.emitWarning(message, type)
+  } catch {
+    // Nothing useful to do.
+  }
+}
+
+let weakSecretWarned = false
+
+/**
+ * A warning rather than an error: short secrets can be brute-forced offline
+ * from a single token, but refusing them would take existing apps down.
+ */
+function warnWeakSecret(): void {
+  if (weakSecretWarned) return
+  weakSecretWarned = true
+  warn(
+    `jwtMiddleware: an HMAC secret is shorter than ${MIN_HMAC_SECRET_BYTES} bytes and can be ` +
+      'brute-forced from a captured token. Use at least 32 random bytes.',
+    'IngeniumJwtWeakSecretWarning',
+  )
 }
 
 function isKeyObject(v: unknown): v is KeyObject {
@@ -310,18 +381,19 @@ function isKeyObject(v: unknown): v is KeyObject {
 }
 
 interface CollectKeysCtx<T> {
-  peeked: JwtHeader | null
+  peeked: JwtHeader
   staticKeys: (VerifyKeyMaterial | KidTaggedKey)[]
   keyResolver: JwtSecretResolver<T> | null
   jwksUrl: string | null
   jwksCacheMs: number
+  allowLocalJwks: boolean
 }
 
 async function collectKeys<T>(ctx: CollectKeysCtx<T>): Promise<(VerifyKeyMaterial | KidTaggedKey)[]> {
   const out: (VerifyKeyMaterial | KidTaggedKey)[] = ctx.staticKeys.slice()
 
   if (ctx.keyResolver) {
-    const resolved = await ctx.keyResolver(ctx.peeked ?? ({ alg: '' } as JwtHeader))
+    const resolved = await ctx.keyResolver(ctx.peeked)
     if (resolved == null) {
       throw new Error('secret_resolver_returned_empty')
     }
@@ -334,30 +406,20 @@ async function collectKeys<T>(ctx: CollectKeysCtx<T>): Promise<(VerifyKeyMateria
   }
 
   if (ctx.jwksUrl) {
-    let jwks: Map<string, KeyObject>
-    try {
-      jwks = await fetchJwks(ctx.jwksUrl, ctx.jwksCacheMs)
-    } catch {
-      // Don't leak upstream details to clients OR to the logger reason —
-      // a single canonical reason is enough for ops.
-      throw new IngeniumUnauthorizedError('Token key fetch failed')
-    }
-    const headerKid = ctx.peeked && typeof ctx.peeked.kid === 'string' ? ctx.peeked.kid : null
-    if (headerKid) {
-      const match = jwks.get(headerKid)
-      if (match) out.push({ kid: headerKid, key: match })
-      // No-match isn't fatal here; verifier returns kid_unknown if the
-      // entire candidate set is empty after key selection.
-    } else {
-      // No kid on the token — try every key in the JWKS as a tagged entry.
-      for (const [kid, key] of jwks) {
-        out.push({ kid, key })
-      }
-      // Also expose them untagged so the verifier's `selectCandidates` will
-      // try them when the header lacks `kid`.
-      for (const [, key] of jwks) {
-        out.push(key)
-      }
+    const { kid, alg } = ctx.peeked
+    // A bare "jwks_fetch_failed" reaches the logger if this throws: enough for
+    // ops, with no upstream detail in it.
+    const jwks = kid
+      ? await getJwksForKid(ctx.jwksUrl, ctx.jwksCacheMs, ctx.allowLocalJwks, kid)
+      : await getJwks(ctx.jwksUrl, ctx.jwksCacheMs, ctx.allowLocalJwks)
+    // No `kid` on the token: every key in the set is a candidate.
+    for (const [id, key] of jwks) {
+      if (kid && id !== kid) continue
+      // RFC 8725 section 3.1: a key published for one algorithm must not be
+      // used with another.
+      const declared = declaredAlgOf(key)
+      if (declared !== undefined && declared !== alg) continue
+      out.push({ kid: id, key })
     }
   }
 
@@ -366,6 +428,7 @@ async function collectKeys<T>(ctx: CollectKeysCtx<T>): Promise<(VerifyKeyMateria
 
 /** Best-effort header peek for resolver routing. Returns null on malformed tokens. */
 function peekHeader(token: string): JwtHeader | null {
+  if (token.length > MAX_TOKEN_LENGTH) return null
   const dot = token.indexOf('.')
   if (dot <= 0) return null
   try {
