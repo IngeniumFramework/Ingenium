@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer'
 import type { CachedResponse, IdempotencyStore } from 'ingenium'
 import type { RedisClientLike } from './client.ts'
+import { parseUntrusted } from './json.ts'
+import { toRedisTtl } from './ttl.ts'
 
 /**
  * Wire-format envelope used to JSON-encode a {@link CachedResponse} for
@@ -28,19 +30,26 @@ function encode(value: CachedResponse): string {
   return JSON.stringify(env)
 }
 
+/**
+ * Decode an envelope, or `null` when it isn't one. A corrupt or foreign value
+ * must read as a cache miss: throwing would fail every retry of that request
+ * until the entry expires.
+ */
 function decode(raw: string): CachedResponse | null {
-  let env: Envelope
+  let env: Partial<Envelope> | null
   try {
-    env = JSON.parse(raw) as Envelope
+    env = parseUntrusted(raw) as Partial<Envelope> | null
   } catch {
     return null
   }
   if (env === null || typeof env !== 'object') return null
-  let body: CachedResponse['body'] = null
-  if (env.b !== null) {
-    body = env.b.t === 'b' ? Buffer.from(env.b.v, 'base64') : env.b.v
-  }
-  return { statusCode: env.s, headers: env.h, body }
+  const { s, h, b } = env
+  if (typeof s !== 'number' || h === null || typeof h !== 'object' || Array.isArray(h)) return null
+  if (b === null) return { statusCode: s, headers: h, body: null }
+  if (typeof b !== 'object' || typeof b.v !== 'string') return null
+  if (b.t === 'b') return { statusCode: s, headers: h, body: Buffer.from(b.v, 'base64') }
+  if (b.t === 's') return { statusCode: s, headers: h, body: b.v }
+  return null
 }
 
 export interface RedisIdempotencyStoreOptions {
@@ -72,7 +81,9 @@ export class RedisIdempotencyStore implements IdempotencyStore {
   }
 
   async set(key: string, value: CachedResponse, ttlMs: number): Promise<void> {
-    await this.client.set(this.prefix + key, encode(value), { PX: ttlMs })
+    const ttl = toRedisTtl(ttlMs, 'RedisIdempotencyStore: ttlMs')
+    if (ttl === null) return this.delete(key)
+    await this.client.set(this.prefix + key, encode(value), { PX: ttl })
   }
 
   async delete(key: string): Promise<void> {

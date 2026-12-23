@@ -11,19 +11,24 @@
  * must implement, so resist.
  */
 
-export interface RedisSetOptions {
-  /** Set TTL in seconds. Mutually exclusive with `PX`. */
-  EX?: number
-  /** Set TTL in milliseconds. Mutually exclusive with `EX`. */
-  PX?: number
-  /** Only set if the key does not already exist. */
-  NX?: boolean
-}
+/**
+ * Options for `set`: a TTL in seconds (`EX`) or in milliseconds (`PX`), never
+ * both. A union with `NX?: true`, because node-redis v4 declares it that way
+ * and rejects a looser type.
+ */
+export type RedisSetOptions =
+  | { EX: number; PX?: never; NX?: true }
+  | { PX: number; EX?: never; NX?: true }
+  | { EX?: never; PX?: never; NX?: true }
 
+/**
+ * Array parameters are deliberately not `readonly`: node-redis declares them
+ * mutable, so a `readonly` here would make a real client unassignable.
+ */
 export interface RedisClientLike {
   get(key: string): Promise<string | null>
   set(key: string, value: string, options?: RedisSetOptions): Promise<string | null>
-  del(key: string | readonly string[]): Promise<number>
+  del(key: string | string[]): Promise<number>
   expire(key: string, seconds: number): Promise<boolean | number>
   /**
    * Run a Lua script server-side. node-redis v4 uses the `{ keys, arguments }`
@@ -32,6 +37,6 @@ export interface RedisClientLike {
    */
   eval(
     script: string,
-    options: { keys: readonly string[]; arguments: readonly string[] },
+    options: { keys: string[]; arguments: string[] },
   ): Promise<unknown>
 }

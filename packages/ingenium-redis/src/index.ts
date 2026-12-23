@@ -10,7 +10,7 @@
  * @example
  * ```ts
  * import { createClient } from 'redis'
- * import { ingenium, sessionMiddleware, IdempotencyMemoryStore } from 'ingenium'
+ * import { ingenium, sessionMiddleware } from 'ingenium'
  * import {
  *   RedisSessionStore,
  *   RedisIdempotencyStore,
@@ -29,13 +29,14 @@
  * app.use(ingenium.idempotency({ store: new RedisIdempotencyStore({ client }) }))
  * app.use(ingenium.rateLimit({
  *   windowMs: 60_000,
- *   limit: 100,
+ *   max: 100,
  *   store: new RedisRateLimitStore({ client }),
  * }))
  *
- * // Background jobs shared across replicas:
+ * // Background jobs shared across replicas. One prefix per queue: two queues
+ * // with the same prefix take each other's jobs.
  * app.queue('emails', {
- *   store: new RedisQueueStore({ client }),
+ *   store: new RedisQueueStore({ client, prefix: 'ingenium:queue:emails:' }),
  * }, async (job) => { await sendEmail(job.data) })
  * ```
  */
