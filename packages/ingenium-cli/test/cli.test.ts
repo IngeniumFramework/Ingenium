@@ -1,13 +1,21 @@
 import { describe, it, expect, afterAll, beforeAll } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  rmSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  mkdirSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const CLI_PATH = resolve(__dirname, '..', 'src', 'cli.ts')
-const PKG_PATH = resolve(__dirname, '..', 'package.json')
+const PKG_DIR = resolve(__dirname, '..')
+const PKG_PATH = join(PKG_DIR, 'package.json')
 
 interface RunResult {
   status: number
@@ -15,10 +23,10 @@ interface RunResult {
   stderr: string
 }
 
-function runRex(args: string[], cwd?: string): RunResult {
+function runCli(args: string[], cwd?: string): RunResult {
   const result = spawnSync(
     process.execPath,
-    ['--experimental-strip-types', '--no-warnings=ExperimentalWarning', CLI_PATH, ...args],
+    [binPath, ...args],
     { cwd: cwd ?? process.cwd(), encoding: 'utf8' },
   )
   return {
@@ -29,23 +37,63 @@ function runRex(args: string[], cwd?: string): RunResult {
 }
 
 let workDir: string
+let installDir: string
+let binPath: string
 
+function npm(args: string[], cwd: string): string {
+  // npm is a .cmd shim on Windows, which only a shell can start.
+  const res = spawnSync('npm', args, { cwd, encoding: 'utf8', shell: process.platform === 'win32' })
+  if (res.status !== 0) throw new Error(`npm ${args.join(' ')} failed:\n${res.stdout}\n${res.stderr}`)
+  return res.stdout
+}
+
+// Every test below runs the bin from a packed tarball installed under a real
+// node_modules. Running src/cli.ts directly hid that the published CLI could
+// not start at all: Node refuses to strip types for files in node_modules.
 beforeAll(() => {
   workDir = mkdtempSync(join(tmpdir(), 'ingenium-cli-test-'))
-})
+  installDir = mkdtempSync(join(tmpdir(), 'ingenium-cli-install-'))
+  npm(['pack', '--pack-destination', installDir], PKG_DIR)
+  const tarball = readdirSync(installDir).find((f) => f.endsWith('.tgz'))
+  if (tarball === undefined) throw new Error('npm pack produced no tarball')
+  writeFileSync(join(installDir, 'package.json'), '{"name":"install-target","private":true}')
+  npm(['install', '--offline', '--no-audit', '--no-fund', `./${tarball}`], installDir)
+  binPath = join(installDir, 'node_modules', 'ingenium-cli', 'bin', 'ingenium.mjs')
+}, 60_000)
 
 afterAll(() => {
   rmSync(workDir, { recursive: true, force: true })
+  rmSync(installDir, { recursive: true, force: true })
+})
+
+describe('published tarball', () => {
+  it('ships compiled JS and no TypeScript sources', () => {
+    const root = join(installDir, 'node_modules', 'ingenium-cli')
+    expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true)
+    expect(existsSync(join(root, 'src'))).toBe(false)
+    expect(existsSync(join(root, 'test'))).toBe(false)
+  })
+
+  it('links the `ingenium` command', () => {
+    const link = process.platform === 'win32' ? 'ingenium.cmd' : 'ingenium'
+    const res = spawnSync(join(installDir, 'node_modules', '.bin', link), ['--version'], {
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    })
+    expect(res.stderr).toBe('')
+    expect(res.status).toBe(0)
+    expect(res.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/)
+  })
 })
 
 describe('ingenium --version / -v', () => {
   it('prints package version', () => {
     const pkg = JSON.parse(readFileSync(PKG_PATH, 'utf8')) as { version: string }
-    const out = runRex(['--version'])
+    const out = runCli(['--version'])
     expect(out.status).toBe(0)
     expect(out.stdout.trim()).toBe(pkg.version)
 
-    const short = runRex(['-v'])
+    const short = runCli(['-v'])
     expect(short.status).toBe(0)
     expect(short.stdout.trim()).toBe(pkg.version)
   })
@@ -53,7 +101,7 @@ describe('ingenium --version / -v', () => {
 
 describe('ingenium --help / -h', () => {
   it('prints usage', () => {
-    const out = runRex(['--help'])
+    const out = runCli(['--help'])
     expect(out.status).toBe(0)
     expect(out.stdout).toContain('Usage:')
     expect(out.stdout).toContain('ingenium new')
@@ -62,13 +110,13 @@ describe('ingenium --help / -h', () => {
   })
 
   it('-h prints usage too', () => {
-    const out = runRex(['-h'])
+    const out = runCli(['-h'])
     expect(out.status).toBe(0)
     expect(out.stdout).toContain('Usage:')
   })
 
   it('no args prints help', () => {
-    const out = runRex([])
+    const out = runCli([])
     expect(out.status).toBe(0)
     expect(out.stdout).toContain('Usage:')
   })
@@ -76,15 +124,15 @@ describe('ingenium --help / -h', () => {
 
 describe('ingenium routes', () => {
   it('reports the placeholder message', () => {
-    const out = runRex(['routes'])
+    const out = runCli(['routes'])
     expect(out.status).toBe(0)
-    expect(out.stdout).toContain('not implemented in v0.0.1')
+    expect(out.stdout).toContain('not implemented yet')
   })
 })
 
 describe('ingenium new <name> (default template)', () => {
   it('scaffolds a full project', () => {
-    const out = runRex(['new', 'myapp'], workDir)
+    const out = runCli(['new', 'myapp'], workDir)
     expect(out.status).toBe(0)
     const root = join(workDir, 'myapp')
     expect(existsSync(join(root, 'package.json'))).toBe(true)
@@ -108,14 +156,14 @@ describe('ingenium new <name> (default template)', () => {
     const index = readFileSync(join(root, 'src', 'index.ts'), 'utf8')
     expect(index).toContain("from 'ingenium'")
     expect(index).toContain('app.onError')
-    expect(index).toContain('Router()')
+    expect(index).toContain('ingenium.Router()')
     expect(index).toContain('Hello from myapp')
   })
 })
 
 describe('ingenium new <name> --minimal', () => {
   it('scaffolds a minimal project', () => {
-    const out = runRex(['new', 'minapp', '--minimal'], workDir)
+    const out = runCli(['new', 'minapp', '--minimal'], workDir)
     expect(out.status).toBe(0)
     const root = join(workDir, 'minapp')
     const index = readFileSync(join(root, 'src', 'index.ts'), 'utf8')
@@ -128,7 +176,7 @@ describe('ingenium new <name> --minimal', () => {
 
 describe('ingenium new <name> --bun', () => {
   it('scaffolds a bun project', () => {
-    const out = runRex(['new', 'bunapp', '--bun'], workDir)
+    const out = runCli(['new', 'bunapp', '--bun'], workDir)
     expect(out.status).toBe(0)
     const root = join(workDir, 'bunapp')
     const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
@@ -142,8 +190,8 @@ describe('ingenium new <name> --bun', () => {
 
     const index = readFileSync(join(root, 'src', 'index.ts'), 'utf8')
     expect(index).toContain("from 'ingenium-bun'")
-    expect(index).toContain('BunAdapter')
-    expect(index).toContain('Bun.serve')
+    expect(index).toContain('ingenium({ transport: new BunAdapter() })')
+    expect(index).toContain('app.listen(')
   })
 })
 
@@ -153,17 +201,24 @@ describe('ingenium new — overwrite protection', () => {
     mkdirSync(target, { recursive: true })
     writeFileSync(join(target, 'sentinel.txt'), 'keep me')
 
-    const out = runRex(['new', 'existing'], workDir)
+    const out = runCli(['new', 'existing'], workDir)
     expect(out.status).not.toBe(0)
     expect(out.stderr).toContain('already exists')
     expect(existsSync(join(target, 'sentinel.txt'))).toBe(true)
+  })
+
+  it('accepts an existing empty directory without --force', () => {
+    mkdirSync(join(workDir, 'emptydir'))
+    const out = runCli(['new', 'emptydir'], workDir)
+    expect(out.status).toBe(0)
+    expect(existsSync(join(workDir, 'emptydir', 'package.json'))).toBe(true)
   })
 
   it('overwrites with --force', () => {
     const target = join(workDir, 'forceapp')
     mkdirSync(target, { recursive: true })
 
-    const out = runRex(['new', 'forceapp', '--force'], workDir)
+    const out = runCli(['new', 'forceapp', '--force'], workDir)
     expect(out.status).toBe(0)
     expect(existsSync(join(target, 'package.json'))).toBe(true)
   })
@@ -171,7 +226,7 @@ describe('ingenium new — overwrite protection', () => {
 
 describe('ingenium <unknown>', () => {
   it('errors with a non-zero exit code', () => {
-    const out = runRex(['frobnicate'])
+    const out = runCli(['frobnicate'])
     expect(out.status).not.toBe(0)
     expect(out.stderr).toContain('unknown command')
   })
@@ -179,8 +234,38 @@ describe('ingenium <unknown>', () => {
 
 describe('ingenium new — missing name', () => {
   it('errors and exits 2', () => {
-    const out = runRex(['new'])
+    const out = runCli(['new'])
     expect(out.status).toBe(2)
     expect(out.stderr).toContain('missing project name')
+  })
+})
+
+describe('ingenium new: argv validation', () => {
+  it.each([
+    [['new', 'typo', '--mininal'], 'unknown option "mininal"'],
+    [['new', 'both', '--bun', '--minimal'], 'cannot be combined'],
+    [['new', 'my', 'api'], 'unexpected argument "api"'],
+  ])('%j exits 2 and creates nothing', (args, message) => {
+    const out = runCli(args, workDir)
+    expect(out.status).toBe(2)
+    expect(out.stderr).toContain(message)
+    expect(existsSync(join(workDir, args[1] as string))).toBe(false)
+  })
+
+  it('rejects a name that would escape the working directory', () => {
+    const out = runCli(['new', '../escaped'], workDir)
+    expect(out.status).toBe(1)
+    expect(out.stderr).toContain('invalid project name')
+    expect(existsSync(join(workDir, '..', 'escaped'))).toBe(false)
+  })
+})
+
+describe('ingenium new: next steps', () => {
+  it('prints npm commands for Node templates and bun commands for --bun', () => {
+    const node = runCli(['new', 'steps-node'], workDir)
+    expect(node.stdout).toContain('cd steps-node\n  npm install\n  npm run dev')
+    const bun = runCli(['new', 'steps-bun', '--bun'], workDir)
+    expect(bun.stdout).toContain('cd steps-bun\n  bun install\n  bun run dev')
+    expect(bun.stdout).not.toContain('npm')
   })
 })

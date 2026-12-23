@@ -8,10 +8,11 @@ export const minimalTemplate: Record<string, string> = {
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "start": "tsx src/index.ts"
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "ingenium": "^0.0.1"
+    "ingenium": "~\${INGENIUM_VERSION}"
   },
   "devDependencies": {
     "@types/node": "^22.5.0",
@@ -30,9 +31,11 @@ export const minimalTemplate: Record<string, string> = {
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
+    "types": ["node"],
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
+    "resolveJsonModule": true,
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
@@ -45,6 +48,8 @@ export const minimalTemplate: Record<string, string> = {
   '.gitignore': `node_modules
 dist
 .env
+.env.*
+!.env.example
 *.log
 .DS_Store
 `,
@@ -54,7 +59,7 @@ dist
 const app = ingenium()
 app.get('/', () => 'Hello from \${NAME}')
 
-const server = await app.listen(3000)
+const server = await app.listen(Number(process.env.PORT ?? 3000))
 console.log(\`Listening on http://localhost:\${server.port}\`)
 `,
 
@@ -66,5 +71,7 @@ Minimal Ingenium hello-world.
 npm install
 npm run dev
 \`\`\`
+
+Server starts on http://localhost:3000 (set \`PORT\` to change it).
 `,
 }

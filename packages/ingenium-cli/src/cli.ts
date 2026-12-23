@@ -1,7 +1,7 @@
 // ingenium-cli entry. Zero runtime deps. Argv parsed by hand.
 //
 // Subcommands:
-//   ingenium new <name> [--bun] [--minimal] [--force]
+//   ingenium new <name> [--bun | --minimal] [--force]
 //   ingenium routes
 //   ingenium --version | -v
 //   ingenium --help    | -h
@@ -13,10 +13,10 @@ import process from 'node:process'
 
 import { scaffold, type TemplateName } from './scaffold.ts'
 
-const HELP = `ingenium — Ingenium project scaffolder
+const HELP = `ingenium: Ingenium project scaffolder
 
 Usage:
-  ingenium new <name> [--bun] [--minimal] [--force]
+  ingenium new <name> [--bun | --minimal] [--force]
   ingenium routes
   ingenium --version
   ingenium --help
@@ -25,7 +25,8 @@ Commands:
   new <name>     Scaffold a new Ingenium project at ./<name>.
                  --minimal   bare hello-world template
                  --bun       Bun.serve adapter template
-                 --force     overwrite an existing directory
+                 --force     write into a non-empty directory, replacing
+                             template files (other files are kept)
   routes         (placeholder) print the route table for a project
 
 Examples:
@@ -33,6 +34,8 @@ Examples:
   ingenium new my-api --minimal
   ingenium new my-api --bun
 `
+
+const KNOWN_FLAGS = new Set(['bun', 'minimal', 'force', 'version', 'v', 'help', 'h'])
 
 interface ParsedArgs {
   command: string | undefined
@@ -61,11 +64,13 @@ function parseArgs(argv: string[]): ParsedArgs {
 }
 
 async function readVersion(): Promise<string> {
+  // `..` is the package root from both src/ (tests) and dist/ (published).
   const here = dirname(fileURLToPath(import.meta.url))
   const pkgPath = resolve(here, '..', 'package.json')
   const raw = await readFile(pkgPath, 'utf8')
   const pkg = JSON.parse(raw) as { version?: string }
-  return pkg.version ?? '0.0.0'
+  if (typeof pkg.version !== 'string') throw new Error(`no version in ${pkgPath}`)
+  return pkg.version
 }
 
 function pickTemplate(flags: Set<string>): TemplateName {
@@ -74,54 +79,77 @@ function pickTemplate(flags: Set<string>): TemplateName {
   return 'default'
 }
 
-async function main(): Promise<void> {
+/** Argv mistakes print the usage and exit 2, so scripts can tell them from I/O failures. */
+function usageError(message: string): number {
+  process.stderr.write(`${message}\n\n`)
+  process.stderr.write(HELP)
+  return 2
+}
+
+async function runNew(positionals: string[], flags: Set<string>): Promise<number> {
+  const name = positionals[0]
+  if (name === undefined || name.length === 0) {
+    return usageError('ingenium new: missing project name')
+  }
+  if (positionals.length > 1) {
+    return usageError(`ingenium new: unexpected argument "${positionals[1]}"`)
+  }
+  if (flags.has('bun') && flags.has('minimal')) {
+    return usageError('ingenium new: --bun and --minimal cannot be combined')
+  }
+
+  const template = pickTemplate(flags)
+  try {
+    await scaffold(resolve(process.cwd(), name), template, {
+      force: flags.has('force'),
+      projectName: name,
+      ingeniumVersion: await readVersion(),
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`ingenium new: ${msg}\n`)
+    return 1
+  }
+
+  const steps = template === 'bun' ? ['bun install', 'bun run dev'] : ['npm install', 'npm run dev']
+  process.stdout.write(`Created ${name} (${template} template)\n`)
+  process.stdout.write(`\nNext steps:\n  cd ${name}\n${steps.map((s) => `  ${s}\n`).join('')}`)
+  return 0
+}
+
+async function main(): Promise<number> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2))
 
   if (flags.has('version') || flags.has('v')) {
     process.stdout.write(`${await readVersion()}\n`)
-    return
+    return 0
   }
 
-  if (command === undefined || flags.has('help') || flags.has('h')) {
+  if (flags.has('help') || flags.has('h') || (command === undefined && flags.size === 0)) {
     process.stdout.write(HELP)
-    return
+    return 0
+  }
+
+  // A mistyped `--minimal` must not silently scaffold the default template.
+  for (const flag of flags) {
+    if (!KNOWN_FLAGS.has(flag)) return usageError(`ingenium: unknown option "${flag}"`)
   }
 
   switch (command) {
-    case 'new': {
-      const name = positionals[0]
-      if (name === undefined || name.length === 0) {
-        process.stderr.write('ingenium new: missing project name\n\n')
-        process.stderr.write(HELP)
-        process.exit(2)
-        return
-      }
-      const template = pickTemplate(flags)
-      const force = flags.has('force')
-      try {
-        const target = resolve(process.cwd(), name)
-        await scaffold(target, template, { force, projectName: name })
-        process.stdout.write(`Created ${name} (${template} template)\n`)
-        process.stdout.write(`\nNext steps:\n  cd ${name}\n  npm install\n  npm run dev\n`)
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        process.stderr.write(`ingenium new: ${msg}\n`)
-        process.exit(1)
-      }
-      return
-    }
-    case 'routes': {
+    case 'new':
+      return runNew(positionals, flags)
+    case 'routes':
       process.stdout.write(
-        'ingenium routes: not implemented in v0.0.1; coming with route introspection API\n',
+        'ingenium routes: not implemented yet; coming with the route introspection API\n',
       )
-      return
-    }
-    default: {
-      process.stderr.write(`ingenium: unknown command "${command}"\n\n`)
-      process.stderr.write(HELP)
-      process.exit(2)
-    }
+      return 0
+    case undefined:
+      return usageError('ingenium: missing command')
+    default:
+      return usageError(`ingenium: unknown command "${command}"`)
   }
 }
 
-await main()
+// `exitCode` instead of `exit()`: piped stdout/stderr is asynchronous on some
+// platforms, and an immediate exit can truncate the message.
+process.exitCode = await main()

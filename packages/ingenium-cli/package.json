@@ -1,28 +1,29 @@
 {
   "name": "ingenium-cli",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Project scaffolder CLI for Ingenium.",
   "type": "module",
   "bin": {
     "ingenium": "./bin/ingenium.mjs"
   },
-  "main": "./src/cli.ts",
+  "main": "./dist/cli.js",
   "exports": {
-    ".": {
-      "types": "./src/cli.ts",
-      "import": "./src/cli.ts"
-    }
+    ".": "./dist/cli.js",
+    "./package.json": "./package.json"
   },
   "files": [
-    "src",
-    "bin"
+    "dist",
+    "bin",
+    "README.md"
   ],
   "scripts": {
+    "build": "tsup",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run --root ../.. packages/ingenium-cli",
+    "prepack": "npm run build"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=20.0.0"
   },
   "keywords": [
     "ingenium",
@@ -31,8 +32,15 @@
     "generator"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IngeniumFramework/Ingenium.git",
+    "directory": "packages/ingenium-cli"
+  },
+  "homepage": "https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-cli#readme",
+  "bugs": "https://github.com/IngeniumFramework/Ingenium/issues",
   "devDependencies": {
     "@types/node": "^22.5.0",
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.12"
   }
 }
