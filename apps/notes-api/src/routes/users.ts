@@ -2,7 +2,7 @@
 
 import { randomUUID, randomBytes } from 'node:crypto'
 import { z } from 'zod'
-import { IngeniumBadRequestError, Router } from 'ingenium'
+import { ingenium, IngeniumBadRequestError, type Router } from 'ingenium'
 import { prepared, type DB } from '../db.ts'
 import type { AuthUser } from '../auth.ts'
 
@@ -30,7 +30,7 @@ function publicUser(u: AuthUser): {
 }
 
 export function usersRouter(db: DB): Router {
-  const router = Router()
+  const router = ingenium.Router()
   const stmts = prepared(db)
 
   // POST /api/users/signup — create an account. Returns the user + a fresh token.

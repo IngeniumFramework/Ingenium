@@ -7,7 +7,7 @@
 
 import {
   ingenium,
-  Router,
+  IngeniumError,
   gracefulShutdown,
   type IngeniumMiddleware,
 } from 'ingenium'
@@ -49,20 +49,19 @@ app.post('/users', async (ctx) => {
   ctx.json(user, 201)
 })
 
-// Sub-router mounted at /api with a health endpoint.
-const api = Router()
-api.get('/health', (ctx) => {
-  ctx.json({ ok: true })
-})
+// Sub-router mounted at /api with a health endpoint. This one returns its value
+// instead of calling ctx.json: same response, less typing.
+const api = ingenium.Router()
+api.get('/health', () => ({ ok: true }))
 app.use('/api', api)
 
-// Custom error handler — replaces Express's 4-arg middleware idiom.
+// Custom error handler: replaces Express's 4-arg middleware idiom. In Ingenium
+// 404 and invalid JSON arrive here too, already carrying their status: rethrow
+// those to the built-in boundary.
 app.onError((err, ctx) => {
+  if (err instanceof IngeniumError) throw err
   console.error('handler error:', err)
-  ctx.json(
-    { error: err instanceof Error ? err.message : 'unknown' },
-    500,
-  )
+  ctx.json({ error: 'internal server error' }, 500)
 })
 
 const server = await app.listen(3002)

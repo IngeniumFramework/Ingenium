@@ -11,17 +11,17 @@
     "typecheck": "tsc --noEmit"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
     "ingenium": "*",
-    "better-sqlite3": "^11.5.0",
-    "zod": "^3.23.0",
+    "better-sqlite3": "^13.2.0",
+    "zod": "^4.6.6",
     "pino": "^9.5.0"
   },
   "devDependencies": {
     "tsx": "^4.19.0",
-    "vitest": "^2.1.0",
+    "vitest": "^4.1.12",
     "typescript": "^5.6.0",
     "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^22.5.0"

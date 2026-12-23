@@ -2,14 +2,14 @@
 // Returns 200 with structured status; 503 if the DB ping fails so load
 // balancers can deroute the instance.
 
-import { Router } from 'ingenium'
+import { ingenium, type Router } from 'ingenium'
 import type { DB } from '../db.ts'
+import pkg from '../../package.json' with { type: 'json' }
 
-const VERSION = '0.0.1'
 const startedAt = Date.now()
 
 export function healthRouter(db: DB): Router {
-  const router = Router()
+  const router = ingenium.Router()
 
   router.get('/', (ctx) => {
     let dbStatus: 'up' | 'down' = 'up'
@@ -25,7 +25,7 @@ export function healthRouter(db: DB): Router {
         ok,
         db: dbStatus,
         uptime: Math.round((Date.now() - startedAt) / 1000),
-        version: VERSION,
+        version: pkg.version,
       },
       ok ? 200 : 503,
     )

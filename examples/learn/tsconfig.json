@@ -1,8 +1,7 @@
 {
-  "extends": "../../tsconfig.base.json",
+  "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "rootDir": ".",
-    "types": ["node"]
+    "noUncheckedIndexedAccess": false
   },
   "include": ["steps/**/*"]
 }

@@ -2,7 +2,7 @@
 //  Step 6 — Mountable routers.
 //
 //  Concepts:
-//    • `Router()` creates a sub-app you can attach with `app.use(prefix, …)`.
+//    • `ingenium.Router()` creates a sub-app you can attach with `app.use(prefix, …)`.
 //    • Routers can mount other routers — nest as deep as your domain wants.
 //    • Middleware on a router only runs for requests matching its mount path.
 //
@@ -14,11 +14,11 @@
 //                -d '{"text":"hello"}'
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { ingenium, Router } from 'ingenium'
+import { ingenium } from 'ingenium'
 
 const notes: { id: number; text: string }[] = []
 
-const notesRouter = Router()
+const notesRouter = ingenium.Router()
 notesRouter.get('/', () => notes)
 notesRouter.post('/', async (ctx) => {
   const { text } = await ctx.body.json<{ text: string }>()
@@ -27,7 +27,7 @@ notesRouter.post('/', async (ctx) => {
   return ctx.json(note, 201)
 })
 
-const api = Router()
+const api = ingenium.Router()
 api.get('/health', () => ({ ok: true }))
 api.use('/notes', notesRouter)
 

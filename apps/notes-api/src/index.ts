@@ -7,7 +7,9 @@
 
 import { pathToFileURL } from 'node:url'
 import {
+  gracefulShutdown,
   ingenium,
+  IngeniumError,
   IngeniumNotFoundError,
   IngeniumUnauthorizedError,
   IngeniumValidationError,
@@ -50,14 +52,13 @@ export async function buildApp(opts: BuildAppOptions): Promise<IngeniumApp> {
       ctx.json({ error: err.message, code: err.code }, 404)
       return
     }
-    // Other IngeniumErrors (e.g. IngeniumBadRequestError) — honor their statusCode.
-    if (err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number') {
-      const code = (err as { code?: string }).code ?? 'ERROR'
-      ctx.json({ error: err.message, code }, err.statusCode)
-      return
-    }
-    // Truly unknown — log with context, return a generic message.
-    ctx.log.error({ err }, 'unhandled error')
+    // Other framework errors (400, 405, 413, ...): rethrow to the built-in
+    // boundary, which honors their status and sets headers such as `Allow`.
+    if (err instanceof IngeniumError) throw err
+    // Truly unknown: log with context, return a generic message. `ctx.log` is
+    // missing if the failure happened before decorators were applied.
+    const log = ctx.log ?? opts.logger
+    log.error({ err }, 'unhandled error')
     ctx.json({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500)
   })
 
@@ -81,22 +82,15 @@ async function main(): Promise<void> {
     'notes-api listening',
   )
 
-  // Graceful shutdown. We try to use the framework's `gracefulShutdown` helper
-  // if it ever gets exported; until then we wire SIGINT/SIGTERM directly.
-  const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
-    logger.info({ signal }, 'shutting down')
-    try {
-      await server.close({ gracefulTimeoutMs: 5_000 })
+  // SIGINT/SIGTERM: stop accepting, let in-flight requests finish, and only then
+  // close the database they are using.
+  gracefulShutdown(server, {
+    gracefulTimeoutMs: 5_000,
+    logger: (msg) => logger.info(msg),
+    onShutdown: () => {
       db.close()
-      logger.info('shutdown complete')
-      process.exit(0)
-    } catch (err) {
-      logger.error({ err }, 'error during shutdown')
-      process.exit(1)
-    }
-  }
-  process.once('SIGINT', () => void shutdown('SIGINT'))
-  process.once('SIGTERM', () => void shutdown('SIGTERM'))
+    },
+  })
 }
 
 // Cross-platform entry-point detection: compare the file URL of this module

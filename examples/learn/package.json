@@ -13,7 +13,8 @@
     "6": "tsx steps/06-router.ts",
     "7": "tsx steps/07-plugin.ts",
     "8": "tsx steps/08-sessions.ts",
-    "step": "tsx"
+    "step": "tsx",
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
     "node": ">=20.0.0"

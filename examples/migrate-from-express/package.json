@@ -6,7 +6,8 @@
   "description": "Side-by-side Express vs Ingenium server demonstrating migration.",
   "scripts": {
     "express": "tsx express-version.ts",
-    "ingenium": "tsx ingenium-version.ts"
+    "ingenium": "tsx ingenium-version.ts",
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
     "node": ">=20.0.0"

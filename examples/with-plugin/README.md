@@ -15,7 +15,8 @@ What it shows:
 ## Run
 
 ```sh
-npm install
+npm install          # once, from the repo root
+cd examples/with-plugin
 npm run dev
 ```
 

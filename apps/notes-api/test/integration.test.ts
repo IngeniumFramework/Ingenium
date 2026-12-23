@@ -197,4 +197,91 @@ describe('notes-api integration', () => {
     expect(body.code).toBe('VALIDATION_FAILED')
     expect(Object.keys(body.fields).length).toBeGreaterThan(0)
   })
+
+  test('search accepts punctuation and FTS5 keywords, and combines with ?tag', async () => {
+    const { token } = await signup('search@example.com')
+    const add = (title: string, body: string, tags: string[]): Promise<Response> =>
+      fetch(`${h.baseUrl}/api/notes`, {
+        method: 'POST',
+        headers: authed(token),
+        body: JSON.stringify({ title, body, tags }),
+      })
+    await add('Buy milk', 'semi-skimmed, 100% fresh', ['errand'])
+    await add('Call milk co', 'about title:x', ['work'])
+
+    const count = async (qs: Record<string, string>): Promise<[number, number | undefined]> => {
+      const res = await fetch(`${h.baseUrl}/api/notes?${new URLSearchParams(qs)}`, {
+        headers: authed(token),
+      })
+      return [res.status, ((await res.json()) as { count?: number }).count]
+    }
+
+    expect(await count({ q: 'mil' })).toEqual([200, 2])
+    expect(await count({ q: 'buy mil' })).toEqual([200, 1])
+    expect(await count({ q: 'semi-skimmed' })).toEqual([200, 1])
+    expect(await count({ q: 'title:x' })).toEqual([200, 1])
+    expect(await count({ q: '100%' })).toEqual([200, 1])
+    for (const q of ['(', '"', '*', '\\', "it's", 'milk AND', 'NOT', 'a NEAR(', 'nosuch:milk']) {
+      expect([q, ...(await count({ q }))]).toEqual([q, 200, 0])
+    }
+
+    // Input SQLite cannot take is the caller's mistake, not a 500.
+    for (const bad of [{ q: 'a\0b' }, { offset: '1e300' }]) {
+      expect((await count(bad))[0]).toBe(422)
+    }
+
+    expect(await count({ q: 'milk', tag: 'work' })).toEqual([200, 1])
+    expect(await count({ q: 'milk', tag: 'nope' })).toEqual([200, 0])
+  })
+
+  test('search falls back to LIKE when FTS5 is unavailable', async () => {
+    const { token } = await signup('like@example.com')
+    for (const title of ['100% milk', 'a_b', 'back\\slash']) {
+      await fetch(`${h.baseUrl}/api/notes`, {
+        method: 'POST',
+        headers: authed(token),
+        body: JSON.stringify({ title, tags: ['t'] }),
+      })
+    }
+    h.db.exec(`DROP TRIGGER notes_fts_ai; DROP TRIGGER notes_fts_ad;
+               DROP TRIGGER notes_fts_au; DROP TABLE notes_fts;`)
+    const logger = createLogger({ level: 'silent' })
+    const app = await buildApp({ config: loadConfig({}), db: h.db, logger })
+
+    const titles = async (qs: Record<string, string>): Promise<string[]> => {
+      const res = await app.inject({
+        url: `/api/notes?${new URLSearchParams(qs)}`,
+        headers: { authorization: `Bearer ${token}` },
+      })
+      return res.json<{ items: { title: string }[] }>().items.map((n) => n.title)
+    }
+    expect(await titles({ q: '%' })).toEqual(['100% milk'])
+    expect(await titles({ q: '_' })).toEqual(['a_b'])
+    expect(await titles({ q: '\\' })).toEqual(['back\\slash'])
+    expect(await titles({ q: 'MILK', tag: 't' })).toEqual(['100% milk'])
+    expect(await titles({ q: 'milk', tag: 'nope' })).toEqual([])
+  })
+
+  test('a title of only whitespace is rejected', async () => {
+    const { token } = await signup('blank@example.com')
+    const res = await fetch(`${h.baseUrl}/api/notes`, {
+      method: 'POST',
+      headers: authed(token),
+      body: JSON.stringify({ title: '   ' }),
+    })
+    expect(res.status).toBe(422)
+  })
+
+  test('framework errors keep their status and headers', async () => {
+    const wrongMethod = await fetch(`${h.baseUrl}/api/health`, { method: 'DELETE' })
+    expect(wrongMethod.status).toBe(405)
+    expect(wrongMethod.headers.get('allow')).toContain('GET')
+
+    const badJson = await fetch(`${h.baseUrl}/api/users/signup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{bad',
+    })
+    expect(badJson.status).toBe(400)
+  })
 })

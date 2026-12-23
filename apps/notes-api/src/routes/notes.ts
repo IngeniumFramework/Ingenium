@@ -4,7 +4,12 @@
 
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { IngeniumNotFoundError, IngeniumValidationError, Router } from 'ingenium'
+import {
+  ingenium,
+  IngeniumNotFoundError,
+  IngeniumValidationError,
+  type Router,
+} from 'ingenium'
 import { hasFts5, prepared, type DB } from '../db.ts'
 
 interface NoteRow {
@@ -26,19 +31,19 @@ interface NoteDto {
 }
 
 const TagListSchema = z
-  .array(z.string().min(1).max(40).trim())
+  .array(z.string().trim().min(1).max(40))
   .max(20)
   .transform((arr) => Array.from(new Set(arr)))
 
 const CreateNoteSchema = z.object({
-  title: z.string().min(1).max(200).trim(),
+  title: z.string().trim().min(1).max(200),
   body: z.string().max(50_000).default(''),
   tags: TagListSchema.default([]),
 })
 
 const PatchNoteSchema = z
   .object({
-    title: z.string().min(1).max(200).trim().optional(),
+    title: z.string().trim().min(1).max(200).optional(),
     body: z.string().max(50_000).optional(),
     tags: TagListSchema.optional(),
   })
@@ -49,13 +54,15 @@ const PatchNoteSchema = z
 
 const ListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
-  offset: z.coerce.number().int().min(0).default(0),
+  // SQLite rejects an OFFSET beyond 64 bits, which would surface as a 500.
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
   tag: z.string().min(1).max(40).optional(),
-  q: z.string().min(1).max(200).optional(),
+  // FTS5 stops reading at a NUL and then sees an unterminated string.
+  q: z.string().min(1).max(200).regex(/^[^\0]*$/, 'Must not contain NUL').optional(),
 })
 
 export function notesRouter(db: DB): Router {
-  const router = Router()
+  const router = ingenium.Router()
   const stmts = prepared(db)
   const ftsEnabled = hasFts5(db)
 
@@ -73,7 +80,7 @@ export function notesRouter(db: DB): Router {
 
     let rows: NoteRow[]
     if (q) {
-      rows = searchNotes(db, user.id, q, limit, offset, ftsEnabled)
+      rows = searchNotes(db, user.id, { q, tag, limit, offset }, ftsEnabled)
     } else if (tag) {
       rows = stmts.listNotesByUserAndTag.all(user.id, tag, limit, offset) as NoteRow[]
     } else {
@@ -176,37 +183,56 @@ function attachTags(db: DB, userId: string, noteId: string, names: readonly stri
   }
 }
 
-function searchNotes(
-  db: DB,
-  userId: string,
-  q: string,
-  limit: number,
-  offset: number,
-  fts: boolean,
-): NoteRow[] {
+/**
+ * Turn user input into an FTS5 query: every word becomes a quoted string, and
+ * the last one matches as a prefix. Unquoted, input such as `semi-skimmed`,
+ * `title:x`, `(` or `AND` is FTS5 syntax and makes the query throw.
+ */
+function toFtsQuery(q: string): string {
+  // Only letters and digits are indexed. A word without any would be an empty
+  // phrase, so drop it.
+  const words = q.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w))
+  if (words.length === 0) return ''
+  return words.map((w) => `"${w.replace(/"/g, '""')}"`).join(' ') + '*'
+}
+
+interface SearchOptions {
+  q: string
+  tag: string | undefined
+  limit: number
+  offset: number
+}
+
+const TAG_FILTER = `
+  AND (@tag IS NULL OR EXISTS (
+    SELECT 1 FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
+     WHERE nt.note_id = n.id AND t.name = @tag))`
+
+function searchNotes(db: DB, userId: string, opts: SearchOptions, fts: boolean): NoteRow[] {
+  const common = { userId, tag: opts.tag ?? null, limit: opts.limit, offset: opts.offset }
+
   if (fts) {
-    // MATCH expects FTS5 query syntax. We sanitize user input to a single
-    // prefix-match phrase to avoid syntax errors from unbalanced quotes etc.
-    const term = q.replace(/["*]/g, ' ').trim()
-    if (!term) return []
+    const match = toFtsQuery(opts.q)
+    if (!match) return []
     const sql = `
       SELECT n.id, n.user_id, n.title, n.body, n.created_at, n.updated_at
         FROM notes_fts f
         JOIN notes n ON n.rowid = f.rowid
-       WHERE notes_fts MATCH ? AND n.user_id = ?
+       WHERE notes_fts MATCH @match AND n.user_id = @userId ${TAG_FILTER}
        ORDER BY n.updated_at DESC
-       LIMIT ? OFFSET ?`
-    return db.prepare(sql).all(`${term}*`, userId, limit, offset) as NoteRow[]
+       LIMIT @limit OFFSET @offset`
+    return db.prepare(sql).all({ ...common, match }) as NoteRow[]
   }
 
-  const like = `%${q.replace(/[%_]/g, (c) => '\\' + c)}%`
-  return db
-    .prepare(
-      `SELECT id, user_id, title, body, created_at, updated_at
-         FROM notes
-        WHERE user_id = ? AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
-        ORDER BY updated_at DESC
-        LIMIT ? OFFSET ?`,
-    )
-    .all(userId, like, like, limit, offset) as NoteRow[]
+  // The escape character itself needs escaping too, or a trailing `\` would
+  // swallow the closing `%`.
+  const like = `%${opts.q.replace(/[\\%_]/g, (c) => '\\' + c)}%`
+  const sql = `
+    SELECT n.id, n.user_id, n.title, n.body, n.created_at, n.updated_at
+      FROM notes n
+     WHERE n.user_id = @userId
+       AND (n.title LIKE @like ESCAPE '\\' OR n.body LIKE @like ESCAPE '\\') ${TAG_FILTER}
+     ORDER BY n.updated_at DESC
+     LIMIT @limit OFFSET @offset`
+  return db.prepare(sql).all({ ...common, like }) as NoteRow[]
 }
