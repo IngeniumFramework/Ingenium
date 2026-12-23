@@ -83,9 +83,24 @@ describe('verifyJwt', () => {
 
   it('rejects bad signatures', () => {
     const tok = signTestJwt({ sub: 'alice' }, SECRET)
-    const tampered = tok.slice(0, -2) + 'ZZ'
+    // Flip a real bit. Overwriting the last characters can leave the signature
+    // as it was, because the final one carries bits that decoding ignores.
+    const dot = tok.lastIndexOf('.')
+    const sig = Buffer.from(tok.slice(dot + 1), 'base64url')
+    sig[0]! ^= 1
+    const tampered = `${tok.slice(0, dot)}.${sig.toString('base64url')}`
     const r = verifyJwt(tampered, [SECRET], { algorithms: ['HS256'] })
     expect('error' in r && r.error).toBe('bad_signature')
+  })
+
+  it('accepts only one spelling of a signature, padded or not', () => {
+    const tok = signTestJwt({ sub: 'alice' }, SECRET)
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    const accepted = [...alphabet]
+      .map((c) => tok.slice(0, -1) + c)
+      .filter((t) => !('error' in verifyJwt(t, [SECRET], { algorithms: ['HS256'] })))
+    expect(accepted).toEqual([tok])
+    expect('error' in verifyJwt(`${tok}=`, [SECRET], { algorithms: ['HS256'] })).toBe(false)
   })
 
   it('rejects malformed tokens', () => {

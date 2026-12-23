@@ -20,6 +20,9 @@ export interface ApiKeyOptions {
   /**
    * Optional fallback query-string parameter, e.g. `'api_key'`. When set,
    * the middleware checks `?api_key=...` if no header / scheme key matched.
+   *
+   * Prefer a header: URLs end up in access logs, browser history and `Referer`
+   * headers, so a key sent this way should be treated as exposed.
    */
   query?: string
   /**

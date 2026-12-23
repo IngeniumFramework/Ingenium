@@ -50,6 +50,8 @@ export type JwtVerifyError =
   | { error: 'aud_mismatch' }
   | { error: 'iss_mismatch' }
   | { error: 'kid_unknown' }
+  | { error: 'unsupported_crit' }
+  | { error: 'weak_key' }
   | { error: 'jwks_fetch_failed' }
 
 /**
@@ -100,13 +102,17 @@ export interface JwtOptions<T = Record<string, unknown>> {
   secret: JwtSecret<T>
   /** Allowed signing algorithms. Default `['HS256']`. */
   algorithms?: readonly JwtAlgorithm[]
-  /** Required `aud` claim. Token's `aud` must match (or include) one of these. */
+  /**
+   * Required `aud` claim, never empty. Token's `aud` must match (or include)
+   * one of these. Leave the key out to skip the check; an explicit `undefined`
+   * throws, because it usually means an environment variable is missing.
+   */
   audience?: string | readonly string[]
-  /** Required `iss` claim. */
+  /** Required `iss` claim. Same rules as `audience`. */
   issuer?: string | readonly string[]
-  /** Reject tokens whose `iat` is older than N seconds. */
+  /** Reject tokens whose `iat` is older than N seconds. Finite and >= 0. */
   maxAgeSeconds?: number
-  /** Leeway for `nbf` / `exp` checks, in seconds. Default `5`. */
+  /** Leeway for `nbf` / `exp` checks, in seconds. Default `5`. Finite and >= 0. */
   clockSkewSeconds?: number
   /**
    * Require a numeric `exp` claim. Default `true`.
@@ -139,9 +145,28 @@ export interface JwtOptions<T = Record<string, unknown>> {
    * Optional JWKS endpoint URL. When set, the middleware fetches the keys
    * from this URL on demand and looks them up by `header.kid`. Cached for
    * `jwksCacheMs` (default 10 minutes) per URL with a single in-flight
-   * request coalesced across concurrent callers.
+   * request coalesced across concurrent callers. A token whose `kid` is not
+   * cached triggers a refetch (at most one per 30 seconds per URL), so key
+   * rotation does not have to wait for the TTL.
+   *
+   * Must be `https:` and resolve to public addresses only. For an issuer on a
+   * private network, pass a `secret` resolver function that loads the key.
+   * Plain `http:` to `localhost`, `127.0.0.1` or `[::1]` also works, but in
+   * production only with `allowInsecureLocalJwks`.
    */
   jwksUrl?: string
+  /**
+   * Accept a plain `http:` `jwksUrl` on localhost when `NODE_ENV` is
+   * `'production'`. Default `false`. Meant for a sidecar that serves the keys
+   * on the same machine.
+   *
+   * Risk: never combine this with a `jwksUrl` that a tenant or a request can
+   * influence. Whoever picks the URL could then make this process send GET
+   * requests to any service bound to localhost (admin endpoints, metrics,
+   * databases with an HTTP interface). There is no TLS either, so any local
+   * process that gets hold of the port decides which tokens are valid.
+   */
+  allowInsecureLocalJwks?: boolean
   /** JWKS cache TTL in milliseconds. Default `600_000` (10 minutes). */
   jwksCacheMs?: number
   /** Phantom — narrows `ctx.jwt.payload` for typed handlers. */

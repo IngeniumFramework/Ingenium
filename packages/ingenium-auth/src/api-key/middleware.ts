@@ -1,5 +1,5 @@
-import { timingSafeEqual } from 'node:crypto'
-import { Buffer } from 'node:buffer'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { Buffer } from 'node:buffer'
 import { IngeniumUnauthorizedError } from 'ingenium'
 import type { IngeniumMiddleware, IngeniumContext } from 'ingenium'
 import type { ApiKeyLogger, ApiKeyOptions, ApiKeyValidator } from './types.ts'
@@ -17,17 +17,17 @@ import type { ApiKeyLogger, ApiKeyOptions, ApiKeyValidator } from './types.ts'
  * }
  *
  * import { ingenium } from 'ingenium'
+ * import { apiKeyMiddleware } from 'ingenium-auth'
  * const app = ingenium()
- * app.use(ingenium.apiKey({
+ * app.use(apiKeyMiddleware({
  *   keys: process.env.API_KEYS!.split(','),
  *   scheme: 'ApiKey',
- *   query: 'api_key',
  * }))
  * ```
  *
  * Security choices:
- * - Allow-list comparisons go through `crypto.timingSafeEqual` after an
- *   explicit length check, so neither equality nor length leaks via timing.
+ * - Allow-list comparisons run `crypto.timingSafeEqual` over fixed-length
+ *   digests of every key, so neither content nor key length leaks via timing.
  * - The wire-facing error is always `IngeniumUnauthorizedError('Invalid API key')`
  *   regardless of which lookup failed (header vs scheme vs query) — no
  *   oracle for which transport surface the legit key uses.
@@ -46,7 +46,14 @@ export function apiKeyMiddleware(opts: ApiKeyOptions): IngeniumMiddleware {
   const schemeLower = scheme ? scheme.toLowerCase() : null
   const required = opts.required ?? true
   const logger: ApiKeyLogger =
-    opts.logger ?? ((event) => process.emitWarning(`api-key auth failed: ${event.reason}`, 'IngeniumApiKeyWarning'))
+    opts.logger ??
+    ((event) => {
+      try {
+        process.emitWarning(`api-key auth failed: ${event.reason}`, 'IngeniumApiKeyWarning')
+      } catch {
+        // emitWarning can throw in worker runtimes; that must not turn a 401 into a 500.
+      }
+    })
 
   return async (ctx, next) => {
     const key = readKey(ctx, headerName, schemeLower, queryParam)
@@ -63,7 +70,7 @@ export function apiKeyMiddleware(opts: ApiKeyOptions): IngeniumMiddleware {
     let ok = false
     try {
       ok = await validator(key, ctx)
-    } catch (err) {
+    } catch {
       logger({ reason: 'validator_threw' })
       throw new IngeniumUnauthorizedError('Invalid API key')
     }
@@ -86,24 +93,27 @@ function resolveValidator(keys: readonly string[] | ApiKeyValidator): ApiKeyVali
   if (keys.length === 0) {
     throw new Error('apiKeyMiddleware: `keys` array must contain at least one key')
   }
-  // Pre-encode the allow-list once, at construction, so the per-request path
-  // does no allocation work beyond hashing the candidate buffer.
+  // `timingSafeEqual` needs equal lengths, and checking lengths first tells an
+  // attacker how long the real keys are. Comparing digests removes the length
+  // from the picture. The key is random per middleware, so digests cannot be
+  // precomputed, and the plaintext allow-list is not kept in our closure.
+  const macKey = randomBytes(32)
+  const digest = (s: string): Buffer => createHmac('sha256', macKey).update(s, 'utf8').digest()
   const allow: Buffer[] = []
   for (const k of keys) {
-    if (typeof k !== 'string' || k.length === 0) {
+    // Blank counts as empty: 'k1, '.split(',') leaves ' ', a valid credential
+    // for anyone sending `?api_key=%20`.
+    if (typeof k !== 'string' || k.trim().length === 0) {
       throw new Error('apiKeyMiddleware: every key in the array must be a non-empty string')
     }
-    allow.push(Buffer.from(k, 'utf8'))
+    allow.push(digest(k))
   }
   return (candidate) => {
-    const cand = Buffer.from(candidate, 'utf8')
-    // We deliberately walk the entire list even after a match — a length-
-    // dependent early-out would let an attacker probe how many keys exist
-    // by measuring response time against length-classes. The list is small
-    // and bounded by the user.
+    const cand = digest(candidate)
+    // Walk the whole list even after a match, so timing does not reveal which
+    // entry matched.
     let matched = false
     for (const a of allow) {
-      if (a.length !== cand.length) continue
       if (timingSafeEqual(a, cand)) matched = true
     }
     return matched
