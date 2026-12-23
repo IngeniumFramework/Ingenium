@@ -102,7 +102,8 @@ describe('security: negative / malformed Content-Length does not bypass the cap'
       status = -1
     }
     expect(status).not.toBe(200)
-    if (status > 0) expect(status).toBe(413)
+    // 400 when Node's own parser refuses the header before we see the request.
+    if (status > 0) expect([400, 413]).toContain(status)
   })
 
   it('accepts a small body even when an odd (but harmless) length is involved', async () => {

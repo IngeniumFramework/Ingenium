@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { open, stat, realpath, type FileHandle } from 'node:fs/promises'
+import { lstat, open, stat, realpath, type FileHandle } from 'node:fs/promises'
 import * as path from 'node:path'
 import type { Stats } from 'node:fs'
 import type { IngeniumContext } from '../context/context.ts'
@@ -507,10 +507,29 @@ const FILE_HEADERS: ReadonlySet<string> = new Set([
  * Open for reading. When symlinks are not followed, `servedPath` came from
  * `realpath` and so contains none; `O_NOFOLLOW` makes the open fail if one has
  * been put there since. `O_NONBLOCK` keeps a file swapped for a FIFO from
- * parking a thread-pool thread forever. Neither flag exists on Windows.
+ * parking a thread-pool thread forever.
+ *
+ * Windows has neither flag, so there the open file is compared with what the
+ * path names now. A swap that is still in place shows up as a link, and one that
+ * was already undone as another file.
  */
-function openFile(servedPath: string, followSymlinks: boolean): Promise<FileHandle> {
+async function openFile(servedPath: string, followSymlinks: boolean): Promise<FileHandle> {
   let flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)
   if (!followSymlinks) flags |= constants.O_NOFOLLOW ?? 0
-  return open(servedPath, flags)
+  const file = await open(servedPath, flags)
+  if (followSymlinks || constants.O_NOFOLLOW !== undefined) return file
+  try {
+    // bigint: file ids on Windows do not fit in a double.
+    const [opened, named] = await Promise.all([
+      file.stat({ bigint: true }),
+      lstat(servedPath, { bigint: true }),
+    ])
+    if (named.isSymbolicLink() || named.ino !== opened.ino || named.dev !== opened.dev) {
+      throw Object.assign(new Error('replaced while it was being opened'), { code: 'ELOOP' })
+    }
+    return file
+  } catch (err) {
+    await file.close()
+    throw err
+  }
 }
