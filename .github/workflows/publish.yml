@@ -1,43 +1,158 @@
 name: publish (alpha/beta)
 
+# Publishes one package through npm trusted publishing (OIDC). There is no npm
+# token in this repository: npm trades the job's short-lived identity token for
+# publish rights that are bound to this workflow file and environment.
+#
+# Setup, once per package, by a maintainer:
+#   1. GitHub > Settings > Environments > `npm-publish`: add required reviewers
+#      and restrict deployment branches to `main`. Without the branch rule,
+#      anyone who can push a branch can edit this file there and publish.
+#   2. npmjs.com > package > Settings > Trusted Publisher > GitHub Actions:
+#      this repository, workflow `publish.yml`, environment `npm-publish`,
+#      allowed action `npm publish`. An unused configuration expires after two
+#      days, so publish soon after creating it.
+#   3. After the first successful run: npmjs.com > package > Settings >
+#      Publishing access > require 2FA and disallow tokens. Then revoke the old
+#      token and delete the NPM_TOKEN repository secret.
+#
+# Three jobs on purpose. `verify` and `pack` run third-party code (test runner,
+# bundler) and have no credentials. `publish` has the identity token, installs
+# nothing, checks nothing out, and uploads the tarball that `pack` recorded.
+
 on:
   workflow_dispatch:
     inputs:
       package:
-        description: which workspace to publish (ingenium, ingenium-compat, ingenium-bun, ingenium-cli)
+        description: which workspace to publish
         required: true
+        type: choice
         default: ingenium
+        options:
+          - ingenium
+          - ingenium-auth
+          - ingenium-bun
+          - ingenium-cli
+          - ingenium-compat
+          - ingenium-redis
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ inputs.package }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
     permissions:
-      id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '22'
-          cache: npm
-          registry-url: 'https://registry.npmjs.org'
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          # No cache in any job of this workflow: a cache written by another
+          # workflow run is a way into the release (TanStack, May 2026).
+          package-manager-cache: false
+      - name: check lockfile
+        run: node .github/scripts/check-lockfile.mjs
       - name: install
-        run: npm ci
+        run: npm ci --ignore-scripts
+      - name: verify signatures
+        run: npm audit signatures
       - name: typecheck
-        run: npx tsc --noEmit -p tsconfig.json
+        run: npx --no-install tsc --noEmit -p tsconfig.json
       - name: test
-        run: npx vitest run --reporter=basic
-      - name: gate — alpha/beta only
+        run: npx --no-install vitest run
+
+  pack:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      # choice inputs are only enforced by the web form; the API accepts any
+      # string, so check it before it reaches a path.
+      - name: gate - known package
+        env:
+          PKG: ${{ inputs.package }}
         run: |
-          PKG="${{ github.event.inputs.package }}"
-          VERSION=$(node -p "require('./packages/${PKG}/package.json').version")
-          if ! echo "$VERSION" | grep -Eq '\-(alpha|beta)(\.[0-9]+)?$'; then
-            echo "::error::Version ${VERSION} is not -alpha/-beta. Production publishes must use a different workflow (TODO: release-prod.yml)."
+          case "$PKG" in
+            ingenium|ingenium-auth|ingenium-bun|ingenium-cli|ingenium-compat|ingenium-redis) ;;
+            *) echo "::error::Unknown package."; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: gate - alpha/beta only
+        env:
+          PKG: ${{ inputs.package }}
+        run: |
+          VERSION="$(jq -r .version "packages/$PKG/package.json")"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta)(\.[0-9]+)?$ ]]; then
+            echo "::error::Version is not -alpha/-beta. Production publishes must use a different workflow (TODO: release-prod.yml)."
             exit 1
           fi
+      - name: install
+        run: npm ci --ignore-scripts
+      - name: build
+        run: npm run build --workspaces --if-present
+      - name: pack
+        id: pack
+        env:
+          PKG: ${{ inputs.package }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          npm pack --ignore-scripts --json --workspace "packages/$PKG" \
+            --pack-destination "$RUNNER_TEMP/out" > "$RUNNER_TEMP/pack.json"
+          node .github/scripts/check-tarball.mjs "$RUNNER_TEMP/pack.json"
+          cd "$RUNNER_TEMP/out"
+          TARBALL="$(ls -- *.tgz)"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$TARBALL" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/out/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [verify, pack]
+    # Convenience check only. The environment's branch rule is the real control,
+    # because an attacker's branch can carry an edited copy of this file.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/in
       - name: publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ needs.pack.outputs.tarball }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
         run: |
-          PKG="${{ github.event.inputs.package }}"
-          npm publish --workspace "packages/${PKG}" --access public --tag alpha
+          cd "$RUNNER_TEMP/in"
+          [[ "$TARBALL" =~ ^ingenium[0-9A-Za-z.-]*\.tgz$ ]]
+          echo "$SHA256  $TARBALL" | sha256sum --check --strict -
+          # Trusted publishing needs npm 11.5.1 or later.
+          npm --version
+          npm publish "./$TARBALL" --ignore-scripts --provenance --access public --tag alpha

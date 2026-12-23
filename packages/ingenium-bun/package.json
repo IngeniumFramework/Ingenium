@@ -1,6 +1,6 @@
 {
   "name": "ingenium-bun",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Bun.serve transport adapter for Ingenium.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -21,7 +21,7 @@
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --root ../.. packages/ingenium-bun",
     "prepublishOnly": "npm run build"
   },
   "engines": {
@@ -35,11 +35,16 @@
     "adapter"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IngeniumFramework/Ingenium.git",
+    "directory": "packages/ingenium-bun"
+  },
   "peerDependencies": {
-    "ingenium": "*"
+    "ingenium": ">=0.0.6 <0.1.0"
   },
   "devDependencies": {
     "@types/bun": "^1.1.0",
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.12"
   }
 }

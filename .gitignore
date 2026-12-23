@@ -8,3 +8,17 @@ dist/
 .scripts/
 coverage/
 *.tsbuildinfo
+
+# npm pack output
+*.tgz
+
+# Credentials. The root .npmrc is committed on purpose and holds no token;
+# auth belongs in ~/.npmrc.
+.env
+.env.*
+!.env.example
+.npmrc
+!/.npmrc
+*.pem
+*.key
+*.p12

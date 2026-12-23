@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Node ${{ matrix.node }} on ${{ matrix.os }}
@@ -19,19 +22,54 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
 
+      # No dependency needs an install script (see .npmrc). npm 10 would run
+      # them, so the flag is explicit.
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
-        run: npx tsc --noEmit -p tsconfig.json
+        run: npx --no-install tsc --noEmit -p tsconfig.json
 
       - name: Test
-        run: npx vitest run --reporter=basic
+        run: npx --no-install vitest run
+
+      - name: Build
+        run: npm run build
+
+      - name: Typecheck examples
+        run: npm run typecheck --workspace examples/basic --workspace examples/learn --workspace examples/migrate-from-express --workspace examples/with-plugin --workspace examples/with-bun
+
+      # better-sqlite3 needs Node 22.
+      - name: Test apps/notes-api
+        if: matrix.node != 20
+        run: |
+          npm run typecheck --workspace apps/notes-api
+          npm test --workspace apps/notes-api
+
+  bun:
+    name: Bun adapter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: npm ci --ignore-scripts
+      # The Node jobs only see the adapter through a fake Bun.serve.
+      - run: bun --bun node_modules/vitest/vitest.mjs run packages/ingenium-bun/test/bun-adapter.test.ts packages/ingenium-bun/test/web-streams.test.ts

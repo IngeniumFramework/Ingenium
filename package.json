@@ -21,8 +21,16 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "tsup": "^8.3.0",
+    "tsup": "^8.5.1",
     "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "esbuild": "^0.28.1"
+  },
+  "allowScripts": {
+    "better-sqlite3": false,
+    "esbuild": false,
+    "fsevents": false
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "ingenium-redis",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Redis-backed session, idempotency, rate-limit, and background-job queue stores for Ingenium. Drop-in replacements for the in-memory defaults; required for multi-instance deployments.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -39,8 +39,13 @@
     "multi-instance"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IngeniumFramework/Ingenium.git",
+    "directory": "packages/ingenium-redis"
+  },
   "peerDependencies": {
-    "ingenium": "*"
+    "ingenium": ">=0.0.6 <0.1.0"
   },
   "peerDependenciesMeta": {
     "ingenium": {
@@ -48,6 +53,6 @@
     }
   },
   "devDependencies": {
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.12"
   }
 }
