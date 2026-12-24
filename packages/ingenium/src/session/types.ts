@@ -117,7 +117,12 @@ export interface SessionStore {
   get(id: string): Promise<Record<string, unknown> | null>
   /** Persist `data` under `id` with the given TTL (seconds). */
   set(id: string, data: Record<string, unknown>, ttlSeconds: number): Promise<void>
-  /** Remove a session entirely. No-op if it does not exist. */
+  /**
+   * Remove a session entirely. No-op if it does not exist.
+   *
+   * Should also remove the session that `id` was recently renamed to, if the
+   * store keeps that trail (see {@link SessionStore.rename}).
+   */
   destroy(id: string): Promise<void>
   /**
    * OPTIONAL: extend an existing session's TTL without rewriting its data.
@@ -151,6 +156,15 @@ export interface SessionStore {
    * knows nothing about. Stores without this method get an existence check
    * right before the old id is removed; a logout that lands between those two
    * calls is missed.
+   *
+   * RECOMMENDED: in the same atomic step, remember `oldId -> newId` for about a
+   * minute, and make {@link SessionStore.destroy} follow that trail (and delete
+   * it) before returning, however many renames long it is. A logout sent while
+   * another request of the same session was regenerating carries the OLD id;
+   * without the trail it deletes nothing and the user stays signed in under the
+   * new one. The trail must never make `get(oldId)` find the session: the old id
+   * may only end it. Keep the trail short-lived for that reason, and bounded.
+   * The built-in {@link MemoryStore} does this.
    */
   rename?(
     oldId: string,

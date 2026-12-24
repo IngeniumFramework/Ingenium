@@ -30,7 +30,10 @@ Scaffolds a new Ingenium project at `./<name>`.
 
 `<name>` becomes both the directory and the package name, so it follows npm's
 rules: lowercase letters, digits, `-`, `_` and `.`, starting with a letter or
-digit (`@scope/name` works too). Paths such as `../api` are rejected.
+digit (`@scope/name` works too). Paths such as `../api` are rejected, and so
+are names Windows cannot use for a folder on any platform: device names (`con`,
+`nul`, `aux`, `prn`, `com1`, `lpt1`, also with an extension such as `con.txt`)
+and names that end in a dot.
 
 | Flag        | Effect                                                  |
 | ----------- | ------------------------------------------------------- |
@@ -51,6 +54,13 @@ ingenium new my-api --force
 Without `--force` the target must not exist or must be empty. `--bun` and
 `--minimal` cannot be combined, and unknown options are an error. Exit codes:
 `0` success, `1` scaffolding failed, `2` bad arguments.
+
+`ingenium new` only writes below the current directory. When `./<name>` or the
+`@scope` folder of a scoped name is a symbolic link, wherever it points, the
+command stops with exit code `1` before writing anything: create the project at
+the real path instead. With `--force` it also stops at a link inside the target
+that a template file would be written through; template files before that one
+have been replaced by then.
 
 The generated project includes:
 

@@ -110,7 +110,7 @@ export { startKeepAlive } from './sse/keep-alive.ts'
 // ───── Rate-limit middleware ───────────────────────────────────────────────
 export { rateLimit } from './rate-limit/middleware.ts'
 export { MemoryStore as RateLimitMemoryStore } from './rate-limit/store.ts'
-export type { RateLimitOptions, RateLimitStore } from './rate-limit/types.ts'
+export type { RateLimitMiddleware, RateLimitOptions, RateLimitStore } from './rate-limit/types.ts'
 
 // ───── CSRF middleware ─────────────────────────────────────────────────────
 export { csrfMiddleware, IngeniumCsrfError } from './csrf/middleware.ts'

@@ -53,6 +53,56 @@ export function buildIdempotencyCacheKey(
 }
 
 /**
+ * The request path as the router reads it, so that every spelling of one route
+ * shares a key: empty segments dropped (`//pay/`), and each segment
+ * percent-decoded the way a route parameter is, an undecodable escape staying
+ * as written. Keyed on the raw path, `/pay`, `/pay/` and `//pay` ran the
+ * handler once each for a single `Idempotency-Key`.
+ *
+ * A `%` or `/` INSIDE a decoded segment is escaped again. Without that,
+ * `/files/a%2Fb` (one segment) and `/files/a/b` (two) would be joined into the
+ * same string, and two different routes would answer for each other.
+ *
+ * A path without escapes or doubled slashes comes out unchanged, so keys stored
+ * by earlier versions stay valid.
+ *
+ * @internal Exposed for tests; not a public API.
+ */
+export function idempotencyRoutePath(path: string): string {
+  let out = ''
+  for (const raw of path.split('/')) {
+    if (raw.length === 0) continue
+    let segment = raw
+    if (raw.indexOf('%') !== -1) {
+      try {
+        segment = decodeURIComponent(raw)
+      } catch {
+        // Not valid UTF-8 escapes: the router hands the text to the handler as is.
+      }
+      segment = segment.replace(/[%/]/g, (c) => (c === '%' ? '%25' : '%2F'))
+    }
+    out += '/' + segment
+  }
+  return out === '' ? '/' : out
+}
+
+/** RFC 9110 `token`: what a header name or a method may consist of. */
+const TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+
+/** `value` trimmed, or a TypeError: a name that can never match is a silent off switch. */
+function tokenOption(option: string, value: unknown): string {
+  const token = typeof value === 'string' ? value.trim() : ''
+  if (!TOKEN_RE.test(token)) {
+    throw new TypeError(
+      `idempotency: \`${option}\` must be ${option === 'header' ? 'a header name' : 'a list of HTTP methods'}, got ${
+        typeof value === 'string' ? JSON.stringify(value) : String(value)
+      }`,
+    )
+  }
+  return token
+}
+
+/**
  * Upper bound on the `Idempotency-Key` header length. The key is embedded
  * verbatim in the cache key and retained in the store for the full TTL, so an
  * unbounded value lets a client cache arbitrarily large keys → memory DoS.
@@ -301,8 +351,17 @@ async function assertSameRequest(ctx: IngeniumContext, cached: CachedResponse): 
   }
 }
 
-/** Replay a cached response onto a fresh `ctx`. */
+/**
+ * Replay a cached response onto a fresh `ctx`.
+ *
+ * Writes the fields directly, so the late-write guard on `ctx.json()` and the
+ * others does not see it. A retry that timed out while it waited for the
+ * original, or for the store, has been answered 503 by now; replaying onto it
+ * would put this status and these headers on that answer, or replace it if the
+ * app's `onError` is still running.
+ */
 function replay(ctx: IngeniumContext, cached: CachedResponse): void {
+  if (ctx._timedOut) return
   ctx._statusCode = cached.statusCode
   // Overlay, not replace: what outer middleware already set (CORS, a refreshed
   // cookie) belongs to this request and would otherwise be lost.
@@ -333,7 +392,8 @@ function replay(ctx: IngeniumContext, cached: CachedResponse): void {
  * Behavior:
  * - Non-mutating method or missing header → pass through.
  * - Mutating method WITH header:
- *   1. Build cache key: `<scope>:<method>:<path>:<idempotency-key>`.
+ *   1. Build cache key: `<scope>:<method>:<path>:<idempotency-key>`, with the
+ *      path as the router reads it, so `/pay`, `/pay/` and `//pay` share one.
  *   2. Cache hit → replay the cached (status, headers, body) and set
  *      `Idempotent-Replayed: true`. Handler does NOT run.
  *   3. Cache miss → run handler. If the response is cacheable (i.e. not a
@@ -367,11 +427,23 @@ export function idempotencyMiddleware(opts: IdempotencyOptions = {}): IngeniumMi
   const scopeFn: (ctx: IngeniumContext) => string | typeof ANON_SCOPE | Promise<string> =
     opts.scope ?? defaultScope
 
+  // Both are matched against values Node has already normalized (`ctx.method`
+  // is upper case, header names lower case). `methods: ['post']` or
+  // `header: ''` would otherwise never match, and the middleware would let
+  // every request through without a word.
+  const methods: unknown = opts.methods ?? DEFAULT_METHODS
+  if (!Array.isArray(methods) || methods.length === 0) {
+    throw new TypeError(
+      `idempotency: \`methods\` must be a non-empty list of HTTP methods, got ${
+        Array.isArray(methods) ? '[]' : String(methods)
+      }`,
+    )
+  }
   const resolved: ResolvedIdempotencyOptions = {
-    header: (opts.header ?? 'Idempotency-Key').toLowerCase(),
+    header: tokenOption('header', opts.header ?? 'Idempotency-Key').toLowerCase(),
     store: opts.store ?? new IdempotencyMemoryStore(),
     ttlMs: (opts.ttlSeconds ?? 86_400) * 1000,
-    methodSet: new Set(opts.methods ?? DEFAULT_METHODS),
+    methodSet: new Set(methods.map((m) => tokenOption('methods', m).toUpperCase() as HttpMethod)),
     cacheable: opts.cacheable ?? DEFAULT_CACHEABLE,
     verifyRequest: opts.verifyRequest ?? true,
   }
@@ -433,11 +505,16 @@ export function idempotencyMiddleware(opts: IdempotencyOptions = {}): IngeniumMi
       return next()
     }
 
-    // Collision-safe composite key (see buildIdempotencyCacheKey).
-    const cacheKey = buildIdempotencyCacheKey(scope, ctx.method, ctx.path, headerValue)
+    // Collision-safe composite key (see buildIdempotencyCacheKey), on the path
+    // as the router reads it rather than as the client happened to spell it.
+    const cacheKey = buildIdempotencyCacheKey(scope, ctx.method, idempotencyRoutePath(ctx.path), headerValue)
 
     const serve = async (cached: CachedResponse): Promise<void> => {
+      // Timed out while waiting for the original or for the store: the client
+      // has its 503. Do not read its body or throw into a finished request.
+      if (ctx._timedOut) return
       if (resolved.verifyRequest) await assertSameRequest(ctx, cached)
+      if (ctx._timedOut) return
       if (cached.headers[META_UNKNOWN] !== undefined) {
         throw new IngeniumError(
           409,

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -6,7 +6,6 @@ import { connect } from 'node:net'
 import { execFileSync } from 'node:child_process'
 import { ingenium } from '../src/index.ts'
 import { hasWindowsPathSyntax, staticMiddleware } from '../src/static/middleware.ts'
-import { IngeniumContext } from '../src/context/context.ts'
 import type { ListeningServer } from '../src/transport/types.ts'
 import type { StaticOptions } from '../src/static/types.ts'
 
@@ -138,18 +137,6 @@ describe('static options', () => {
 })
 
 describe('security: files that change while being served', () => {
-  const ctxFor = (p: string): IngeniumContext => {
-    const ctx = new IngeniumContext()
-    ctx.path = p
-    return ctx
-  }
-  const bodyOf = async (ctx: IngeniumContext): Promise<string> => {
-    if (ctx._body.kind !== 'stream') throw new Error(`no stream: ${ctx._body.kind}`)
-    let out = ''
-    for await (const c of ctx._body.data) out += String(c)
-    return out
-  }
-
   it('a file that grows sends exactly Content-Length bytes', async () => {
     const log = path.join(root, 'log.txt')
     fs.writeFileSync(log, 'line1\n')
@@ -175,26 +162,8 @@ describe('security: files that change while being served', () => {
     }
   })
 
-  it('a symlink swapped in after the check is not followed', async () => {
-    const victim = path.join(root, 'swap.txt')
-    fs.writeFileSync(victim, 'inside')
-    // `realpath` has answered for the last time once nosniff is being decided;
-    // swap the file at that point, which is after the check and before the open.
-    const ctx = ctxFor('/swap.txt')
-    const set = ctx.set.bind(ctx)
-    ctx.set = ((name: string, value: string) => {
-      if (name === 'accept-ranges') {
-        fs.rmSync(victim)
-        fs.symlinkSync(path.join(base, 'outside.txt'), victim)
-      }
-      return set(name, value)
-    }) as typeof ctx.set
-    const next = vi.fn(async () => {})
-    await staticMiddleware(root)(ctx, next)
-    expect(ctx._body.kind === 'stream' ? await bodyOf(ctx) : 'nothing').not.toBe('outside')
-    expect(next).toHaveBeenCalledTimes(1)
-    expect(ctx.getHeader('etag')).toBeUndefined()
-  })
+  // A file swapped for a symlink between the check and the open: see
+  // security-static-dir-swap.test.ts, which can place the swap exactly there.
 
   it.runIf(process.platform !== 'win32')('a FIFO does not hang the request', async () => {
     execFileSync('mkfifo', [path.join(root, 'pipe')])

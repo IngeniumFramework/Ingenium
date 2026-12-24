@@ -299,7 +299,14 @@ export class IngeniumApp implements PluginTarget {
    * dispatched context only when non-empty (per-request field write avoided
    * for the common case of "no cookie secrets configured").
    */
-  private readonly _cookieSecrets: readonly string[]
+  readonly #cookieSecrets: readonly string[]
+  /**
+   * @internal A private field behind a getter, like the copy on each context:
+   * `console.log(ctx)` prints the app it belongs to, own fields included.
+   */
+  get _cookieSecrets(): readonly string[] {
+    return this.#cookieSecrets
+  }
   /** @internal Whether `cookieSecrets` was configured — caches the truthy check. */
   private readonly _hasCookieSecrets: boolean
 
@@ -360,7 +367,7 @@ export class IngeniumApp implements PluginTarget {
     // the array reference is shared across every request — accidental mutation
     // anywhere would silently change the verify set for the whole app.
     const rawSecrets = options.cookieSecrets
-    this._cookieSecrets = Object.freeze(
+    this.#cookieSecrets = Object.freeze(
       rawSecrets === undefined
         ? []
         : Array.isArray(rawSecrets)
@@ -369,12 +376,12 @@ export class IngeniumApp implements PluginTarget {
     )
     // `cookieSecrets: process.env.SECRET ?? ''` signs with an empty HMAC key,
     // which anyone can reproduce. Fail at boot instead.
-    for (const secret of this._cookieSecrets) {
+    for (const secret of this.#cookieSecrets) {
       if (typeof secret !== 'string' || secret.length === 0) {
         throw new TypeError('ingenium: cookieSecrets entries must be non-empty strings')
       }
     }
-    this._hasCookieSecrets = this._cookieSecrets.length > 0
+    this._hasCookieSecrets = this.#cookieSecrets.length > 0
     // These two are stable for the lifetime of the app.
     this._hasTimeout = this._requestTimeoutMs !== undefined
     this._hasTrustProxy = (options.trustProxy ?? false) !== false
@@ -1089,7 +1096,7 @@ export class IngeniumApp implements PluginTarget {
     // returns the default empty-array initialised at class-field stamp time).
     // We don't reset this between requests because it's app-wide config — the
     // reassignment is idempotent against the same frozen array reference.
-    if (this._hasCookieSecrets) ctx._cookieSecrets = this._cookieSecrets
+    if (this._hasCookieSecrets) ctx._cookieSecrets = this.#cookieSecrets
     // Unconditional: one field store of a constant, cheaper than a flag check
     // that could go stale when a queue is registered between composes.
     ctx._queues = this._queues
@@ -1120,62 +1127,97 @@ export class IngeniumApp implements PluginTarget {
 
     // All booleans below are pre-computed at compose() time — no per-request
     // `.hasAny()` array scans. See `_recomputeDispatchFlags`.
-    const hooks = this._hooks
-    const decorators = this._decorators
-
     try {
-      if (this._hasOnRequest) {
-        await hooks.runOnRequest(ctx)
-      }
-      if (this._hasDecorators) {
-        decorators.applyTo(ctx)
-      }
-
-      const match = this.trie.find(ctx.method, ctx.path)
-      if ('handler' in match) {
-        // Only assign params when the route actually has them — otherwise
-        // ctx.params already points at the frozen empty sentinel from reset.
-        if (match.params !== EMPTY_PARAMS) {
-          ctx.params = match.params as never
-        }
-        // Wrap the dispatch in a wall-clock race AND a closure-bound
-        // late-write guard on the response writers. The race is HTTP-
-        // request-scoped only — WS / SSE upgrades bypass this path because
-        // they're dispatched through their own adapters and never resolve
-        // back to a normal HTTP response. See `withEpochGuard` for the
-        // mechanism that prevents orphaned handlers from corrupting the
-        // next request bound to this same pooled context instance.
-        if (this._hasTimeout) {
-          await withEpochGuard(ctx, this._requestTimeoutMs as number, () => match.handler(ctx))
-        } else {
-          await match.handler(ctx)
-        }
-
-        if (this._hasOnResponse) {
-          await hooks.runOnResponse(ctx)
-        }
-        return
-      }
-      // Miss, but middleware that serves paths itself (e.g. `ingenium.static()`)
-      // expects to run on requests that don't match a registered route. If it
-      // writes the response we're done; otherwise the original 404/405 surfaces.
-      const miss = missToError(match)
       if (this._hasTimeout) {
-        await withEpochGuard(ctx, this._requestTimeoutMs as number, () => this.runFallback(ctx, miss))
+        // One deadline and one late-write guard for hooks, handler and fallback
+        // alike. `onRequest` and `onResponse` hooks used to run outside it, so a
+        // hook waiting on a dead backend held the request forever. WS and SSE
+        // upgrades never come through here. See `withEpochGuard` for how an
+        // orphaned handler is kept from corrupting the next request.
+        await withEpochGuard(ctx, this._requestTimeoutMs as number, () => this.dispatchFull(ctx))
       } else {
-        await this.runFallback(ctx, miss)
-      }
-      if (this._hasOnResponse) {
-        await hooks.runOnResponse(ctx)
+        await this.dispatchFull(ctx)
       }
     } catch (err) {
+      if (this._hasTimeout) {
+        await this.reportErrorWithin(err, ctx, this._requestTimeoutMs as number)
+        return
+      }
       // Observation hook fires BEFORE the error boundary writes a response.
       // The boundary still owns the actual response — these hooks cannot
       // swallow or replace the error.
       if (this._hasOnError) {
-        await hooks.runOnError(err, ctx)
+        await this._hooks.runOnError(err, ctx)
       }
       await this.handleError(err, ctx)
+    }
+  }
+
+  /**
+   * The full path's dispatch. All booleans are pre-computed at compose() time —
+   * no per-request `.hasAny()` array scans. See `_recomputeDispatchFlags`.
+   */
+  private async dispatchFull(ctx: IngeniumContext): Promise<void> {
+    if (this._hasOnRequest) {
+      await this._hooks.runOnRequest(ctx)
+    }
+    if (this._hasDecorators) {
+      this._decorators.applyTo(ctx)
+    }
+
+    const match = this.trie.find(ctx.method, ctx.path)
+    if ('handler' in match) {
+      // Only assign params when the route actually has them — otherwise
+      // ctx.params already points at the frozen empty sentinel from reset.
+      if (match.params !== EMPTY_PARAMS) {
+        ctx.params = match.params as never
+      }
+      await match.handler(ctx)
+    } else {
+      // Miss, but middleware that serves paths itself (e.g. `ingenium.static()`)
+      // expects to run on requests that don't match a registered route. If it
+      // writes the response we're done; otherwise the original 404/405 surfaces.
+      await this.runFallback(ctx, missToError(match))
+    }
+    // Not for a request that timed out: this would be its orphan arriving late,
+    // after the 503 and the `onError` hooks, and metrics would count it twice.
+    if (this._hasOnResponse && !ctx._timedOut) {
+      await this._hooks.runOnResponse(ctx)
+    }
+  }
+
+  /**
+   * Error reporting for apps with `requestTimeoutMs`: `onError` hooks and
+   * `app.onError` get one more period of it, then the request is answered
+   * without them. An error handler that waits on the backend whose failure it
+   * is reporting would otherwise hold the request, and its socket, forever.
+   */
+  private async reportErrorWithin(err: unknown, ctx: IngeniumContext, timeoutMs: number): Promise<void> {
+    const settled = await settlesWithin(timeoutMs, async () => {
+      if (this._hasOnError) await this._hooks.runOnError(err, ctx)
+      await this.handleError(err, ctx)
+    })
+    if (settled) return
+    // The handler is still running and may write later. As after a dispatch
+    // timeout, the context must never be handed to another request.
+    ctx._epoch++
+    ctx._timedOut = true
+    // What it has already written stands; only a missing response is filled in.
+    if (!ctx._written) {
+      resetResponseForError(ctx)
+      try {
+        writeDefaultError(err, ctx)
+      } catch {
+        writeLastResortError(ctx)
+      }
+    }
+    try {
+      process.emitWarning(
+        `Error handling took longer than requestTimeoutMs (${timeoutMs}ms); the request was answered without waiting for it`,
+        { type: 'IngeniumTimeoutWarning' },
+      )
+    } catch {
+      // process.emitWarning can throw in unusual runtimes (workers); swallow.
     }
   }
 
@@ -1191,6 +1233,13 @@ export class IngeniumApp implements PluginTarget {
   }
 
   private async handleError(err: unknown, ctx: IngeniumContext): Promise<void> {
+    // `ctx.set('location', url); ctx.halt(302)` and a content type set before
+    // `ctx.halt(404, html)` describe the halt response itself, not an abandoned
+    // one, so they survive the reset below when the halt is what gets written.
+    const thrown = err
+    const haltLocation = err instanceof IngeniumHaltError ? ctx._headers['location'] : undefined
+    const haltType =
+      err instanceof IngeniumHaltError && err.bodyShape === 'text' ? ctx._headers['content-type'] : undefined
     // Whatever the failed handler had started must not frame the error body.
     resetResponseForError(ctx)
     if (this.errorHandler) {
@@ -1215,18 +1264,15 @@ export class IngeniumApp implements PluginTarget {
       }
     }
     try {
+      if (err === thrown) {
+        if (haltLocation !== undefined) ctx._headers['location'] = haltLocation
+        if (haltType !== undefined) ctx._headers['content-type'] = haltType
+      }
       writeDefaultError(err, ctx)
     } catch {
       // The error itself cannot be rendered (`ctx.halt(422, { n: 1n })`, a
-      // throwing getter). Written directly because the helpers may be what failed.
-      resetResponseForError(ctx)
-      ctx._statusCode = 500
-      ctx._headers['content-type'] = 'application/json; charset=utf-8'
-      ctx._body = {
-        kind: 'string',
-        data: '{"error":"Internal Server Error","code":"INTERNAL_ERROR"}',
-      }
-      ctx._written = true
+      // throwing getter).
+      writeLastResortError(ctx)
     }
   }
 
@@ -1498,6 +1544,39 @@ function renameParams(
     ctx.params = params
     return handler(ctx)
   }
+}
+
+/** Written directly, because the response helpers may be what failed. */
+function writeLastResortError(ctx: IngeniumContext): void {
+  resetResponseForError(ctx)
+  ctx._statusCode = 500
+  ctx._headers['content-type'] = 'application/json; charset=utf-8'
+  ctx._body = {
+    kind: 'string',
+    data: '{"error":"Internal Server Error","code":"INTERNAL_ERROR"}',
+  }
+  ctx._written = true
+}
+
+/**
+ * Whether `fn` settles within `ms`. A rejection inside that time is passed on;
+ * a later one is dropped, since the caller has moved on by then.
+ */
+function settlesWithin(ms: number, fn: () => Promise<void>): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    const timer = setTimeout(() => resolve(false), ms)
+    timer.unref?.()
+    fn().then(
+      () => {
+        clearTimeout(timer)
+        resolve(true)
+      },
+      (err: unknown) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
 }
 
 function writeDefaultError(err: unknown, ctx: IngeniumContext): void {

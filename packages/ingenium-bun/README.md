@@ -40,10 +40,13 @@ bun run server.ts
 `new BunAdapter({ idleTimeoutSeconds: 60 })` closes connections that see no
 traffic for that long (0 to 255, default 120, `0` disables). Bun's own default is
 10 seconds, which would also cut off any handler that takes longer to answer.
-Event streams are exempt.
+Event streams are exempt while they are open.
 
-`server.close()` refuses new connections and waits for requests in flight. With
+`server.close()` refuses new connections and waits for requests in flight.
+Connections without a request, such as a browser preconnect, are closed. With
 `gracefulTimeoutMs` the remaining connections are closed after that time.
+
+Known limit: on Linux, Bun 1.5 keeps a connection that never sent a request open after `close()` has resolved, until its client leaves, the idle timeout ends it or the process exits. `close()` itself does not wait for it.
 
 ## How it works
 
@@ -72,6 +75,10 @@ running on `node:http`. On each request, the adapter:
 
 ## Known limitations
 
+- When a handler does not read the request body, or the body is over the limit,
+  Bun keeps receiving the rest and throws it away until the idle timeout. There is
+  no limit on its size. Without a proxy that limits request bodies, keep
+  `idleTimeoutSeconds` low and not `0`.
 - Handlers that rely on Node-only stream APIs (e.g. `.unshift`, raw socket
   access, `IncomingMessage` quirks) may behave differently under Bun.
 - `req.body` is exposed as a Node `Readable` for compatibility with the rest

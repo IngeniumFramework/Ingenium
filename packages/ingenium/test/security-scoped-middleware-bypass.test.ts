@@ -91,6 +91,17 @@ describe('security: scoped middleware on dynamic routes', () => {
     ['/:tenant/admin', '/acme/*rest', '/acme/admin/x'],
     ['/:tenant/admin', '/acme/*rest', '/acme/%61dmin'],
     ['/:tenant/admin', '/acme/:page', '/acme/admin'],
+    // the router's reading: split first, then decode each segment
+    ['/:lang/admin', '/:lang/:page', '/e%2Fn/%61dmin'],
+    ['/:lang/admin', '/*', '/e%2Fn/admin'],
+    ['/a%2Fb', '/:x/y', '/a%2Fb/y'],
+    // a literal route written in another letter case
+    ['/admin', '/Admin/panel', '/Admin/panel'],
+    ['/admin', '/ADMIN/*rest', '/ADMIN/x'],
+    ['/Admin', '/admin/panel', '/admin/panel'],
+    // no leading slash: the router does not need one
+    ['/admin', '/:section/report', 'admin/report'],
+    ['/admin', '/*', 'admin'],
     // wildcards and stray slashes in the prefix
     ['/admin/*', '/admin/x', '/admin/x'],
     ['/admin/*', '/admin', '/admin'],
@@ -114,6 +125,8 @@ describe('security: scoped middleware on dynamic routes', () => {
     ['/:lang?/admin', '/:a/:b', '/en/other'],
     ['/users/:id?', '/*', '/usersx'],
     ['/admin', '/*', '/x#/admin'],
+    ['/admin', '/Admin2/panel', '/Admin2/panel'],
+    ['/:lang/admin', '/:lang/:page', '/e%2Fn/other'],
     // a constraint also rules out literal route segments
     ['/users/:id(\\d+)', '/users/me', '/users/me'],
     ['/users/:id(\\d+)', '/users/me/*rest', '/users/me/a%20b'],

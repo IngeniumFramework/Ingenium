@@ -57,8 +57,18 @@ running, for example because the client aborted an upload. The client then gets 
 response of the middleware. Whatever the handler writes later is dropped. The
 handler itself is not cancelled, as with `requestTimeoutMs`.
 
+## What does not carry over
+
+Properties a middleware adds to `req` (`req.user`, `req.body`, `req.cookies`) are
+copied into `ctx.state`. Changes to `req.method`, `req.url`, `req.query` and
+`req.headers` are not: Ingenium handlers read those from `ctx`, which keeps what the
+client sent. A middleware that sanitizes by deleting keys from `req.query`, or
+`method-override`, therefore runs without an error and has no effect. Do that work
+in an Ingenium middleware. Outside production the first such change emits an
+`IngeniumCompatWarning`.
+
 See [`COMPATIBILITY.md`](./COMPATIBILITY.md) for the full matrix, per-middleware
-notes, and how the shim works.
+notes, the other limits, and how the shim works.
 
 ## Exports
 

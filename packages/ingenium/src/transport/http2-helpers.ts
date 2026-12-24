@@ -146,6 +146,7 @@ export function rejectH2IfContentLengthTooBig(
       code: 'PAYLOAD_TOO_LARGE',
     })
     refuseUpload(stream)
+    reapOnceClosed(stream)
   } catch {
     abortStream(stream)
   }
@@ -191,6 +192,30 @@ function respondJson(
  */
 function abortStream(stream: ServerHttp2Stream): void {
   if (!stream.destroyed) stream.destroy(new Error('response aborted'))
+}
+
+/**
+ * Destroy a stream that the client has closed but Node has not let go of.
+ *
+ * A client may send HEADERS without END_STREAM and then RST_STREAM(NO_ERROR).
+ * Node keeps such a stream until its request body has been read to the end and
+ * its response has been flushed. If response data was already waiting when the
+ * reset arrived, Node 20 and 22 never flush it (the stream is closed) and so
+ * never destroy the stream. It then counted as a request in progress for good:
+ * the session could not idle out, and only the stall timer of the pending write
+ * ever removed it, which may be disabled. Node 24 destroys it by itself.
+ *
+ * `closed` means that nothing more can be sent, so once the request side has
+ * ended there is nothing left to wait for. Call this after the response has
+ * been handed over: before that Node still finishes the stream on its own.
+ */
+export function reapOnceClosed(stream: ServerHttp2Stream): void {
+  if (stream.destroyed) return
+  const reap = (): void => {
+    if (stream.closed && !stream.destroyed) stream.destroy()
+  }
+  if (stream.readableEnded) reap()
+  else stream.once('end', reap)
 }
 
 /** Answer with a generic 500, or reset the stream if the headers are already out. */

@@ -39,7 +39,9 @@ export interface IdempotencyOptions {
   /**
    * Header name carrying the idempotency key. Comparison is
    * case-insensitive (Node lowercases header names automatically).
-   * Default `'Idempotency-Key'`.
+   * Default `'Idempotency-Key'`. Anything that is not a header name, such as
+   * an empty string from an unset variable, throws a `TypeError`: it could
+   * never match and would turn the middleware off unnoticed.
    */
   header?: string
 
@@ -65,7 +67,8 @@ export interface IdempotencyOptions {
    * HTTP methods eligible for idempotency caching. Default: `['POST',
    * 'PATCH', 'DELETE']` — only mutating methods. Safe methods (GET/HEAD/
    * OPTIONS) and idempotent-by-spec PUT are skipped by default; opt in by
-   * extending this list if you need PUT semantics cached too.
+   * extending this list if you need PUT semantics cached too. Case does not
+   * matter (`'post'` is `'POST'`); an empty list throws a `TypeError`.
    */
   methods?: readonly HttpMethod[]
 

@@ -182,7 +182,7 @@ interface MultipartResult {
 | Throw | Cause |
 |---|---|
 | `IngeniumPayloadTooLargeError` | Body exceeds `maxBytes`, a file exceeds `maxFileSize`, OR a text field exceeds `maxFieldSize`. |
-| `IngeniumBadRequestError` | Too many files / fields, disallowed MIME prefix, missing/wrong `Content-Type`, missing boundary, malformed body. |
+| `IngeniumBadRequestError` | Too many files / fields, disallowed MIME prefix, missing/wrong `Content-Type`, missing boundary, malformed body. Malformed includes a part with a repeated `Content-Disposition` or `Content-Type` header, and text after a quoted parameter value. |
 
 ## Schema types
 

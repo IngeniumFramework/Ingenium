@@ -132,7 +132,7 @@ All setters are chainable (return `this`).
 
 ### `status(code: number): this`
 
-Set the HTTP status code. Does not write the response by itself; pair with a writer or with a value-returning handler.
+Set the HTTP status code. Does not write the response by itself; pair with a writer or with a value-returning handler. A handler that sets a status and returns nothing sends it with an empty body.
 
 ```ts
 ctx.status(201).set('x-trace-id', 'abc')
@@ -201,7 +201,7 @@ app.get('/users/:id', async (ctx) => {
 })
 ```
 
-A string is sent as text, an object as JSON. Without a body the client gets `{ error, code: 'HALT' }`. `halt` goes through `app.onError`, and a `catch` around it catches it.
+A string is sent as text, an object as JSON. Without a body the client gets `{ error, code: 'HALT' }`. A `Location` header you set before stays, and so does a `Content-Type` if the body is a string. `halt` goes through `app.onError`, and a `catch` around it catches it.
 
 ---
 
@@ -251,4 +251,4 @@ If you reach into a context after release (don't), you'll see a fresh-looking in
 
 This is safe and costs one allocation per request. Values in `ctx.state` do not have this cost.
 
-`JSON.stringify(ctx)` gives only `{ method, url, status }`. `console.log(ctx)` prints everything, including request headers and cookie secrets, so do not log contexts.
+`JSON.stringify(ctx)` gives only `{ method, url, status }`. `console.log(ctx)` prints everything, including request headers with their cookies and tokens, so do not log contexts. Cookie secrets are not printed.

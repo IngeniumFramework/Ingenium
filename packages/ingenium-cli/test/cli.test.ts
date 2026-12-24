@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   mkdirSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -221,6 +222,49 @@ describe('ingenium new — overwrite protection', () => {
     const out = runCli(['new', 'forceapp', '--force'], workDir)
     expect(out.status).toBe(0)
     expect(existsSync(join(target, 'package.json'))).toBe(true)
+  })
+})
+
+// Creating symlinks needs elevated rights on Windows.
+describe.skipIf(process.platform === 'win32')('ingenium new: symbolic links', () => {
+  it('never writes through a linked target, with or without --force', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'ingenium-cli-outside-'))
+    try {
+      writeFileSync(join(outside, 'package.json'), '{"name":"victim"}')
+      symlinkSync(outside, join(workDir, 'linked'))
+      for (const args of [['new', 'linked'], ['new', 'linked', '--force']]) {
+        const out = runCli(args, workDir)
+        expect(out.status).toBe(1)
+        expect(out.stderr).toContain('refusing to write through a symbolic link')
+      }
+      expect(readdirSync(outside)).toEqual(['package.json'])
+      expect(readFileSync(join(outside, 'package.json'), 'utf8')).toBe('{"name":"victim"}')
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('never writes through a linked @scope folder', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'ingenium-cli-outside-'))
+    try {
+      symlinkSync(outside, join(workDir, '@linked'))
+      const out = runCli(['new', '@linked/app'], workDir)
+      expect(out.status).toBe(1)
+      expect(out.stderr).toContain('refusing to write through a symbolic link')
+      expect(readdirSync(outside)).toEqual([])
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('ingenium new: names Windows reserves', () => {
+  it.each(['con', 'nul', 'aux', 'com1', 'lpt1', 'con.txt', 'my-api.'])('refuses %s', (name) => {
+    const out = runCli(['new', name], workDir)
+    expect(out.status).toBe(1)
+    expect(out.stderr).toMatch(/reserved device name on Windows|ends in a dot/)
+    // Not `existsSync`: on Windows a device name "exists" in every folder.
+    expect(readdirSync(workDir)).not.toContain(name)
   })
 })
 

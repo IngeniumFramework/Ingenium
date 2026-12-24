@@ -2,9 +2,10 @@
  * WebSocket registrar — the small piece of state that holds path → handler
  * mappings and knows how to wire `'upgrade'` on a Node `http.Server`.
  *
- * Design: the `ws` package is loaded lazily via dynamic `import('ws')` so
- * apps that never use WebSockets pay no cost (no module load, no peer-dep
- * requirement). The first call to `attach()` resolves the import.
+ * Design: the `ws` package is loaded via dynamic `import('ws')` so apps that
+ * never use WebSockets pay no cost (no module load, no peer-dep requirement).
+ * An app with WebSocket routes loads it when its server is attached, see
+ * `./load.ts`.
  */
 
 import type { Server as HttpServer, IncomingMessage } from 'node:http'
@@ -15,6 +16,8 @@ import type { TrustProxy } from '../proxy/trust.ts'
 import { ignoreError } from '../body/limit.ts'
 import { applyRequestTarget, UNKNOWN_PEER } from '../transport/request-target.ts'
 import { describeError, warnSafely } from '../util/warn.ts'
+import { guardListeners } from './listeners.ts'
+import { loadWs, type WsModule } from './load.ts'
 import type {
   WebSocketHandler,
   WebSocketHandlerOptions,
@@ -50,6 +53,8 @@ export interface WsRegistrarOptions {
   prepareContext?: (ctx: IngeniumContext) => void
   /** Upgrade-handshake deadline in ms. Default 10_000. `0` disables. */
   handshakeTimeoutMs?: number
+  /** @internal Replaces the loader of the `ws` package, for tests. */
+  loadWs?: () => Promise<WsModule>
 }
 
 /**
@@ -75,13 +80,12 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
   const trustProxy = options.trustProxy ?? false
   const cookieSecrets = options.cookieSecrets ?? []
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
+  const load = options.loadWs ?? loadWs
   const routes: Map<string, WsRoute> = new Map()
   let attachedServer: HttpServer | null = null
   // The `ws` `WebSocketServer` instance, lazy-initialized on first upgrade.
   // We use one server per registered path so per-handler options apply.
   const wssByPath: Map<string, unknown> = new Map()
-  // We keep a reference to the `ws` module after the first dynamic import.
-  let wsModule: typeof import('ws') | null = null
 
   // Single shared upgrade listener — installed exactly once.
   let upgradeListener: ((req: IncomingMessage, socket: Socket, head: Buffer) => void) | null = null
@@ -111,6 +115,8 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
       )
     }
     routes.set(path, { path, handler, options: routeOptions })
+    // A route added after listen(): see attach().
+    if (attachedServer !== null) load().catch(ignoreError)
   }
 
   function attach(httpServer: HttpServer): void {
@@ -119,6 +125,10 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
       throw new Error('ingenium.ws: registrar already attached to a different http.Server')
     }
     attachedServer = httpServer
+    // Before the server accepts connections, not during the first upgrade. Not
+    // for an app without routes, which may leave upgrades to another library
+    // and not have `ws` at all. A failure is reported by the loader.
+    if (routes.size > 0) load().catch(ignoreError)
 
     upgradeListener = (req, socket, head) => {
       // Once 'upgrade' fires Node has let go of the socket, including its error
@@ -201,21 +211,14 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
       return
     }
 
-    // Lazy-load `ws`. On the first upgrade, dynamically import. If `ws`
-    // isn't installed, give a clear actionable error and tear the socket
-    // down: apps that wired `app.ws(...)` without installing the peer
-    // dep should learn about it the moment a client tries to connect.
-    if (wsModule === null) {
-      try {
-        wsModule = await import('ws')
-      } catch {
-        warnSafely(
-          'ingenium: app.ws() was called but the `ws` package is not installed. ' +
-            'Install it with `npm install ws` (and `@types/ws` for TypeScript).',
-        )
-        socket.destroy()
-        return
-      }
+    // Normally loaded long ago, by attach(). Without `ws` there is nothing to
+    // answer with; the loader has said why.
+    let wsModule: WsModule
+    try {
+      wsModule = await load()
+    } catch {
+      socket.destroy()
+      return
     }
 
     // The client may have left, or the server may have been closed, while we
@@ -252,10 +255,17 @@ export function createWebSocketRegistrar(options: WsRegistrarOptions = {}): WsRe
       // process with a few bytes. `ws` closes the connection by itself, and a
       // handler's own 'error' listener still fires.
       ws.on('error', ignoreError)
+      let failed = false
       const fail = (what: string, err: unknown): void => {
-        warnSafely(`ingenium.ws: handler for ${route.path} ${what}: ${describeError(err)}`)
+        // Once per connection. Frames that arrive before the close is through
+        // still reach a listener that throws on each of them, and how much a
+        // client can make the server log must not be up to the client.
+        if (!failed) warnSafely(`ingenium.ws: handler for ${route.path} ${what}: ${describeError(err)}`)
+        failed = true
         try { ws.close(1011, 'handler error') } catch { /* socket may already be dead */ }
       }
+      // Before the handler runs, so that the listeners it adds are covered.
+      guardListeners(ws, fail)
       try {
         const ret = route.handler(ws, ctx)
         if (ret && typeof (ret as Promise<unknown>).then === 'function') {
@@ -332,8 +342,9 @@ function refuseUpgrade(socket: Socket, status: number, reason: string): void {
  * so the listener stays readable and the boolean/string/array/function arms
  * are tested in one place.
  *
- * `true` means same-origin: the `Origin` URL's host (incl. port) must match
- * the request `Host` header. A missing `Origin` (non-browser clients never
+ * `true` means same host: the `Origin` URL's host (incl. port) must match the
+ * request `Host` header. The scheme is not compared, on purpose: see
+ * {@link WebSocketOriginOption}. A missing `Origin` (non-browser clients never
  * send one) is rejected under `true` because we cannot prove same-origin —
  * browser-facing sockets are the threat model here; trusted backend clients
  * should use an explicit allowlist or a custom verifier instead.

@@ -68,13 +68,46 @@ export function samePrefix(a: readonly number[], b: readonly number[], prefix: n
   return a[full]! >> shift === b[full]! >> shift
 }
 
+/** RFC 6052 well-known NAT64 prefix `64:ff9b::/96`, as the first twelve bytes. */
+const NAT64_PREFIX: readonly number[] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/**
+ * The IPv4 address an IPv6 address stands for, when it is one of the forms
+ * that name exactly one IPv4 host; `null` otherwise.
+ *
+ * - `64:ff9b::/96` (NAT64 / SIIT-DC, RFC 6052): how an IPv6-only server sees
+ *   its IPv4 clients. All of them sit in ONE /64, so grouping by /64 gave the
+ *   whole IPv4 internet a single bucket.
+ * - `2002::/16` (6to4): the next 32 bits are the IPv4 address that owns the
+ *   entire /48 behind them. By /64 that host had 65,536 buckets to rotate
+ *   through.
+ *
+ * Neither can be forged to land in someone else's bucket: replies to such an
+ * address are routed to that IPv4 host, so only it can complete a handshake.
+ *
+ * Deliberately NOT unpacked:
+ * - Teredo (`2001::/32`): the client address is in there (inverted), but all
+ *   clients of one Teredo server already share a /64, which errs on the strict
+ *   side, and the protocol is all but gone. Not worth a second parser.
+ * - `64:ff9b:1::/48` (RFC 8215) and operator-chosen NAT64 prefixes: where the
+ *   IPv4 bits sit depends on a prefix length only the operator knows. Use
+ *   `keyGenerator` for those.
+ */
+function embeddedIpv4(bytes: readonly number[]): string | null {
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return bytes.slice(2, 6).join('.')
+  for (let i = 0; i < 12; i++) if (bytes[i] !== NAT64_PREFIX[i]) return null
+  return bytes.slice(12).join('.')
+}
+
 /**
  * Collapse a client address to the unit one subscriber controls.
  *
  * An IPv6 customer is normally handed a whole /64 (or more), so keying a
  * limiter on the full address lets a single host pick a fresh key for every
- * request. IPv4, including the mapped form, is returned as the plain dotted
- * address so both spellings share one key. Unparsable input is returned as is.
+ * request. IPv4, including the mapped form and the IPv6 forms that stand for a
+ * single IPv4 host (see `embeddedIpv4`), is returned as the plain dotted
+ * address so every spelling shares one key and no prefix length applies.
+ * Unparsable input is returned as is.
  */
 export function ipNetworkKey(ip: string, ipv6Prefix: number): string {
   // Plain IPv4 is the common case and needs no parsing.
@@ -82,6 +115,8 @@ export function ipNetworkKey(ip: string, ipv6Prefix: number): string {
   const parsed = parseIp(ip)
   if (parsed === null) return ip
   if (parsed.family === 4) return parsed.bytes.join('.')
+  const embedded = embeddedIpv4(parsed.bytes)
+  if (embedded !== null) return embedded
   if (ipv6Prefix >= 128) return ip
   let hex = ''
   for (let i = 0; i < 16; i++) {

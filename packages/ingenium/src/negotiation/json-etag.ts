@@ -31,7 +31,8 @@ import { IngeniumUnserializableError } from '../errors.ts'
  */
 function strictStringifyForEtag(body: unknown): string {
   try {
-    return JSON.stringify(body) as string
+    // `undefined` has no JSON form; send `null`, as `ctx.json()` does.
+    return (JSON.stringify(body) as string | undefined) ?? 'null'
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     let reason: string

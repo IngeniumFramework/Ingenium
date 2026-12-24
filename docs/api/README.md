@@ -20,7 +20,7 @@ If something in these pages disagrees with the actual source, the source wins â€
 | [compat.md](./compat.md) | `expressCompat()` shim, status matrix pointer |
 | [schema.md](./schema.md) | Standard Schema v1 integration, `isStandardSchema`, detection order |
 
-Coming from an earlier version? See [Upgrading to 0.0.6](../upgrading-to-0.0.6.md).
+Coming from an earlier version? See [Upgrading to 0.0.7](../upgrading-to-0.0.7.md), and [Upgrading to 0.0.6](../upgrading-to-0.0.6.md) if you come from 0.0.5 or earlier.
 
 ## Conventions
 

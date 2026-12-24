@@ -44,14 +44,17 @@ export type ExtractParams<Path extends string> = string extends Path
     : // True for a template such as `${string}/:id`, whose unknown part may
       // hold more params than the ones we can read.
       {} extends Record<Path, 1>
-      ? WithUnknownParams<ExtractNames<DropConstraints<Path>>>
-      : ExtractNames<DropConstraints<Path>>
+      ? WithUnknownParams<ExtractNames<`/${DropConstraints<Path>}`>>
+      : ExtractNames<`/${DropConstraints<Path>}`>
 
-type ExtractNames<Path extends string> = Path extends `${string}:${infer Param}/${infer Rest}`
+// `/:` and `/*`, not a bare `:` or `*`: the router reads either as a marker only
+// at the start of a segment. `/v:version` and `/things:batchGet` are literal
+// routes, and typing `ctx.params.version` there promised a value that is never set.
+type ExtractNames<Path extends string> = Path extends `${string}/:${infer Param}/${infer Rest}`
   ? ParamRecord<Param> & ExtractNames<`/${Rest}`>
-  : Path extends `${string}:${infer Param}`
+  : Path extends `${string}/:${infer Param}`
     ? ParamRecord<Param>
-    : Path extends `${string}*${infer Wild}`
+    : Path extends `${string}/*${infer Wild}`
       ? { [K in Wild extends '' ? 'wildcard' : Wild]: string }
       : EmptyParams
 

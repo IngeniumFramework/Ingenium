@@ -48,6 +48,7 @@ The shim wraps a `(req, res, next)` middleware so it can run inside an Ingenium 
   - If it calls `next()`, the downstream chain runs. When the middleware patched `res.write`/`res.end`, the downstream response is replayed through `res` so the patch takes effect; otherwise the downstream response is left untouched (fast path).
   - If it calls `next(err)`, throws, or returns a promise that rejects, the wrapper rejects to the global `onError` boundary. Errors with a 4xx `status`, such as those of `body-parser`, become an `IngeniumError` with that status; the original is in `err.cause`.
 - Mirrors `req.*` mutations (`req.user`, `req.body`, `req.cookies`, …) back to `ctx.state` before the downstream chain reads them.
+- Changes to `req.method`, `req.url`, `req.query` and `req.headers` are **not** carried over. Middleware that works by rewriting them, such as `method-override`, `hpp` or `express-mongo-sanitize`, has no effect on Ingenium handlers. In development you get an `IngeniumCompatWarning`.
 - Once the request is over the shims are disconnected, so middleware that is still running cannot touch a later request.
 
 ## Compatibility status

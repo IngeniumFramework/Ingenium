@@ -27,7 +27,9 @@ ingenium --help
 
 ### `ingenium new <name>`
 
-Scaffold a new Ingenium project at `./<name>`. The name is also the package name, so npm's rules apply: lowercase letters, digits, `-`, `_` and `.`, starting with a letter or digit. `@scope/name` works; a path such as `../api` does not.
+Scaffold a new Ingenium project at `./<name>`. The name is also the package name, so npm's rules apply: lowercase letters, digits, `-`, `_` and `.`, starting with a letter or digit. `@scope/name` works; a path such as `../api` does not. Names that Windows cannot use for a folder (`con`, `nul`, `com1`, also as `con.txt`) and names that end in a dot are refused on every platform.
+
+The command stops before it writes anything if `./<name>` or the `@scope` folder is a symbolic link.
 
 | Flag | Effect |
 |---|---|
@@ -62,7 +64,7 @@ Prints the help banner.
 | Code | Meaning |
 |---|---|
 | `0` | Success. |
-| `1` | Scaffold failed (filesystem error, target not empty without `--force`). |
+| `1` | Scaffold failed (filesystem error, target not empty without `--force`, target is a symbolic link). |
 | `2` | Bad arguments: unknown command or option, missing or invalid name, `--bun` with `--minimal`. |
 
 ## Examples

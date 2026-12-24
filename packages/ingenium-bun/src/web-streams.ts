@@ -24,6 +24,12 @@ export interface BridgeOptions {
   signal: AbortSignal
   /** The body failed after the response had started. */
   onError(err: unknown): void
+  /**
+   * The body is over, whichever way: it ended, failed, or the client left.
+   * Called once, and before the stream is closed, while the runtime still
+   * knows the request. For what was set up for the duration of the body.
+   */
+  onClose?: (() => void) | undefined
 }
 
 /**
@@ -79,6 +85,7 @@ export function nodeReadableToWebStream(source: Readable, options: BridgeOptions
         source.off('close', onClose)
         options.signal.removeEventListener('abort', stop)
         source.on('error', ignoreError)
+        options.onClose?.()
       }
       options.signal.addEventListener('abort', stop)
       source.on('end', onEnd)

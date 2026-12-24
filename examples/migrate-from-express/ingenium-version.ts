@@ -9,6 +9,7 @@ import {
   ingenium,
   IngeniumError,
   gracefulShutdown,
+  type IngeniumContext,
   type IngeniumMiddleware,
 } from 'ingenium'
 
@@ -17,6 +18,12 @@ const app = ingenium()
 // JSON body parsing — accepted as a no-op for migration ergonomics.
 // Body is actually parsed lazily via `ctx.body.json()` inside the handler.
 app.use(ingenium.json())
+
+// `express.json()` parses a body only if the request says it is JSON, and
+// leaves `req.body` as {} otherwise. `ctx.body.json()` parses whatever arrives
+// and does not look at the header, so a handler that cares checks it itself.
+const isJson = (ctx: IngeniumContext): boolean =>
+  /^application\/json\s*(;|$)/i.test(ctx.headers['content-type'] ?? '')
 
 // Logger middleware.
 const logger: IngeniumMiddleware = async (ctx, next) => {
@@ -39,7 +46,8 @@ app.get('/users/:id', (ctx) => {
 })
 
 app.post('/users', async (ctx) => {
-  const body = await ctx.body.json<{ id?: unknown; name?: unknown }>()
+  type NewUser = { id?: unknown; name?: unknown } | null
+  const body: NewUser = isJson(ctx) ? await ctx.body.json<NewUser>() : {}
   if (typeof body?.id !== 'string' || typeof body?.name !== 'string') {
     ctx.json({ error: 'id and name must be strings' }, 400)
     return

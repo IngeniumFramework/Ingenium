@@ -123,9 +123,9 @@ describe('memory', () => {
       await mine.fail(job!.id).catch(() => {})
       link.down = false
     }
-    const { held, lapsing } = mine as unknown as Record<'held' | 'lapsing', Map<string, string>>
+    const { held, settled } = mine as unknown as Record<'held' | 'settled', Map<string, string>>
     expect(held.size).toBe(0)
-    expect(lapsing.size).toBe(1_000)
+    expect(settled.size).toBe(1_000)
   })
 })
 

@@ -15,9 +15,11 @@ export type OnServerReady = (httpServer: HttpServer) => void | (() => void)
 export interface NodeAdapterOptions {
   /**
    * Disconnect a client that has stopped reading its response for this long
-   * (ms). Default 120_000. `0` disables. Only counts while data is waiting to be
-   * sent, so slow handlers and quiet event streams are unaffected, and so is a
-   * slow client that keeps reading.
+   * (ms). Default 120_000. `0` disables. Only counts while data of that response
+   * is waiting to be sent, so slow handlers, quiet event streams and idle
+   * keep-alive connections are unaffected. A slow client is fine as long as it
+   * takes 64 KB per timeout, which is also why bodies larger than that are
+   * written in pieces of 64 KB.
    */
   responseStallTimeoutMs?: number
 }

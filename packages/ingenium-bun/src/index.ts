@@ -22,6 +22,8 @@ interface BunServer {
   stop(closeActiveConnections?: boolean): Promise<void> | void
   requestIP(req: Request): { address: string } | null
   timeout(req: Request, seconds: number): void
+  /** Requests whose response is not fully written yet. Not on every runtime that imitates Bun. */
+  pendingRequests?: number
 }
 
 /**
@@ -48,7 +50,9 @@ export interface BunAdapterOptions {
   /**
    * Seconds a connection may go without traffic before Bun closes it, 0 to 255
    * (`0` disables). Default 120. Bun's own default is 10, which cuts off any
-   * handler that takes longer than that to answer. Event streams are exempt.
+   * handler that takes longer than that to answer. Event streams are exempt
+   * while they are open; the timeout applies to their connection again once
+   * the stream has ended.
    */
   idleTimeoutSeconds?: number
 }
@@ -90,6 +94,7 @@ export class BunAdapter implements Transport {
       throw new Error('BunAdapter requires the Bun runtime — run with `bun` instead of `node`.')
     }
     const hooks = this.hooks
+    const idleTimeoutSeconds = this.idleTimeoutSeconds
     const maxBytes = hooks.maxRequestBytes ?? Number.POSITIVE_INFINITY
     // Every check below is a comparison, and comparisons with NaN are false, so
     // NaN would disable the cap.
@@ -100,11 +105,11 @@ export class BunAdapter implements Transport {
     const server = Bun.serve({
       port,
       hostname: host,
-      idleTimeout: this.idleTimeoutSeconds,
+      idleTimeout: idleTimeoutSeconds,
       // Bun refuses bodies over 128 MiB by itself. Raise that when the app asks
       // for more, otherwise `maxRequestBytes` could not go above it.
       maxRequestBodySize: Math.min(Math.max(maxBytes, BUN_DEFAULT_MAX_BODY), Number.MAX_SAFE_INTEGER),
-      fetch: (req, self) => handleRequest(req, self, hooks, maxBytes),
+      fetch: (req, self) => handleRequest(req, self, hooks, maxBytes, idleTimeoutSeconds),
       // Bun's default error page prints the exception, stack and source.
       error: internalError,
     })
@@ -117,29 +122,65 @@ export class BunAdapter implements Transport {
   }
 }
 
+/** How often a closing server is checked for requests still in flight. */
+const IDLE_SWEEP_MS = 50
+
 /**
  * `stop(false)` refuses new connections and lets requests in flight finish;
  * `stop(true)` cuts them off. Same contract as the Node adapters: wait without
  * a limit, or force-close after `gracefulTimeoutMs`.
+ *
+ * Bun's graceful stop also waits for connections that carry no request: one
+ * that never sent a byte (a browser preconnect, a load balancer's spare) kept
+ * `close()` pending until the deadline, or for ever without one. So the stop is
+ * forced as soon as nothing is in flight, which is what `node:http` does with
+ * its idle connections. `pendingRequests` is Bun's own count and covers running
+ * handlers, open streams and responses still being flushed, so asking it costs
+ * a request nothing.
  */
 async function closeServer(server: BunServer, opts?: CloseOptions): Promise<void> {
   const drained = Promise.resolve(server.stop(false))
-  const timeoutMs = opts?.gracefulTimeoutMs
-  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
-    await drained
-    return
-  }
+  let sweep: ReturnType<typeof setInterval> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  // Not awaited: resolution of stop(true) is not needed once every connection
+  // has been told to close. Once is enough, whichever of the three asks.
+  let forced = false
+  const force = (): void => {
+    if (forced) return
+    forced = true
+    void server.stop(true)
+  }
+  const idle = new Promise<void>((resolve) => {
+    // Without the count there is no telling an unused connection from a busy one.
+    if (typeof server.pendingRequests !== 'number') return
+    sweep = setInterval(() => {
+      if (server.pendingRequests !== 0) return
+      force()
+      resolve()
+    }, IDLE_SWEEP_MS)
+    // The stopping server keeps the process alive as long as it has connections.
+    sweep.unref?.()
+  })
+  const timeoutMs = opts?.gracefulTimeoutMs
   const deadline = new Promise<void>((resolve) => {
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) return
     timer = setTimeout(() => {
-      // Not awaited: resolution of stop(true) is not needed once every
-      // connection has been told to close.
-      void server.stop(true)
+      force()
       resolve()
     }, Math.min(Math.max(0, timeoutMs), 2 ** 31 - 1))
   })
-  await Promise.race([drained, deadline])
-  clearTimeout(timer)
+  try {
+    await Promise.race([drained, idle, deadline])
+  } finally {
+    // Bun on Linux resolves `stop(false)` while a connection that never sent a
+    // request is still open (on macOS it keeps waiting, see above). Nothing is
+    // in flight by now, so forcing costs no request anything. Known limit: on
+    // Linux, Bun 1.5 leaves such a connection open even then, until its client
+    // leaves, the idle timeout ends it or the process exits.
+    if (typeof server.pendingRequests !== 'number' || server.pendingRequests === 0) force()
+    clearInterval(sweep)
+    clearTimeout(timer)
+  }
 }
 
 function json(status: number, body: Record<string, unknown>): Response {
@@ -171,6 +212,7 @@ async function handleRequest(
   server: BunServer,
   hooks: TransportHooks,
   maxBytes: number,
+  idleTimeoutSeconds: number,
 ): Promise<Response> {
   // Reject a declared length over the ceiling BEFORE acquiring a context or
   // bridging the WinterCG body. Bodies of unknown length are capped by
@@ -184,7 +226,7 @@ async function handleRequest(
   try {
     populateContext(ctx, req, server, contentLength, maxBytes)
     await hooks.dispatch(ctx)
-    return await buildResponse(ctx, req, server)
+    return await buildResponse(ctx, req, server, idleTimeoutSeconds)
   } catch (err) {
     return internalError(err)
   } finally {
@@ -233,7 +275,12 @@ function populateContext(
   ctx.body._attach(source, headers['content-type'], contentLength, maxBytes)
 }
 
-async function buildResponse(ctx: IngeniumContext, req: Request, server: BunServer): Promise<Response> {
+async function buildResponse(
+  ctx: IngeniumContext,
+  req: Request,
+  server: BunServer,
+  idleTimeoutSeconds: number,
+): Promise<Response> {
   const headers = new Headers()
   for (const name in ctx._headers) {
     const value = ctx._headers[name]
@@ -280,9 +327,22 @@ async function buildResponse(ctx: IngeniumContext, req: Request, server: BunServ
         { status, headers },
       )
     case 'stream': {
+      let restoreIdleTimeout: (() => void) | undefined
       if ((headers.get('content-type') ?? '').toLowerCase().startsWith('text/event-stream')) {
         // Quiet is normal for an event stream; the idle timeout would cut it.
         server.timeout(req, 0)
+        // Bun keeps that setting on the connection, not on the request. Left
+        // alone, the client could hold the connection, or a request it never
+        // finishes sending, for ever once the stream is over.
+        if (idleTimeoutSeconds > 0) {
+          restoreIdleTimeout = () => {
+            try {
+              server.timeout(req, idleTimeoutSeconds)
+            } catch {
+              /* the connection is gone, and its timeout with it */
+            }
+          }
+        }
       } else {
         await waitForFirstByte(body.data, req.signal)
       }
@@ -297,6 +357,7 @@ async function buildResponse(ctx: IngeniumContext, req: Request, server: BunServ
           onError: (err) => {
             void internalError(err)
           },
+          onClose: restoreIdleTimeout,
         }),
         { status, headers },
       )

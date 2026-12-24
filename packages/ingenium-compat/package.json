@@ -1,6 +1,6 @@
 {
   "name": "ingenium-compat",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "Express middleware compatibility shim for Ingenium.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -8,9 +8,14 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     }
   },
   "files": [
@@ -39,7 +44,7 @@
     "directory": "packages/ingenium-compat"
   },
   "peerDependencies": {
-    "ingenium": ">=0.0.6 <0.1.0"
+    "ingenium": ">=0.0.7 <0.1.0"
   },
   "devDependencies": {
     "@types/compression": "^1.8.1",

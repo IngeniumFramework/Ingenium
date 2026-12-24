@@ -42,7 +42,14 @@ export type WebSocketOriginVerifier = (
  * victim's cookies to cross-origin upgrades, so without an Origin check any
  * external page can open an authenticated socket.
  *
- * - `true` — same-origin only: the `Origin` host must equal the request `Host`.
+ * - `true` — same host only: the host and port of `Origin` must equal the
+ *   request `Host`. The scheme is deliberately not compared. Behind a proxy that
+ *   terminates TLS the app receives plain HTTP while the browser sends
+ *   `Origin: https://…`, so a scheme check would refuse every legitimate client
+ *   there (or have to trust a forwarded header for a security decision). The
+ *   price: a page served from `http://` on the same host passes, which matters
+ *   if someone on the network can inject into such a page. Where that is a
+ *   concern (no HSTS), name the origin with its scheme: `'https://app.example'`.
  * - `string` / `string[]` — exact `Origin` allowlist (compared verbatim).
  * - function — custom predicate (see {@link WebSocketOriginVerifier}).
  *

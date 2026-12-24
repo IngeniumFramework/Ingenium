@@ -58,6 +58,11 @@ export const MAX_TOKEN_LENGTH = 64 * 1024
  * One base64url segment. `Buffer.from` silently skips every other character,
  * so without this many different strings would decode to the same valid token.
  * Trailing padding is tolerated because some issuers (AWS ALB) emit it.
+ *
+ * On the header and the payload that is all there is to check: both are signed
+ * as written, padding included, so nobody but the issuer can respell them. The
+ * signature segment is not covered by anything and gets a stricter check, see
+ * {@link verifyJwt}.
  */
 const SEGMENT_RE = /^[A-Za-z0-9_-]+={0,2}$/
 
@@ -344,6 +349,14 @@ function issuerMatches(claim: unknown, expected: string | readonly string[]): bo
  *
  * `alg: 'none'` is rejected unconditionally, even if for some reason the
  * allowlist were extended to include it. Defence in depth.
+ *
+ * Do not use `raw` as the key of a revocation list. For HMAC and RSA tokens it
+ * is unique per token: padding is the only freedom in the spelling, and `raw`
+ * comes back without it. An ECDSA signature `(r, s)` however has a twin
+ * `(r, n - s)` that anyone holding the token can compute and that verifies just
+ * as well. Rejecting one of the two is not an option, because signers do not
+ * normalize `s` and half of all honest tokens would fail. Key on the `jti`
+ * claim, or on a hash of everything before the last dot.
  */
 export function verifyJwt<T = Record<string, unknown>>(
   token: string,
@@ -412,10 +425,17 @@ export function verifyJwt<T = Record<string, unknown>>(
     return { error: 'malformed' }
   }
   if (sig.length === 0) return { error: 'malformed' }
-  // The last character has spare bits that decoding ignores, so up to 16
-  // spellings of one signature would verify. A revocation list keyed on the raw
-  // token would then miss the respelled ones.
-  if (sig.toString('base64url') !== sigB64.replace(/=+$/, '')) return { error: 'malformed' }
+  // Nothing signs the spelling of the signature itself, so pin it down here or
+  // one token verifies under several strings and a list of seen or revoked
+  // tokens misses the respelled ones. Two freedoms exist. Padding: accepted
+  // (see SEGMENT_RE) but only in the one amount that completes the length, and
+  // left out of `raw` below. And the last character, whose spare bits decoding
+  // ignores: up to 16 spellings, of which only the canonical one passes.
+  let sigCanonical = sigB64
+  while (sigCanonical.endsWith('=')) sigCanonical = sigCanonical.slice(0, -1)
+  const padding = sigB64.length - sigCanonical.length
+  if (padding !== 0 && padding !== (4 - (sigCanonical.length % 4)) % 4) return { error: 'malformed' }
+  if (sig.toString('base64url') !== sigCanonical) return { error: 'malformed' }
 
   // Filter keys by kid when both sides advertise one. This both narrows the
   // candidate set (perf) and is required for JWKS — the resolver may have
@@ -492,7 +512,7 @@ export function verifyJwt<T = Record<string, unknown>>(
     if (!issuerMatches(claims.iss, opts.issuer)) return { error: 'iss_mismatch' }
   }
 
-  return { header, payload, raw: token }
+  return { header, payload, raw: padding === 0 ? token : `${signingInput}.${sigCanonical}` }
 }
 
 /**

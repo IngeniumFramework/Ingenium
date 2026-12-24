@@ -418,6 +418,15 @@ export function parseParamSegment(seg: string): { name: string; constraint: RegE
     // Anchor fully so the constraint governs the whole segment.
     return { name, constraint: new RegExp(`^(?:${pattern})$`) }
   }
+  // `:name([a-z]+).json` used to become an unconstrained param with the odd
+  // name `name([a-z]+).json`: the check its author relied on was dropped
+  // without a word, and `..%2F..%2Fetc%2Fpasswd` matched.
+  if (open !== -1 || body.indexOf(')') !== -1) {
+    throw new TypeError(
+      `Invalid route segment '${seg}': a constraint must be the last thing in its segment, ` +
+        `as in ':name([a-z]+)'. Put the rest into the pattern, for example ':name([a-z]+\\.json)'.`,
+    )
+  }
 
   return { name: body, constraint: null }
 }

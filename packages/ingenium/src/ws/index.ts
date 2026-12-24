@@ -82,9 +82,9 @@ const APP_STATE: WeakMap<IngeniumApp, WsAppState> = new WeakMap()
 /** Options for `enableWebSockets`. Reserved for future use. */
 export interface EnableWebSocketsOptions {
   /**
-   * When `true`, eagerly probes for the `ws` peer dependency at install
-   * time and prints a warning if it is missing. Default: `false` (we wait
-   * until the first upgrade attempt).
+   * When `true`, probes for the `ws` peer dependency right away and prints a
+   * warning if it is missing. Default: `false`: an app with `app.ws()` routes
+   * finds out when it starts listening, an app without them never needs `ws`.
    */
   warnOnMissingPeer?: boolean
 }

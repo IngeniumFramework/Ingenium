@@ -4,6 +4,12 @@ import type { IncomingHttpHeaders } from 'node:http'
 import { IngeniumBadRequestError, type IngeniumContext } from 'ingenium'
 
 /**
+ * Read once at module load, so a production build sees `if (false)` in front of
+ * every diagnostic below and drops it.
+ */
+const IS_DEV = process.env.NODE_ENV !== 'production'
+
+/**
  * A real `stream.Readable` that presents an Express/`IncomingMessage`-style
  * request surface over a `IngeniumContext`.
  *
@@ -27,6 +33,10 @@ import { IngeniumBadRequestError, type IngeniumContext } from 'ingenium'
  * with the request surface itself (`on`, `pipe`, `headers`, `ip`, ...) are left
  * out: copying them would break the stream, or let a stray state entry override
  * what the middleware believes about the client.
+ *
+ * One way only for the request itself: `method`, `url`, `query` and `headers`
+ * are copies. What a middleware changes on them stays on this object and does
+ * not reach the context, see `warnAboutLostRewrites`.
  */
 export class IngeniumReqShim extends Readable {
   method: string
@@ -240,6 +250,7 @@ export function syncReqStateBack(req: IngeniumReqShim, ctx: IngeniumContext): vo
   // A middleware that finishes after its request ended (a slow user lookup that
   // outlived the request timeout) must not hand `req.user` to the next request.
   if (internal && internal.ctx === ctx && ctx._epoch !== internal.epoch) return
+  if (IS_DEV && warnedRewrites.size < REWRITABLE.length) warnAboutLostRewrites(req, ctx)
   for (const k of Object.keys(req)) {
     // `k in prototype`: a patched stream method, not state. `__onFinished`:
     // bookkeeping of the on-finished package, meaningful for this `req` only.
@@ -250,4 +261,67 @@ export function syncReqStateBack(req: IngeniumReqShim, ctx: IngeniumContext): vo
   for (const k of internal?.copied ?? []) {
     if (!(k in req)) delete ctx.state[k]
   }
+}
+
+const REWRITABLE = ['method', 'url', 'query', 'headers'] as const
+/** Fields already reported. Each is reported once per process. */
+const warnedRewrites = new Set<string>()
+
+/**
+ * Development only: tell the developer that a middleware rewrote a part of the
+ * request that the rest of the app will not see rewritten.
+ *
+ * WHY the rewrite is not carried over instead. Under Express the next handler
+ * gets the same `req`, so a sanitizer that deletes `req.query.$where` or a
+ * `method-override` that sets `req.method` protects everything behind it. Here
+ * the handler reads the context, and writing these four back is neither small
+ * nor safe:
+ * - `ctx.query` is parsed from the raw query string. A `req.query` object,
+ *   which `qs`-style code may have nested, has no faithful way back into one.
+ * - The route was chosen before any middleware ran. A changed `method` or `url`
+ *   would then disagree with the handler that is about to run.
+ * - `ctx.ip`, `ctx.hostname` and `ctx.protocol` are worked out from the headers
+ *   under the app's `trustProxy` rule. Letting a wrapped middleware replace the
+ *   headers would let it replace those too.
+ * - Noticing an in-place change takes a comparison of every header and query
+ *   value on every request, which is why this runs outside production only.
+ * So the limit is documented (COMPATIBILITY.md, "Limits"), and this warning is
+ * there because a sanitizer that silently does nothing is worse than none.
+ */
+function warnAboutLostRewrites(req: IngeniumReqShim, ctx: IngeniumContext): void {
+  for (const field of REWRITABLE) {
+    if (warnedRewrites.has(field)) continue
+    const changed =
+      field === 'method' ? req.method !== ctx.method
+      : field === 'url' ? req.url !== ctx.url
+      : field === 'query' ? !sameValues(req.query, parseQuery(ctx.rawQuery))
+      : !sameValues(req.headers, ctx.headers)
+    if (!changed) continue
+    warnedRewrites.add(field)
+    try {
+      process.emitWarning(
+        `ingenium-compat: an Express middleware changed \`req.${field}\`. The change is lost: Ingenium ` +
+          `handlers read the context, and every expressCompat() call builds its own \`req\` from it. ` +
+          'Only new properties such as `req.user` or `req.body` are carried over, into `ctx.state`. ' +
+          'Do this rewrite in an Ingenium middleware instead. See "Limits" in COMPATIBILITY.md. ' +
+          '(Reported once per field, and not in production.)',
+        { type: 'IngeniumCompatWarning' },
+      )
+    } catch {
+      /* worker contexts may throw on emitWarning */
+    }
+  }
+}
+
+/** Do two header or query bags hold the same strings and string lists? */
+function sameValues(a: unknown, b: Record<string, unknown>): boolean {
+  if (a === null || typeof a !== 'object') return false
+  const bag = a as Record<string, unknown>
+  const keys = Object.keys(bag).filter((k) => bag[k] !== undefined)
+  if (keys.length !== Object.keys(b).filter((k) => b[k] !== undefined).length) return false
+  return keys.every((k) => {
+    const [x, y] = [bag[k], b[k]]
+    if (Array.isArray(x) && Array.isArray(y)) return x.length === y.length && x.every((v, i) => v === y[i])
+    return x === y
+  })
 }

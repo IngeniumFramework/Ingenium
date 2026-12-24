@@ -75,7 +75,9 @@ interface NodeAdapterOptions {
 }
 ```
 
-A client that stops reading its response for this long is disconnected, because Node has no such limit and an unread response stays in memory. The time only counts while data is waiting to be sent, so slow handlers and quiet event streams are not affected. Raise it if you serve downloads that users pause.
+A client that does not take 64 KB of its response, or all that is left of it, within this time is disconnected. Node has no such limit, and an unread response stays in memory. The time only counts while data of that response is waiting to be sent, so slow handlers, quiet event streams and idle keep-alive connections are not affected. At the default, a client needs about 0.5 KB per second. Raise the value if you serve downloads that users pause.
+
+To measure this, the adapter writes bodies in pieces of 64 KB. That lowers the top speed of large buffered responses on fast networks. `0` turns the limit off and sends buffered bodies in one write.
 
 ---
 
@@ -91,7 +93,11 @@ await app.listen(3000)
 
 Wraps `Bun.serve()`. The adapter bridges WinterCG `Request`/`Response` ↔ `node:stream` so existing `IngeniumBody` parsers work unchanged. Lazy body — request body is not materialized unless `ctx.body.*` is called. Throws if the runtime is not Bun (`typeof Bun === 'undefined'`).
 
-`idleTimeoutSeconds` (0 to 255, default 120) closes connections without traffic. A handler that takes longer than this to answer is cut off, except for event streams. `0` turns it off.
+`idleTimeoutSeconds` (0 to 255, default 120) closes connections without traffic. A handler that takes longer than this to answer is cut off, except while an event stream is open. `0` turns it off.
+
+`close()` waits for requests in flight and closes connections that carry none, such as a browser preconnect or a request that was only half sent.
+
+**Known limit.** When a handler does not read the request body, or the body is over the limit, Bun keeps receiving the rest and throws it away until the idle timeout. There is no limit on the size of what is thrown away. If you expose the app without a proxy that limits request bodies, keep `idleTimeoutSeconds` low and not `0`.
 
 Default host: `'127.0.0.1'`.
 
@@ -129,7 +135,14 @@ interface Http2AdapterOptions {
 }
 ```
 
-`node:http2` has no limits of its own for clients that open many streams or go quiet, so the adapter sets these. A connection with a request in progress, such as an event stream, does not count as idle. `responseStallTimeoutMs` works as for [`NodeAdapter`](#nodeadapteroptions), but counts progress in steps of 64 KB: a client that takes less than that per timeout is disconnected. Invalid values throw a `RangeError`.
+`node:http2` has no limits of its own for clients that open many streams or go quiet, so the adapter sets these. A connection with a request in progress, such as an event stream, does not count as idle. `responseStallTimeoutMs` works as for [`NodeAdapter`](#nodeadapteroptions). Invalid values throw a `RangeError`.
+
+One more limit has no option. While too much response data is waiting on a connection, further requests on it are refused with `ENHANCE_YOUR_CALM`. Too much means one of these:
+
+- more than 10 MiB on responses that are stuck, which means that the client has not taken 64 KB of the response within the last 5 seconds,
+- more than 64 MiB in total.
+
+Bodies passed to `ctx.send()`, `ctx.json()` and `ctx.text()` wait in full and count in full. Bodies passed to `ctx.stream()` wait one chunk at a time, so stream what is large.
 
 Built on `node:http2`'s `createSecureServer`. Browsers REQUIRE TLS for HTTP/2 — there is no cleartext HTTP/2 negotiation over the open web. With `allowHttp1: true`, HTTP/1.1 clients land on the `'request'` event and are dispatched through a parallel populate-and-write path (the framework can't reuse `NodeAdapter` directly because `Http2ServerRequest`/`Response` are subclasses, but the surface is identical so the duplication is small).
 
@@ -184,7 +197,15 @@ It is a TypeScript assertion function, so `app.ws` is typed only after the call 
 | `maxPayload` | 1 MiB | Largest incoming message, in bytes. `0` disables the limit. |
 | `perMessageDeflate` | `false` | Compression. |
 
-**Set `origin` on every route that relies on cookies.** WebSocket handlers do not run middleware, and browsers send your user's cookies along when another site opens a socket to you. Without the option you get a warning in development. A function may be async and must return exactly `true` to allow the connection.
+**Middleware does not run for WebSockets.** `app.use()` guards, sessions, rate limits and hooks apply neither to `app.ws()` routes nor to the endpoint of a library that you connect with `app.upgradeWith()`, such as socket.io, not even to its plain HTTP requests. Check who is connecting in the handler, or in the `origin` function, and use the library's own checks for its endpoint.
+
+**Set `origin` on every route that relies on cookies.** Browsers send your user's cookies along when another site opens a socket to you. Without the option you get a warning in development. A function may be async and must return exactly `true` to allow the connection.
+
+`origin: true` compares host and port, not the scheme, because behind a proxy that handles TLS the app sees plain HTTP. A page from `http://` on your host therefore passes. If that matters to you, and you do not use HSTS, name the origin: `origin: 'https://app.example.com'`.
+
+**Errors in handlers and listeners.** If the handler or one of the event listeners it adds throws, or returns a promise that rejects, the connection is closed with code 1011 and you get a warning, one per connection. The other connections go on. Still validate each message: a client that sends nonsense should get an answer from you, not a closed socket.
+
+`ws` is loaded when the server starts listening, or when you add the first route after that. If it is not installed you get a warning at startup, and upgrades fail. **Known limit:** on Node 20 and 22, if that first load fails for another reason, such as too many open files, it cannot be repeated, and WebSockets need a restart. Node 24 tries again at the next upgrade.
 
 Upgrades are refused with 404 (unknown path, unless something else listens for upgrades), 403 (origin) or 503 (shutting down). A handshake must finish within 10 seconds. `server.close()` closes open sockets with code 1001.
 

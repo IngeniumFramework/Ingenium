@@ -38,7 +38,7 @@ import {
   RedisRateLimitStore,
 } from 'ingenium-redis'
 
-const redis = createClient({ url: process.env.REDIS_URL })
+const redis = createClient({ url: process.env.REDIS_URL! })
 await redis.connect()
 
 const app = ingenium({ trustProxy: 'loopback' })
@@ -62,7 +62,7 @@ const server = await app.listen(Number(process.env.PORT ?? 3000), '0.0.0.0')
 
 gracefulShutdown(server, {
   gracefulTimeoutMs: 10_000,
-  onShutdown: () => redis.quit(),
+  onShutdown: async () => { await redis.quit() },
 })
 ```
 
@@ -83,10 +83,13 @@ new RedisSessionStore({
 
 Implements [`SessionStore`](../ingenium/src/session/types.ts). Session payloads are stored as JSON; TTL is enforced by Redis via `SET ... EX`. `touch(id, ttlSeconds)` maps to `EXPIRE` for rolling sessions and tells whether the session existed.
 
-Two methods keep a logout from being undone by a request that is still running:
+Three methods keep a logout from being undone by a request that is still running. All three run scripts, so a Redis ACL must allow `EVAL` for this store.
 
-- `replace` saves a session only if it still exists. It runs as a script, so a Redis ACL must allow `EVAL` for this store.
-- `rename` backs `session.regenerate()`. It deletes the old id and writes the new one only if the delete found something. If the process dies between the two commands, the user is logged out.
+- `replace` saves a session only if it still exists.
+- `rename` backs `session.regenerate()`. It moves the session to the new id only if the old one still existed, and for one minute remembers where it went, in `<prefix>renamed:<oldId>`.
+- `destroy` follows that note. A logout that was sent with the old cookie, because another request of the same session regenerated it a moment earlier, ends the session under its new id too. The old id can only end the session: `get`, `replace` and `touch` do not follow the note.
+
+**On Redis Cluster** the old id, the new id and the note are in different slots, so Redis refuses the one script that `rename` normally is. The store notices the refusal (`CROSSSLOT`) once and from then on uses single-key commands: write the note, write the new id, then delete the old id, and remove the new one again if the old one was already gone. A logout still wins in every order the commands can interleave. Two things are weaker than on a single Redis. If the process dies between writing the new id and deleting the old one, a copy of the session stays under an id that no client was ever given, until its TTL. And `destroy` costs two round trips instead of one.
 
 ### `RedisIdempotencyStore`
 
@@ -98,6 +101,8 @@ new RedisIdempotencyStore({
 ```
 
 Implements [`IdempotencyStore`](../ingenium/src/idempotency/types.ts). Cached responses are JSON-encoded; `Buffer` bodies are tagged and base64-encoded so binary responses (e.g. images, PDFs) survive a round-trip without corruption. TTL is enforced by Redis via `SET ... PX`.
+
+Nothing but that TTL limits what is stored. The in-memory store drops its oldest responses at 10,000 entries or 64 MiB; this one keeps every response for `ttlSeconds` (24 hours by default), so plan Redis memory for a day of keyed requests or lower the TTL.
 
 ### `RedisRateLimitStore`
 
@@ -111,6 +116,31 @@ new RedisRateLimitStore({
 Implements [`RateLimitStore`](../ingenium/src/rate-limit/types.ts). Each hit runs a single Lua script server-side that does `INCR + PEXPIRE-if-new + PTTL` atomically — no race where two replicas both think they own the first hit, no race where the counter exists without a TTL.
 
 The window itself lives in Redis, so all replicas agree when it ends. `resetAt` is the remaining `PTTL` plus the clock of the replica that answers.
+
+**Several limiters can share one Redis.** `rateLimit()` puts the limiter's name in front of every key it gives to a store. By default the name is made from its `windowMs` and `max`, so limiters with different settings count on their own:
+
+```ts
+// Every request: 1000 per minute.
+app.use(ingenium.rateLimit({
+  windowMs: 60_000,
+  max: 1000,
+  store: new RedisRateLimitStore({ client: redis }),
+}))
+
+// Login attempts: 5 per 15 minutes, counted on their own.
+const loginLimit = ingenium.rateLimit({
+  windowMs: 15 * 60_000,
+  max: 5,
+  store: new RedisRateLimitStore({ client: redis }),
+})
+app.use('/login', loginLimit)
+```
+
+**Limiters with the same `windowMs` and `max` need a `name` each**, such as `name: 'signup'` and `name: 'password-reset'`. Without one they get the same default name and share their counters. The core only notices that when both use the same store object, not when each has its own store on the same Redis. Keep a name the same on every replica.
+
+To clear a client's counter, for example after a successful login, call `loginLimit.reset(ctx)`, or `loginLimit.reset(key)` with the key that the limiter's `keyGenerator` returns. `store.reset(key)` does not know the limiter's name.
+
+`prefix` is for keeping apps or environments apart that share a Redis, not for telling limiters apart.
 
 ### `RedisQueueStore`
 
@@ -149,6 +179,10 @@ app.queue<{ to: string }>('emails', {
 
 Ready-times and deadlines use the clock of the replica that makes the call. Keep the clocks of your servers in sync.
 
+**Run the queue's Redis with `maxmemory-policy noeviction`.** The queue's keys have no expiry, and an `allkeys-*` policy may evict any of them: without `seq` the ids start again at 1 and new jobs overwrite stored ones, and without `jobs` every waiting job is gone. With `noeviction` a full Redis rejects `enqueue` with an error instead.
+
+`retry` and `fail` only act for the worker that holds the job. A store that never took the job, such as one in a maintenance script, can move it once its lease has run out, or at any time on a queue with `visibilityTimeoutMs: 0`.
+
 An idle queue asks Redis for work once per second. Change this with `pollIntervalMs` in the options of `app.queue`.
 
 `size()` counts pending **including delayed** jobs (`ZCARD`), mirroring the in-memory store. `failedCount()` is `LLEN` of the dead-letter list. That list has no expiry, so set `maxFailed` or call `clearFailed()`.
@@ -174,7 +208,7 @@ Fractional TTLs are rounded up. A TTL of zero or less deletes the entry, and `Na
 ### ioredis users
 
 ```ts
-import Redis from 'ioredis'
+import { Redis } from 'ioredis'
 import type { RedisClientLike } from 'ingenium-redis'
 
 const ioredis = new Redis(process.env.REDIS_URL!)
@@ -203,7 +237,7 @@ The stores deliberately do not own the Redis connection. You're responsible for:
 2. Calling `.connect()` before using any store.
 3. Wiring `client.quit()` into your graceful-shutdown hook so in-flight commands flush before the process exits.
 
-If you're using `gracefulShutdown`, drop `onShutdown: () => redis.quit()` into its options.
+If you're using `gracefulShutdown`, drop `onShutdown: async () => { await redis.quit() }` into its options. (The hook is typed to return nothing, and `quit()` resolves to a string, so a bare `() => redis.quit()` does not compile.)
 
 ---
 
@@ -211,7 +245,7 @@ If you're using `gracefulShutdown`, drop `onShutdown: () => redis.quit()` into i
 
 Use one `createClient()` instance per replica for all stores. node-redis multiplexes commands onto a single connection automatically; opening one connection per store just wastes file descriptors and burns connection slots on your Redis tier.
 
-For high-throughput deployments, consider running node-redis in cluster mode and letting it shard keys across nodes; the session, idempotency and rate-limit stores never use two keys in one command, so they shard cleanly. Queues need a hash tag, see [`RedisQueueStore`](#redisqueuestore).
+For high-throughput deployments, consider running node-redis in cluster mode and letting it shard keys across nodes; the idempotency and rate-limit stores never use two keys in one command, and the session store falls back to single-key commands on a Cluster (see [`RedisSessionStore`](#redissessionstore)), so they shard cleanly. Queues need a hash tag, see [`RedisQueueStore`](#redisqueuestore).
 
 ---
 

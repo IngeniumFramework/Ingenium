@@ -46,6 +46,11 @@ app.use(jwtMiddleware({
 
 Set `required: false` to let requests without a token pass, without `ctx.jwt`.
 
+`ctx.jwt.raw` is the token as it was sent, minus padding on the signature, so one
+token always gives the same string. **Revoke tokens by their `jti` claim, not by
+`raw`**: an ES256/384/512 signature has a second valid form that anyone who holds
+the token can compute, and it yields a different `raw` for the same claims.
+
 ### What is checked
 
 - **Algorithms.** `alg: none` is rejected, and so is a key of the wrong kind for the
@@ -57,7 +62,9 @@ Set `required: false` to let requests without a token pass, without `ctx.jwt`.
 - **Audience and issuer**, if you pass them. A key that is present but `undefined`
   or empty throws at startup, because an unset environment variable would
   otherwise switch the check off. Leave the key out to skip the check.
-- **Form.** Tokens with a `crit` header and tokens over 64 KiB are rejected.
+- **Form.** Tokens with a `crit` header and tokens over 64 KiB are rejected. Padding
+  (`=`) is accepted because some issuers send it, but on the signature only in the
+  exact amount that completes it.
 - **Settings.** Empty secrets and durations that are negative or not finite throw at
   startup. An HMAC secret under 32 bytes gives an `IngeniumJwtWeakSecretWarning`.
 
@@ -70,8 +77,18 @@ Keys are cached for 10 minutes (`jwksCacheMs`). A token with an unknown key id
 triggers a new fetch, at most once every 30 seconds, so rotated keys work soon.
 
 `jwksUrl` must be `https:` and resolve to public addresses only. The connection goes
-to the address that was checked, and redirects are refused. For an issuer on a private
-network, load the key yourself:
+to the address that was checked, and redirects are refused.
+
+There is one exception to the address. If your app replaced the global `fetch` (APM
+agents, test mocks and some polyfills do) or installed a proxy dispatcher, the request
+goes through that instead, so that an egress proxy is not bypassed. The name is then
+resolved a second time by whoever connects, and a resolver that changes its answer
+after the check (DNS rebinding) can point the request at an internal address. The
+first such request emits an `IngeniumJwksUnpinnedWarning`. This is fine behind a proxy
+that filters destinations itself. If a tenant or a request can influence `jwksUrl`,
+do not rely on it: use a `secret` function.
+
+For an issuer on a private network, load the key yourself:
 
 ```ts
 app.use(jwtMiddleware({

@@ -70,7 +70,7 @@ When you pass a schema, the body parser tries:
 
 1. **Standard Schema v1** — `isStandardSchema(schema) === true`. `validate` may be sync or async (return value is awaited). Issues are normalized via the path-joining rules below.
 2. **Zod-like `safeParse(input)`** — schema has a `safeParse` method. Issues come from `result.error.issues` with `path: ReadonlyArray<string | number>`.
-3. **Plain `parse(input): T`** — schema has a `parse` method. Throws on failure — the thrown message becomes the only `_` field.
+3. **Plain `parse(input): T`** — schema has a `parse` method. Throws on failure — the thrown message becomes the only `_` field, so write it for the client. In production, the message of a `TypeError` or `ReferenceError` is replaced by `validation failed`, because it describes a bug in the schema.
 
 Standard Schema takes precedence even when a schema also exposes `safeParse` or `parse`.
 

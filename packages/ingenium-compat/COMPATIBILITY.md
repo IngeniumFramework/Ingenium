@@ -58,7 +58,8 @@ middleware that previously could not work now work end-to-end, verified in
      reaches the global `onError` boundary.
 3. Mirrors `req.*` mutations (`req.user`, `req.body`, `req.cookies`,
    `req._passport`, …) back into `ctx.state` before the downstream chain reads
-   them.
+   them. The request line, the query and the headers are not mirrored; see
+   [Limits](#limits).
 
 ## Limits
 
@@ -70,6 +71,19 @@ middleware that previously could not work now work end-to-end, verified in
   disconnected, and what the middleware or the handler does with them is dropped.
 - **State keys** that share a name with something on the request, such as `ip`,
   `headers` or `query`, are not copied onto `req`.
+- **Rewriting the request.** `req.method`, `req.url`, `req.query` and `req.headers` are
+  copies. A middleware that changes them changes only its own `req`: Ingenium handlers
+  still read what the client sent from `ctx`, and so does every later `expressCompat()`
+  call, which builds a new `req`. This breaks middleware whose whole job is the
+  rewrite, for example a sanitizer that deletes keys from `req.query`
+  (`express-mongo-sanitize`, `hpp`), `method-override`, or a URL rewriter. They run
+  without an error and protect nothing. Do the rewrite or the check in an Ingenium
+  middleware instead. Outside production, the first such change to each of the four
+  emits an `IngeniumCompatWarning`.
+
+  `req.body` is not affected in the same way. It is `ctx.state.body`, so a middleware
+  that cleans it in place or replaces it changes what later middleware and handlers
+  read there. A handler that calls `ctx.body.json()` parses the original bytes again.
 
 ## Performance
 

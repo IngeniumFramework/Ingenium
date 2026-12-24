@@ -10,6 +10,17 @@ interface Entry {
 const DEFAULT_MAX_ENTRIES = 100_000
 
 /**
+ * How long `rename()` remembers where an id went. The only ones who still
+ * present the old id are requests that were already running, and the browser
+ * until the response that carries the new cookie arrives; a minute outlasts
+ * both. Kept short because, for that long, the old id can still END the
+ * session (never read it).
+ */
+const RENAME_TRAIL_MS = 60_000
+/** Cap on remembered renames; the oldest is dropped first. About 1 MB of ids. */
+const MAX_RENAME_TRAILS = 10_000
+
+/**
  * In-process session store backed by a `Map`. Suitable for development and
  * single-instance deployments. NOT shared across workers/replicas.
  *
@@ -24,9 +35,14 @@ const DEFAULT_MAX_ENTRIES = 100_000
  * trade-off, but better than OOM. We rely on `Map` insertion order plus
  * delete-then-set on every access to keep the first iterated key as the genuine
  * LRU. For high-cardinality production, use a Redis/Postgres-backed store.
+ *
+ * `rename()` leaves a short-lived trail from the old id to the new one, which
+ * `destroy()` follows: see {@link SessionStore.rename} for the logout it saves.
  */
 export class MemoryStore implements SessionStore {
   private readonly map = new Map<string, Entry>()
+  /** Old id → where `rename()` moved it, in insertion (= expiry) order. */
+  private readonly renamed = new Map<string, { to: string; expiresAt: number }>()
   private readonly sweep: NodeJS.Timeout | null
   private readonly maxEntries: number
 
@@ -98,12 +114,30 @@ export class MemoryStore implements SessionStore {
     const entry = this.map.get(oldId)
     if (!entry || entry.expiresAt <= Date.now()) return false
     this.map.delete(oldId)
+    // The trail is written BEFORE the await below. Written after it, a
+    // destroy() that ran in between saw the session gone from `oldId` without
+    // finding where it went, and the logout was lost.
+    if (this.renamed.size >= MAX_RENAME_TRAILS) {
+      this.renamed.delete(this.renamed.keys().next().value as string)
+    }
+    this.renamed.delete(oldId)
+    this.renamed.set(oldId, { to: newId, expiresAt: Date.now() + RENAME_TRAIL_MS })
     await this.set(newId, data, ttlSeconds)
     return true
   }
 
   async destroy(id: string): Promise<void> {
     this.map.delete(id)
+    // A logout names the id its request was sent with. If a parallel request
+    // has renamed the session since, it lives on under an id the logout never
+    // heard of. Follow the trail, however many times it was renamed.
+    const now = Date.now()
+    for (let hop = this.renamed.get(id); hop !== undefined; hop = this.renamed.get(id)) {
+      this.renamed.delete(id)
+      if (hop.expiresAt <= now) break
+      id = hop.to
+      this.map.delete(id)
+    }
   }
 
   async touch(id: string, ttlSeconds: number): Promise<boolean> {
@@ -131,10 +165,21 @@ export class MemoryStore implements SessionStore {
     return this.map.size
   }
 
+  /** @internal Test helper: number of renames still remembered. */
+  pendingRenames(): number {
+    this.purge()
+    return this.renamed.size
+  }
+
   private purge(): void {
     const now = Date.now()
     for (const [id, entry] of this.map) {
       if (entry.expiresAt <= now) this.map.delete(id)
+    }
+    // Oldest first, so the scan stops at the first one that is still valid.
+    for (const [id, trail] of this.renamed) {
+      if (trail.expiresAt > now) break
+      this.renamed.delete(id)
     }
   }
 }

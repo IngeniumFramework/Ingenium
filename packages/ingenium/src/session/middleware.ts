@@ -157,6 +157,12 @@ class SessionImpl implements Session {
   storedId: string | null
   /** True when `regenerate()` found the loaded session already destroyed. */
   lost = false
+  /**
+   * The id of a validly signed cookie that the store no longer had. Usually an
+   * expired session; it is also what a logout carries when a parallel request
+   * has just regenerated the session away from under it.
+   */
+  presentedId: string | null = null
 
   private _id: string
   /** Keys that came from the store, as opposed to added by this request. */
@@ -207,6 +213,10 @@ class SessionImpl implements Session {
 
   async destroy(): Promise<void> {
     await this.store.destroy(this._id)
+    // The session this request was sent for may live on under another id: a
+    // parallel request regenerated it before we loaded anything. The store
+    // knows where it went (see `SessionStore.rename`), if asked by the old id.
+    if (this.presentedId !== null) await this.store.destroy(this.presentedId)
     this._data = Object.create(null) as Record<string, unknown>
     this.destroyed = true
     this.dirty = false
@@ -341,6 +351,7 @@ export function sessionMiddleware(opts: SessionOptions): IngeniumMiddleware {
     let data: Record<string, unknown>
     let isNew: boolean
     let needsResign = false
+    let presentedId: string | null = null
 
     if (raw) {
       const verified = verifySigned(raw, secrets)
@@ -356,6 +367,7 @@ export function sessionMiddleware(opts: SessionOptions): IngeniumMiddleware {
           if (verified.secretIndex !== 0) needsResign = true
         } else {
           // Cookie validly signed but store has nothing — treat as new.
+          presentedId = verified.id
           id = newId()
           data = Object.create(null) as Record<string, unknown>
           isNew = true
@@ -373,6 +385,7 @@ export function sessionMiddleware(opts: SessionOptions): IngeniumMiddleware {
     }
 
     const session = new SessionImpl(id, data, isNew, store, maxAgeSeconds, needsResign)
+    session.presentedId = presentedId
     // Decorator-by-assignment. Type augmentation (see JSDoc above) keeps
     // this typesafe in user code without polluting the shared prototype.
     ;(ctx as unknown as { session: Session }).session = session

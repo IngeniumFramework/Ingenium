@@ -22,6 +22,8 @@ const RAW_TOKEN_RE = /^[A-Za-z0-9_-]+$/
 const SAFE_METHODS_DEFAULT: readonly string[] = ['GET', 'HEAD', 'OPTIONS', 'TRACE']
 const COOKIE_NAME_DEFAULT = 'ingenium.csrf'
 const HEADER_NAMES_DEFAULT: readonly string[] = ['x-csrf-token', 'x-xsrf-token']
+/** How many issued tokens the development-only binding check remembers. */
+const ISSUED_FOR_MAX = 512
 
 interface ResolvedOptions {
   secrets: string[]                   // first signs, all verify (rotation)
@@ -46,7 +48,9 @@ interface ResolvedOptions {
  *
  * - `storage: 'session'` — synchronizer pattern. The token is stored on
  *   `ctx.session` and matched against the submitted token. Requires
- *   `sessionMiddleware` to run before this middleware.
+ *   `sessionMiddleware` to run before this middleware. The token is created,
+ *   and the session saved, when a handler first READS it; a request that never
+ *   does leaves the session untouched (see `sessionMode` for why).
  *
  * Use `ctx.state.csrfToken` (or call `(ctx as IngeniumContext & { csrfToken(): string }).csrfToken()`)
  * to read the current token to embed in HTML forms or send to a JS client.
@@ -60,29 +64,111 @@ export function csrfMiddleware(opts: CsrfOptions = {}): IngeniumMiddleware {
   // Once per middleware: the message is about configuration, and repeating it
   // on every request would bury everything else in the log.
   let unboundWarned = false
+  let unstableWarned = false
+  /** Development only: what each recently issued token was bound to. */
+  const issuedFor = new Map<string, string | undefined>()
 
   const readBinding = async (ctx: IngeniumContext): Promise<string | undefined> =>
-    resolved.storage === 'cookie' && resolved.sessionBinding
-      ? resolved.sessionBinding(ctx)
-      : undefined
+    resolved.sessionBinding ? resolved.sessionBinding(ctx) : undefined
+
+  const mintBound = (binding: string | undefined): string => {
+    const token = mintToken(resolved, binding)
+    if (IS_DEV && resolved.sessionBinding) {
+      // Bounded: one entry per issued token, the oldest dropped first.
+      if (issuedFor.size >= ISSUED_FOR_MAX) issuedFor.delete(issuedFor.keys().next().value as string)
+      issuedFor.set(token.slice(0, token.lastIndexOf('.')), binding)
+    }
+    return token
+  }
+
+  /**
+   * A token this process issued was refused because the binding is no longer
+   * what it was issued for. Legitimate now and then (signed in from another
+   * tab), but a binding that differs on EVERY request makes the middleware
+   * refuse everything, and from the outside that looks like a wrong token.
+   */
+  const warnIfBindingChanged = (submitted: unknown, binding: string | undefined): void => {
+    if (unstableWarned || typeof submitted !== 'string') return
+    const raw = submitted.slice(0, Math.max(0, submitted.lastIndexOf('.')))
+    if (!issuedFor.has(raw) || issuedFor.get(raw) === binding) return
+    unstableWarned = true
+    try {
+      process.emitWarning(
+        'csrfMiddleware: a token was refused because `sessionBinding` returned a different value than on the request that issued it. The binding must be the same when a form is rendered and when it is submitted. `ctx.session.id` is not, for a visitor whose session has not been saved yet (the default, `saveUninitialized: false`): each request gets a new id. Bind to something stable, such as the signed-in user id, and return `undefined` before login.',
+        { type: 'IngeniumCsrfBindingChangedWarning' },
+      )
+    } catch {
+      // process.emitWarning can throw in unusual runtimes (workers); swallow.
+    }
+  }
+
+  /**
+   * Synchronizer mode. Nothing is minted up front: writing a token to the
+   * session of every request that has none saves a session, and sets a cookie,
+   * for each cookieless request to any path. That is the flood
+   * `saveUninitialized: false` exists to prevent, and enough anonymous requests
+   * push every signed-in user out of a bounded store.
+   *
+   * So the token comes into being when it is read. A page that renders a form
+   * reads it, which saves the session and sends its cookie, and the POST that
+   * follows finds it there. An unsafe request whose session holds no token was
+   * never given one and is refused without writing anything.
+   */
+  const sessionMode = async (ctx: IngeniumContext, next: () => Promise<void>): Promise<void> => {
+    // Fail on the first request, not on the first form: without a session
+    // there is nowhere to keep a token.
+    requireSession(ctx)
+    // Looked up on each read: once the handler calls `session.regenerate()`
+    // the token from the start of the request is void, and a page rendered
+    // after that needs the new one.
+    const current = (): string => {
+      let token = readSessionToken(ctx)
+      if (token === null) {
+        token = mintToken(resolved, undefined)
+        writeSession(ctx, token)
+      }
+      return token
+    }
+    Object.defineProperty(ctx.state, 'csrfToken', {
+      get: current,
+      // Still an ordinary slot for anyone who assigns to it.
+      set: (value: unknown) => {
+        Object.defineProperty(ctx.state, 'csrfToken', { value, writable: true, enumerable: true, configurable: true })
+      },
+      // Enumerable so that `render(view, { ...ctx.state })` passes it on. That
+      // spread is a read, and issues a token like any other.
+      enumerable: true,
+      configurable: true,
+    })
+    ;(ctx as IngeniumContext & { csrfToken: () => string }).csrfToken = current
+
+    if (!resolved.ignoreMethods.has(ctx.method)) {
+      if (resolved.allowedOrigins && !originAllowed(ctx, resolved.allowedOrigins)) {
+        throw new IngeniumCsrfError('CSRF origin check failed')
+      }
+      const submitted = await resolved.value(ctx)
+      const expected = readSessionToken(ctx)
+      // `typeof` rather than truthiness: a custom reader that returns a parsed
+      // body field may hand back an array or object.
+      if (expected === null || typeof submitted !== 'string' || !safeEqual(submitted, expected)) {
+        throw new IngeniumCsrfError()
+      }
+    }
+    await next()
+  }
 
   return async (ctx, next) => {
     if (resolved.skip && (await resolved.skip(ctx))) {
       await next()
       return
     }
+    if (resolved.storage === 'session') return sessionMode(ctx, next)
 
-    // Per-session binding (cookie mode only). When present, the token's
-    // signature covers this value so a token minted for one session can't be
-    // replayed against another. `undefined` falls back to plain double-submit.
+    // Per-session binding. When present, the token's signature covers this
+    // value so a token minted for one session can't be replayed against
+    // another. `undefined` falls back to plain double-submit.
     const binding = await readBinding(ctx)
-    if (
-      IS_DEV &&
-      !unboundWarned &&
-      resolved.storage === 'cookie' &&
-      resolved.secrets.length > 0 &&
-      binding === undefined
-    ) {
+    if (IS_DEV && !unboundWarned && binding === undefined) {
       unboundWarned = true
       try {
         process.emitWarning(
@@ -95,54 +181,21 @@ export function csrfMiddleware(opts: CsrfOptions = {}): IngeniumMiddleware {
     }
 
     // Resolve / mint the expected token for this request.
-    let expected = readExpectedToken(ctx, resolved, binding)
-    let mintedThisRequest = false
-    if (!expected) {
-      expected = mintToken(resolved, binding)
-      mintedThisRequest = true
-    }
-
-    // Expose token to handlers via ctx.state.csrfToken AND a method.
-    if (resolved.storage === 'session') {
-      // Looked up on each read: once the handler calls `session.regenerate()`
-      // the token from the start of the request is void, and a page rendered
-      // after that needs the new one.
-      const current = (): string => {
-        let token = readSessionToken(ctx)
-        if (token === null) {
-          token = mintToken(resolved, undefined)
-          writeSession(ctx, token)
-        }
-        return token
-      }
-      Object.defineProperty(ctx.state, 'csrfToken', {
-        get: current,
-        // Still an ordinary slot for anyone who assigns to it.
-        set: (value: unknown) => {
-          Object.defineProperty(ctx.state, 'csrfToken', { value, writable: true, enumerable: true, configurable: true })
-        },
-        enumerable: true,
-        configurable: true,
-      })
-      ;(ctx as IngeniumContext & { csrfToken: () => string }).csrfToken = current
-    } else {
-      ctx.state.csrfToken = expected
-      ;(ctx as IngeniumContext & { csrfToken: () => string }).csrfToken = () => expected as string
-    }
-
+    let expected = readCookieToken(ctx, resolved, binding)
     // Hand out a new token BEFORE validating and before the handler runs. If it
     // were issued afterwards, a 403 or a throwing handler would drop it: an
     // error page would render a token the client has no cookie for, and a client
     // holding an outdated token would keep getting 403 with no way to recover.
     let issuedCookie = false
-    if (mintedThisRequest) {
-      if (resolved.storage === 'cookie') {
-        writeCookie(ctx, expected, resolved.cookie)
-        issuedCookie = true
-      } else {
-        writeSession(ctx, expected)
-      }
+    if (expected === null) {
+      expected = mintBound(binding)
+      writeCookie(ctx, expected, resolved.cookie)
+      issuedCookie = true
     }
+
+    // Expose token to handlers via ctx.state.csrfToken AND a method.
+    ctx.state.csrfToken = expected
+    ;(ctx as IngeniumContext & { csrfToken: () => string }).csrfToken = () => expected as string
 
     const isUnsafe = !resolved.ignoreMethods.has(ctx.method)
     try {
@@ -154,10 +207,11 @@ export function csrfMiddleware(opts: CsrfOptions = {}): IngeniumMiddleware {
         // `typeof` rather than truthiness: a custom reader that returns a parsed
         // body field may hand back an array or object.
         if (typeof submitted !== 'string' || !safeEqual(submitted, expected)) {
+          if (IS_DEV) warnIfBindingChanged(submitted, binding)
           throw new IngeniumCsrfError()
         }
         // Refresh the cookie lifetime on use.
-        if (resolved.storage === 'cookie' && !issuedCookie) {
+        if (!issuedCookie) {
           writeCookie(ctx, expected, resolved.cookie)
           issuedCookie = true
         }
@@ -167,10 +221,10 @@ export function csrfMiddleware(opts: CsrfOptions = {}): IngeniumMiddleware {
 
       // A login or logout handler changes what the token must be bound to. Reissue
       // now, or the client's very next unsafe request fails with a stale token.
-      if (isUnsafe && resolved.sessionBinding && resolved.storage === 'cookie') {
+      if (isUnsafe && resolved.sessionBinding) {
         const current = await readBinding(ctx)
         if (current !== binding) {
-          expected = mintToken(resolved, current)
+          expected = mintBound(current)
           ctx.state.csrfToken = expected
           writeCookie(ctx, expected, resolved.cookie)
         }
@@ -244,22 +298,19 @@ function verifySignedToken(
 
 // ───── Storage ─────────────────────────────────────────────────────────────
 
-function readExpectedToken(
+function readCookieToken(
   ctx: IngeniumContext,
   opts: ResolvedOptions,
   binding: string | undefined,
 ): string | null {
-  if (opts.storage === 'cookie') {
-    const cookies = parseCookies(ctx.headers['cookie'])
-    const token = cookies[opts.cookie.name]
-    if (!token) return null
-    // Verify against the current request's binding: a token signed for another
-    // session won't match this request's binding and is rejected here, forcing
-    // a fresh mint rather than silently trusting a cross-session token.
-    if (opts.secrets.length > 0 && !verifySignedToken(token, opts.secrets, binding)) return null
-    return token
-  }
-  return readSessionToken(ctx)
+  const cookies = parseCookies(ctx.headers['cookie'])
+  const token = cookies[opts.cookie.name]
+  if (!token) return null
+  // Verify against the current request's binding: a token signed for another
+  // session won't match this request's binding and is rejected here, forcing
+  // a fresh mint rather than silently trusting a cross-session token.
+  if (opts.secrets.length > 0 && !verifySignedToken(token, opts.secrets, binding)) return null
+  return token
 }
 
 /** The parts of a session this middleware uses; `id` may be absent on stand-ins. */
@@ -267,6 +318,14 @@ interface TokenSession {
   id?: string
   get(key: string): unknown
   set(key: string, value: unknown): void
+}
+
+function requireSession(ctx: IngeniumContext): TokenSession {
+  const session = (ctx as IngeniumContext & { session?: TokenSession }).session
+  if (!session) {
+    throw new Error("csrfMiddleware: storage='session' requires sessionMiddleware to run first")
+  }
+  return session
 }
 
 /**
@@ -278,10 +337,7 @@ interface TokenSession {
  * rotated precisely to shut them out.
  */
 function readSessionToken(ctx: IngeniumContext): string | null {
-  const session = (ctx as IngeniumContext & { session?: TokenSession }).session
-  if (!session) {
-    throw new Error("csrfMiddleware: storage='session' requires sessionMiddleware to run first")
-  }
+  const session = requireSession(ctx)
   const token = session.get('csrfToken')
   if (typeof token !== 'string' || token.length === 0) return null
   return session.get('csrfTokenFor') === sessionMark(session) ? token : null
@@ -364,6 +420,13 @@ function resolveOptions(opts: CsrfOptions): ResolvedOptions {
     throw new Error('csrfMiddleware: `secret` must be a non-empty string or an array of them')
   }
   const storage = opts.storage ?? 'cookie'
+  // Compared with `=== 'cookie'` everywhere else, so `'Session'` would be
+  // neither mode: read from the session, signed like a cookie.
+  if (storage !== 'cookie' && storage !== 'session') {
+    throw new TypeError(
+      `csrfMiddleware: \`storage\` must be 'cookie' or 'session', got ${typeof storage === 'string' ? JSON.stringify(storage) : String(storage)}`,
+    )
+  }
   const cookie: Required<CsrfCookieOptions> = {
     name: opts.cookie?.name ?? COOKIE_NAME_DEFAULT,
     path: opts.cookie?.path ?? '/',

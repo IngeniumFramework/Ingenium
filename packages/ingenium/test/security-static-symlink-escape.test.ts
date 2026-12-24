@@ -43,14 +43,33 @@ function makeCtx(p: string): IngeniumContext {
 }
 
 describe.skipIf(!canSymlink)('static middleware: symlink escape', () => {
-  it('blocks a symlink whose real target escapes root (default deny)', async () => {
+  it('does not serve a symlink whose real target escapes root (default deny)', async () => {
     const mw = staticMiddleware(ROOT)
     const ctx = makeCtx('/escape/secret.txt')
     let nextCalled = false
     await mw(ctx, async () => { nextCalled = true })
     expect(ctx._body.kind).not.toBe('stream')
-    expect(ctx._statusCode).toBe(403)
-    expect(nextCalled).toBe(false)
+    expect(ctx._written).toBe(false)
+    expect(nextCalled).toBe(true)
+  })
+
+  // 403 for a link to something that exists and 404 for a link to nothing
+  // would let whoever can plant a link map the file system outside the root.
+  it('answers the same whether or not the outside target exists', async () => {
+    const urls = ['/escape', '/escape/secret.txt', '/escape/no-such-file']
+    try {
+      symlinkSync(path.join(base, 'outside', 'secret.txt'), path.join(ROOT, 'to-file'))
+      symlinkSync(path.join(base, 'outside', 'no-such-file'), path.join(ROOT, 'to-nothing'))
+      urls.push('/to-file', '/to-nothing')
+    } catch {
+      // Windows without the privilege to link files: the folder link will do.
+    }
+    for (const url of urls) {
+      const ctx = makeCtx(url)
+      let nextCalled = false
+      await staticMiddleware(ROOT)(ctx, async () => { nextCalled = true })
+      expect([url, nextCalled, ctx._written, ctx._statusCode, Object.keys(ctx._headers)]).toEqual([url, true, false, 200, []])
+    }
   })
 
   it('serves through the symlink when symlinks: "allow"', async () => {

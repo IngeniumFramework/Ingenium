@@ -56,7 +56,7 @@ interface StaticOptions {
   maxAge?: number             // default 0; Cache-Control: max-age, in MILLISECONDS (Express convention)
   extensions?: string[]       // default [] — fallback extensions to try when path doesn't exist
   dotfiles?: 'allow' | 'deny' | 'ignore'  // default 'ignore' — call next()
-  symlinks?: 'allow' | 'deny' // default 'deny' — realpath the target, 403 if it escapes root
+  symlinks?: 'allow' | 'deny' // default 'deny': links below the root count as missing files
 }
 ```
 
@@ -67,9 +67,10 @@ interface StaticOptions {
 - **`HEAD`** answers with the headers of the `GET`.
 - **Range requests** — `Range: bytes=N-M` returns 206 with `Content-Range`, and 416 when the range lies outside the file. `If-Range` is honored. A malformed or multi-part range gets the whole file.
 - **MIME negotiation** from extension via an internal map; unknown extensions fall back to `application/octet-stream`.
-- **Path traversal protection** — `..` segments return 403. Encoded slashes (`%2F`), `//` and `/./` are not served, so a file has exactly one URL and a guard on `/private` cannot be bypassed with another spelling.
-- **Symlink confinement** — with `symlinks: 'deny'` (default), the final target is `realpath`-resolved and a 403 is returned if it escapes `root`. This closes the escape where a symlink *inside* the root points outside it (the lexical `..` check can't see it). Set `symlinks: 'allow'` to skip the realpath check if you deliberately link assets in from outside the root.
-- **Dotfile policy** — `'ignore'` (default) calls `next()` so routes can 404, `'deny'` returns 403, `'allow'` serves normally.
+- **Path traversal protection** — `..` segments return 403. Encoded slashes (`%2F`), `//` and `/./` are not served, so a guard on `/private` cannot be bypassed with another spelling.
+- **Symbolic links** are not followed by default (`symlinks: 'deny'`). A file is served only if its real location below the root is the path that was asked for. Anything else counts as a missing file, whether the link stays inside the root or leaves it, so it calls `next()`. The root itself may be a link and can be pointed elsewhere while the app runs. With `symlinks: 'allow'`, links are followed wherever they lead, so use it only for folders that nobody else can write to.
+- **Stored names only.** On macOS and Windows too, a file is served only under the name it is stored with: same letter case, same Unicode form, no Windows short names.
+- **Dotfile policy** — `'ignore'` (default) calls `next()` so routes can 404, `'deny'` returns 403, `'allow'` serves normally. With `symlinks: 'allow'` the policy also applies to the file a link leads to.
 
 ```ts
 app.use(ingenium.static('./public'))
@@ -83,6 +84,10 @@ app.use('/assets', ingenium.static('./public', {
 ```
 
 Unlike in Express, `app.use('/assets', ...)` does not change the path the middleware sees. Without `prefix`, `/assets/app.css` is looked up at `./public/assets/app.css`.
+
+**Put guards on folders, not on single files.** With `extensions` or a directory index, one file has two URLs: `/report` and `/report.html`, or `/docs/` and `/docs/index.html`. `app.use('/report.html', auth)` covers only one of them, `app.use('/reports', auth)` everything in the folder.
+
+Invalid options throw a `TypeError` when the middleware is created.
 
 If earlier middleware has set `Cache-Control`, that value stays and `maxAge` is not used. A guard that sets `private, no-store` therefore keeps its files out of shared caches.
 
@@ -207,7 +212,7 @@ app.get('/events', (ctx) => {
 ## `ingenium.rateLimit(opts?)`
 
 ```ts
-ingenium.rateLimit(opts?: RateLimitOptions): IngeniumMiddleware
+ingenium.rateLimit(opts?: RateLimitOptions): RateLimitMiddleware
 ```
 
 Fixed-window in-memory rate limiter. Each key is allowed at most `max` requests per `windowMs`. Over-limit responses return 429 with `Retry-After` and a JSON body. Passing responses get `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (unix seconds).
@@ -222,6 +227,11 @@ interface RateLimitOptions {
   ipv6Subnet?: number                                     // default 64
   skip?: (ctx: IngeniumContext) => boolean | Promise<boolean>         // default: never skip
   store?: RateLimitStore                                  // default: in-process MemoryStore
+  name?: string                                           // default: made from windowMs and max
+}
+
+interface RateLimitMiddleware extends IngeniumMiddleware {
+  reset(key: string): Promise<void>                       // clear one client's counter
 }
 
 interface RateLimitStore {
@@ -231,6 +241,36 @@ interface RateLimitStore {
 ```
 
 The default `MemoryStore` is exported as `RateLimitMemoryStore` for tests. Its cleanup interval is `unref()`'d so it never holds the event loop alive. Swap in a Redis-backed store (or any other) when running multiple replicas — the store interface is Promise-returning so distributed implementations fit cleanly.
+
+### Several limiters
+
+A limiter without a `store` has counters of its own. In a store that you pass in, each limiter keeps its counters under its `name`, so several limiters can share one store or one Redis:
+
+```ts
+const store = new RateLimitMemoryStore()   // or a RedisRateLimitStore
+
+app.use(ingenium.rateLimit({ windowMs: 60_000, max: 1000, store }))
+
+const loginLimit = ingenium.rateLimit({
+  name: 'login',
+  windowMs: 15 * 60_000,
+  max: 5,
+  store,
+  keyGenerator: async (ctx) => (await ctx.body.json(LoginSchema)).name,
+})
+app.use('/login', loginLimit)
+
+app.post('/login', async (ctx) => {
+  const credentials = await ctx.body.json(LoginSchema)
+  const user = await checkPassword(credentials)
+  await loginLimit.reset(credentials.name)   // a successful login clears the counter
+  return { id: user.id }
+})
+```
+
+- The default name is made from `windowMs` and `max`. Limiters that have both in common need a `name` each. Without one they count together, and you get an `IngeniumRateLimitWarning` only if they use the same store object.
+- Use the same `name` on every replica.
+- `limiter.reset(ctx)` clears the counter of the client behind a request, by running it through the limiter's `keyGenerator`. `limiter.reset(key)` takes a key exactly as that generator returns it; with the default generator that is not `ctx.ip` for IPv6 clients, which are counted per network, so pass the context there. `store.reset(key)` does not know the limiter's name and clears nothing.
 
 ### Behind a proxy
 
@@ -246,7 +286,7 @@ app.use(ingenium.rateLimit({
 }))
 ```
 
-- IPv6 clients are grouped by their `/64` network, because one customer usually has a whole `/64`. `ipv6Subnet` changes the size. A custom `keyGenerator` such as `(ctx) => ctx.ip` loses the grouping.
+- IPv6 clients are grouped by their `/64` network, because one customer usually has a whole `/64`. `ipv6Subnet` changes the size. Addresses that stand for one IPv4 client (`::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are counted by that IPv4 address. If your network uses a NAT64 prefix of its own, all clients behind it share one limit until you pass a `keyGenerator`. A custom `keyGenerator` such as `(ctx) => ctx.ip` loses the grouping.
 - To limit by user, return the user id from `keyGenerator`. Do not return a header that the client can choose. Keys longer than 256 characters are hashed.
 - `windowMs` must be a positive number and `max` a positive integer; anything else throws at construction. For no limit, use `skip`.
 
@@ -273,6 +313,8 @@ interface IdempotencyOptions {
 ```
 
 - `scope` keeps the keys of different callers apart. Without an `Authorization` header there is no default scope and nothing is stored. With cookie sessions, return the user id. Never return a constant, or one user can receive another's response.
+- `/pay`, `/pay/` and `//pay` are one route, so they share a key. The path is compared as the router reads it.
+- `methods` accepts any letter case. An empty list, or a `header` that is not a header name, throws a `TypeError`.
 - A key that comes back with a different query string or body gets a 422 `IDEMPOTENCY_KEY_REUSED`. A body that the handler streamed or parsed as multipart is not compared.
 - If the handler completes after `requestTimeoutMs`, its response is lost. A retry then gets a 409 `IDEMPOTENCY_OUTCOME_UNKNOWN` until the TTL ends, so that the work is not done twice. If the handler threw, or passed an error status to `ctx.json()` or `ctx.halt()`, a retry runs normally.
 - Concurrent requests with the same key wait for the first one, within one process. Two replicas can still run the same key at the same moment.
@@ -377,6 +419,8 @@ interface SessionStore {
 `rename` backs `regenerate()`. If `oldId` still exists, it removes it, stores the data under `newId` and resolves to `true`; otherwise it stores nothing and resolves to `false`. Let the removal decide: use the count that `DEL` returns in Redis, or the affected rows of an `UPDATE` in SQL.
 
 Both are optional. Without them the middleware checks with `get` first, and a logout that lands between the check and the write is missed.
+
+**Remember renames for about a minute.** A logout that arrives while another request of the same session runs `regenerate()` carries the old id. For it to work, `rename` should store `oldId -> newId` in the same atomic step, and `destroy(oldId)` should follow that trail, over several renames if needed. `get(oldId)` must still find nothing. `SessionMemoryStore` and `RedisSessionStore` do this. For up to a minute after `regenerate()`, a cookie with the old id can therefore end the session, but never read it.
 
 `touch` may resolve to `false` for a session that is gone.
 

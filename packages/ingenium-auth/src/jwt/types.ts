@@ -29,8 +29,14 @@ export interface JwtHeader {
 
 /**
  * A successfully verified JWT. `payload` carries the typed claims object,
- * `header` carries the decoded protected header, and `raw` is the original
- * compact-serialization string the client sent (useful for re-emitting).
+ * `header` carries the decoded protected header, and `raw` is the compact
+ * serialization (useful for passing the token on).
+ *
+ * `raw` is the string the client sent, minus padding on the signature. That
+ * padding is the one part a client may add or leave out at will, so with it
+ * the same token would come back as different strings. Even so, do not key a
+ * revocation list on `raw`: an ECDSA token has a second valid signature that
+ * any holder can compute. Use `payload.jti`.
  */
 export interface JwtVerified<T = Record<string, unknown>> {
   header: JwtHeader

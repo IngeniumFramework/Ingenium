@@ -13,6 +13,117 @@ deferred items and likely-to-shift surfaces.
 
 Nothing yet.
 
+## [0.0.7] - 2026-12-23
+
+0.0.6 still let a request skip middleware on a path prefix in three ways, so
+everyone on 0.0.6 or earlier should upgrade, all `ingenium*` packages together.
+Some fixes change behaviour.
+[Upgrading to 0.0.7](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/upgrading-to-0.0.7.md)
+has before/after samples.
+
+### Breaking
+
+**Edit your code**
+
+- **A route segment with text after a constraint group throws**, as in `/files/:name([a-z]+).json`. Such a route lost its constraint and matched any value. Put the rest into the pattern: `:name([a-z]+\.json)`.
+- **`ctx.params` is typed only for `:name` and `*name` at the start of a segment**, which is how the router reads them. `/v:version` and `/things:batchGet` are literal paths. Code that read `ctx.params.version` there no longer compiles; the value was always `undefined`.
+- **`store.reset(key)` no longer clears the counter of a `rateLimit()` that uses your own store.** Call `limiter.reset(ctx)` or `limiter.reset(key)` on what `rateLimit()` returns.
+- **`verifyJwt().raw` and `ctx.jwt.raw` no longer end in `=`** (`ingenium-auth`). Look up stored tokens without the padding. Better, revoke by `jti`: a token signed with ES256, ES384 or ES512 has a second valid form with another `raw`.
+
+**Check your settings: these now throw at startup**
+
+- `ingenium.static`: `dotfiles` or `symlinks` with an unknown value, an `index` that is neither a string nor `false`, `extensions` that is not an array of strings, a `prefix` that is not a string. `dotfiles: 'Deny'` used to serve dotfiles.
+- `ingenium.csrf`: a `storage` other than `'cookie'` or `'session'`.
+- `ingenium.idempotency`: an empty `methods` list and a `header` that is not a header name. Both switched the middleware off without a word.
+- `ingenium.rateLimit`: an empty `name`.
+
+**Check your traffic**
+
+- **`requestTimeoutMs` covers hooks and error handling.** `onRequest` and `onResponse` hooks count towards it. `onError` hooks and `app.onError` together get one more period; after that the request is answered without them, with an `IngeniumTimeoutWarning`. A slow `onResponse` hook can therefore turn a finished response into a 503.
+- **A status set by a handler that returns nothing is sent.** `(ctx) => { ctx.status(403) }` used to answer 204. Without a status, or with 200, the answer is still 204.
+- **`ingenium.static` does not serve symbolic links below the root by default**, also when they stay inside it. Set `symlinks: 'allow'` if you link files on purpose. The root itself may be a link. A link that leaves the root is now treated as a missing file (normally 404) instead of a 403.
+- **On macOS and Windows, `ingenium.static` serves a file only under its stored name**, including Unicode normalization and Windows short names. Linux always did.
+- **`csrf({ storage: 'session' })` creates the token when a handler first reads it.** Requests that never read it save no session and set no cookie. An unsafe request from a session without a token gets a 403 and no token.
+- **One `Idempotency-Key` covers every spelling of a route**: `/pay`, `/pay/` and `//pay`. Responses that 0.0.6 stored for a path with a trailing slash, a double slash or percent-escapes are not found after the upgrade, so such a request can run once more.
+- **Rate-limit counters in your own store start again** once, `RedisRateLimitStore` included, because each limiter now counts under its own name. Give limiters with the same `windowMs` and `max` a `name` each if they share a store or a Redis.
+- **A client must take 64 KB of a response per `responseStallTimeoutMs` over HTTP/1.1 too** (default 120 s). Any progress used to count.
+- **`ctx.body.multipart()` answers 400** for a part with a repeated `Content-Disposition` or `Content-Type` header, and for text between a quoted parameter value and the next `;`.
+- **`ingenium-auth` rejects a token whose signature carries the wrong amount of padding.**
+- **`ingenium-redis`: `retry()` and `fail()` from a `RedisQueueStore` that never took the job are ignored** while a worker holds it. A maintenance script has to wait until the lease has run out. With `visibilityTimeoutMs: 0` nothing changes.
+- **`ingenium new` refuses symbolic links as target**, names that Windows cannot use for a folder (`con`, `nul`, `com1`, `con.txt`) and names that end in a dot.
+
+### Security
+
+Each item affects 0.0.6 and all earlier versions of the named package unless it
+says otherwise.
+
+*Access control (`ingenium`)*
+
+- Middleware on a path prefix, such as an authentication guard, could be skipped in three ways: by certain HTTP/2 requests, by certain escaped paths when the prefix contains a `:param`, and when a route is registered in another letter case than the prefix. 0.0.5 and earlier have more such gaps.
+- A param constraint followed by more text in the same segment was dropped, so the route accepted any value, also values meant to be kept out of file paths.
+- `ingenium.static` followed symbolic links inside the root past the `dotfiles` policy and past guards on other folders. Someone who can write to the root could also swap a folder for a link while a file was being opened, and read files outside the root. That is closed on macOS and Linux and much harder on Windows.
+- `ingenium.static` treated a misspelled `dotfiles` policy as `'allow'`.
+- Two `rateLimit()` instances on one store, or on two stores in the same Redis, counted into the same counter. A strict login limit could be loosened by a general one, and page views could lock a client out of login.
+- A logout could be lost when another request of the same session regenerated it at that moment. `SessionMemoryStore` and `RedisSessionStore` now remember for a minute where a session went, and the logout follows it. Do the same in stores of your own (`ingenium`, `ingenium-redis`).
+
+*Secrets and personal data*
+
+- The cookie signing secrets were ordinary fields of every context and of the app. Code that copied a context (`{ ...ctx }`) or logged one disclosed them (`ingenium`). If your logs may contain printed contexts, rotate `cookieSecrets`.
+- An error response could keep the browser cache lifetime of the response it replaced (`ingenium`).
+
+*Authentication (`ingenium-auth`)*
+
+- One token was accepted in up to three spellings that differ in the padding of the signature, each with its own `raw`. A revocation list keyed on `raw` could be sidestepped.
+
+*Denial of service (`ingenium`)*
+
+- An exception or a rejected promise in an event listener of an `app.ws()` socket ended the process. A client could cause it with one message that the listener did not expect.
+- A process that was out of file descriptors during its first WebSocket upgrade had no WebSockets until it was restarted.
+- With `csrf({ storage: 'session' })`, every anonymous request saved a session. Enough of them could push signed-in users out of a bounded store.
+- Clients behind a NAT64 gateway shared one rate limit, so one of them could use up the limit of the others. Affects 0.0.6 only.
+- On Node 20 and 22, a client could keep an HTTP/2 connection open past the idle limit. Affects 0.0.6 only; earlier versions have no idle limit.
+
+*Integrity*
+
+- One `Idempotency-Key` could run a handler more than once, when the client varied the spelling of the path (`ingenium`).
+- Session, job and idempotency data read from Redis could contain a `__proto__` key, which changes the prototype of an object it is copied into. 0.0.6 removed only the common spellings (`ingenium-redis`).
+- A worker that had lost a queue job to another replica could still move it to the dead-letter list or back into the queue. Affects 0.0.6 only (`ingenium-redis`).
+- A multipart part with contradicting headers was read by its last header, which a filter in front of the app may see differently (`ingenium`).
+
+*Local (`ingenium-cli`)*
+
+- `ingenium new` followed a symbolic link and could write outside the current directory.
+
+### Fixed
+
+- **Timeouts.** An `onRequest`, `onResponse` or `onError` hook that never finishes no longer holds the request forever.
+- **`ctx.halt()`** keeps a `Location` header, and a content type set before `ctx.halt(status, text)`. 0.0.6 dropped both.
+- **`ctx.jsonWithEtag(undefined)`** sends `null` instead of a 500.
+- **Validation.** In production, a `TypeError` or `ReferenceError` inside a schema with a plain `parse()` is reported as "validation failed". Its text describes your code, not the input.
+- **Types for CommonJS.** TypeScript projects that compile to CommonJS with `module` set to `node16` or `node18` compile. They failed with TS1479 or TS1471. This concerns all packages except `ingenium-cli`.
+- **`responseStallTimeoutMs` over HTTP/1.1.** A slow but healthy client is no longer cut off during a large buffered response over TLS, and the timer of one response no longer ends the next request on the same connection. Both were new in 0.0.6.
+- **HTTP/2.** A client that downloads one buffered response over 10 MiB can make other requests on the same connection meanwhile.
+- **WebSockets.** `ws` is loaded when the server starts listening, so a missing package is reported at startup, once, and other load errors are reported as what they are.
+- **`ingenium-bun`.** `close()` no longer waits for connections without a request, such as a browser preconnect. After an event stream has ended, `idleTimeoutSeconds` applies to its connection again.
+- **Static files.** A root that is a symbolic link can be pointed at a new release without a restart. Every file used to answer 403 until then.
+- **Idempotency.** `methods` accepts any letter case. A retry that times out while it waits for the original request keeps its 503.
+- **`ingenium-redis`.** A replica that receives its own running job again, after the lease lapsed, does not start it a second time. A job stored without an attempt count can be settled.
+
+### Added
+
+- `name` for `rateLimit`, `limiter.reset(ctx | key)` and the type `RateLimitMiddleware`.
+- Warnings: `IngeniumTimeoutWarning`, `IngeniumRateLimitWarning` for two limiters with one name in one store, `IngeniumCsrfBindingChangedWarning` (development), `IngeniumJwksUnpinnedWarning` (`ingenium-auth`) when a replaced `fetch` or a proxy takes over the JWKS request, and `IngeniumCompatWarning` (`ingenium-compat`, development) when an Express middleware rewrites the method, URL, query or headers, which Ingenium does not see.
+
+### Changed
+
+- The companion packages require `ingenium` `>=0.0.7 <0.1.0` as a peer.
+- `rateLimit` counts NAT64 (`64:ff9b::/96`) and 6to4 clients by the IPv4 address they stand for.
+- With `symlinks: 'allow'`, `ingenium.static` applies the `dotfiles` policy to the target of a link as well.
+- `ingenium.static` opens the file for `HEAD` and 304 responses too. An unreadable file is a 403 there as well, and these two are slower than before (about 41,000 instead of 73,000 requests per second in an in-process test).
+- Error responses keep a `Cache-Control` with `no-store` or `no-cache` as it is and reduce any other `private` policy to `private`. The same goes for `CDN-Cache-Control` and `Surrogate-Control`.
+- The HTTP/2 adapters refuse more requests on a connection when more than 10 MiB of response data waits on streams that make no progress, or more than 64 MiB in total. It was 10 MiB in total.
+- Responses over 64 KB are written in pieces of 64 KB, so that a stalled client can be told from a slow one. This lowers the top speed of large buffered responses over HTTP/1.1, by about a third for 24 MiB bodies on a local connection. `responseStallTimeoutMs: 0` avoids it.
+
 ## [0.0.6] - 2026-12-23
 
 A hardening release for all six packages. Several fixes change behaviour, so
@@ -414,4 +525,5 @@ the production-grade middleware required for non-trivial deployments.
   configure `trustProxy` or supply a custom `keyGenerator`.
 
 [Unreleased]: https://github.com/IngeniumFramework/Ingenium/commits/main
+[0.0.7]: https://www.npmjs.com/package/ingenium/v/0.0.7
 [0.0.6]: https://www.npmjs.com/package/ingenium/v/0.0.6

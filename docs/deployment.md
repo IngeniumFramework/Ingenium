@@ -187,9 +187,9 @@ const app = ingenium({
 })
 ```
 
-- **`requestTimeoutMs`** answers 503 when a handler takes too long. The handler itself keeps running, so give database and HTTP calls their own timeouts too.
+- **`requestTimeoutMs`** answers 503 when hooks, middleware and the handler together take too long. The code itself keeps running, so give database and HTTP calls their own timeouts too.
 - **`maxRequestBytes`** limits every request body. `ctx.body.json()` and the other parsers stop at 100 kB unless you pass a higher limit per call.
-- Clients that send slowly are limited by Node on HTTP/1.1, and by the [adapter options](./api/transports.md#http2adapteroptions) on HTTP/2. Clients that stop reading are disconnected after 120 seconds ([`responseStallTimeoutMs`](./api/transports.md#nodeadapteroptions)).
+- Clients that send slowly are limited by Node on HTTP/1.1, and by the [adapter options](./api/transports.md#http2adapteroptions) on HTTP/2. Clients that take less than 64 KB of a response in 120 seconds are disconnected ([`responseStallTimeoutMs`](./api/transports.md#nodeadapteroptions)).
 
 ---
 
@@ -371,12 +371,13 @@ Before pushing an Ingenium app to production, verify:
 - [ ] `NODE_ENV=production`
 - [ ] `requestTimeoutMs` set, and `maxRequestBytes` fits your largest upload
 - [ ] Redis stores in use if you run more than one instance
+- [ ] Rate limiters with the same `windowMs` and `max` have a [`name`](./api/middleware.md#several-limiters) each if they share a store or a Redis
 - [ ] `trustProxy` set correctly for your edge (loopback / CIDR list / `true`)
 - [ ] `gracefulShutdown(server, { gracefulTimeoutMs })` wired after `listen()`
 - [ ] `sessionMiddleware` (if used) takes its `secret` from a secrets manager, as an array when you rotate it
 - [ ] `ingenium.csrf({ secret, sessionBinding })` enabled for any cookie-authenticated mutating routes
 - [ ] `ingenium.cors({ origin })` configured to your actual allowed origins (no `'*'` or `true` with credentials)
-- [ ] `origin` set on every WebSocket route that relies on cookies
+- [ ] `origin` set on every WebSocket route that relies on cookies, and clients authenticated in the handler, because middleware does not run there
 - [ ] `ingenium.rateLimit({ windowMs, max })` on auth endpoints at minimum
 - [ ] `ingenium.static(...)` is NOT being used to serve user-uploaded content from a public directory unsanitized
 - [ ] Body size limits are appropriate for each endpoint (`ctx.body.json(schema, maxBytes)`)
