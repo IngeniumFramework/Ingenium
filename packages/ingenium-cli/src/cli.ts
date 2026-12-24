@@ -100,10 +100,12 @@ async function runNew(positionals: string[], flags: Set<string>): Promise<number
 
   const template = pickTemplate(flags)
   try {
-    await scaffold(resolve(process.cwd(), name), template, {
+    const cwd = process.cwd()
+    await scaffold(resolve(cwd, name), template, {
       force: flags.has('force'),
       projectName: name,
       ingeniumVersion: await readVersion(),
+      root: cwd,
     })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)

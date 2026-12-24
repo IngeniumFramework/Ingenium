@@ -41,6 +41,25 @@ describe('validateProjectName', () => {
   it('suggests a usable spelling', () => {
     expect(validateProjectName('My Api')).toContain('(try "my-api")')
   })
+
+  // Refused on every platform: the folder is created here and checked out there.
+  it.each([
+    'con', 'prn', 'aux', 'nul', 'com0', 'com1', 'com9', 'lpt1', 'lpt9', 'con.txt', 'nul.tar.gz',
+    'aux.js', '@acme/con', '@acme/nul.d',
+  ])('rejects the Windows device name %s', (name) => {
+    expect(validateProjectName(name)).toContain('reserved device name on Windows')
+  })
+
+  it.each(['my-api.', 'a..', '@acme./api', '@acme/api.'])('rejects %s, which ends in a dot', (name) => {
+    expect(validateProjectName(name)).toContain('ends in a dot')
+  })
+
+  it.each(['console', 'null', 'auxiliary', 'com', 'com10', 'lpt', 'my-con', 'con-fig', '@con/app', '@nul/aux-api'])(
+    'still accepts %s',
+    (name) => {
+      expect(validateProjectName(name)).toBeUndefined()
+    },
+  )
 })
 
 describe('scaffold', () => {
@@ -128,4 +147,102 @@ describe('scaffold', () => {
       expect(readFileSync(join(outside, 'README.md'), 'utf8')).toBe('original')
     },
   )
+
+  it('refuses a device name before touching the disk', async () => {
+    const target = join(dir, 'con')
+    await expect(
+      scaffold(target, 'minimal', { projectName: 'con', ingeniumVersion: '1.2.3' }),
+    ).rejects.toThrow('reserved device name')
+    // Not `existsSync`: on Windows a device name "exists" in every folder.
+    expect(readdirSync(dir)).toEqual([])
+  })
+
+  describe.skipIf(process.platform === 'win32')('a symbolic link in place of the target', () => {
+    let outside: string
+    const opts = { projectName: 'app', ingeniumVersion: '1.2.3' }
+
+    beforeEach(() => {
+      outside = join(dir, 'outside')
+      mkdirSync(outside)
+    })
+
+    it('is refused when it points at an empty directory', async () => {
+      const target = join(dir, 'app')
+      symlinkSync(outside, target)
+      await expect(scaffold(target, 'minimal', opts)).rejects.toThrow('symbolic link')
+      expect(readdirSync(outside)).toEqual([])
+    })
+
+    it('is refused with --force, and the package.json behind it is kept', async () => {
+      writeFileSync(join(outside, 'package.json'), '{"name":"victim"}')
+      const target = join(dir, 'app')
+      symlinkSync(outside, target)
+      await expect(scaffold(target, 'minimal', { ...opts, force: true })).rejects.toThrow(
+        'symbolic link',
+      )
+      expect(readdirSync(outside)).toEqual(['package.json'])
+      expect(readFileSync(join(outside, 'package.json'), 'utf8')).toBe('{"name":"victim"}')
+    })
+
+    it('is refused when it dangles, and its destination is not created', async () => {
+      const target = join(dir, 'app')
+      symlinkSync(join(outside, 'not-there'), target)
+      for (const force of [false, true]) {
+        await expect(scaffold(target, 'minimal', { ...opts, force })).rejects.toThrow(
+          'symbolic link',
+        )
+      }
+      expect(readdirSync(outside)).toEqual([])
+    })
+
+    it('is refused even when it points inside the working directory', async () => {
+      const real = join(dir, 'real')
+      mkdirSync(real)
+      const target = join(dir, 'app')
+      symlinkSync(real, target)
+      await expect(scaffold(target, 'minimal', { ...opts, force: true })).rejects.toThrow(
+        'symbolic link',
+      )
+      expect(readdirSync(real)).toEqual([])
+    })
+
+    it('is refused for the @scope folder of a scoped name', async () => {
+      symlinkSync(outside, join(dir, '@acme'))
+      const scoped = { projectName: '@acme/app', ingeniumVersion: '1.2.3', root: dir }
+      for (const force of [false, true]) {
+        await expect(
+          scaffold(join(dir, '@acme', 'app'), 'minimal', { ...scoped, force }),
+        ).rejects.toThrow('symbolic link')
+      }
+      expect(readdirSync(outside)).toEqual([])
+    })
+
+    it('does not look above the root, which may itself be reached through a link', async () => {
+      const linkedRoot = join(dir, 'linked-root')
+      symlinkSync(outside, linkedRoot)
+      await scaffold(join(linkedRoot, '@acme', 'app'), 'minimal', {
+        projectName: '@acme/app',
+        ingeniumVersion: '1.2.3',
+        root: linkedRoot,
+      })
+      expect(existsSync(join(outside, '@acme', 'app', 'package.json'))).toBe(true)
+    })
+  })
+
+  it('refuses a target outside the given root', async () => {
+    await expect(
+      scaffold(join(dir, 'elsewhere', 'app'), 'minimal', {
+        projectName: 'app',
+        ingeniumVersion: '1.2.3',
+        root: join(dir, 'root'),
+      }),
+    ).rejects.toThrow('is not inside')
+    expect(existsSync(join(dir, 'elsewhere'))).toBe(false)
+  })
+
+  it('creates the @scope folder of a scoped name', async () => {
+    const target = join(dir, '@acme', 'app')
+    await scaffold(target, 'minimal', { projectName: '@acme/app', ingeniumVersion: '1.2.3', root: dir })
+    expect(readFileSync(join(target, 'package.json'), 'utf8')).toContain('"name": "@acme/app"')
+  })
 })
