@@ -62,6 +62,49 @@ describe('nodeReadableToWebStream', () => {
   })
 })
 
+describe('nodeReadableToWebStream onClose', () => {
+  function bridgeWithClose(source: Readable) {
+    const abort = new AbortController()
+    const onClose = vi.fn()
+    const web = nodeReadableToWebStream(source, { signal: abort.signal, onError: () => {}, onClose })
+    return { abort, onClose, web }
+  }
+
+  it('runs once when the source ends, and not before', async () => {
+    const source = new PassThrough()
+    const { web, onClose } = bridgeWithClose(source)
+    source.write('a')
+    await tick()
+    expect(onClose).not.toHaveBeenCalled()
+    source.end('b')
+    expect(await new Response(web).text()).toBe('ab')
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs once when the reader cancels', async () => {
+    const { web, onClose } = bridgeWithClose(new PassThrough())
+    await web.cancel()
+    await tick()
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs once when the request is aborted, even if the reader cancels afterwards', async () => {
+    const { web, abort, onClose } = bridgeWithClose(new PassThrough())
+    abort.abort()
+    await web.cancel().catch(() => {})
+    await tick()
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs once when the source fails', async () => {
+    const source = new PassThrough()
+    const { web, onClose } = bridgeWithClose(source)
+    source.destroy(new Error('disk gone'))
+    await expect(new Response(web).text()).rejects.toThrow()
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('waitForFirstByte', () => {
   const { signal } = new AbortController()
 
