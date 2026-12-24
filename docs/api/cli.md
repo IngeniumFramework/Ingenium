@@ -64,8 +64,8 @@ Prints the help banner.
 | Code | Meaning |
 |---|---|
 | `0` | Success. |
-| `1` | Scaffold failed (filesystem error, target not empty without `--force`, target is a symbolic link). |
-| `2` | Bad arguments: unknown command or option, missing or invalid name, `--bun` with `--minimal`. |
+| `1` | Scaffold failed (filesystem error, invalid project name, target not empty without `--force`, target is a symbolic link). |
+| `2` | Bad arguments: unknown command or option, missing name, `--bun` with `--minimal`. |
 
 ## Examples
 

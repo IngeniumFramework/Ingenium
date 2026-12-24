@@ -69,7 +69,7 @@ interface StaticOptions {
 - **MIME negotiation** from extension via an internal map; unknown extensions fall back to `application/octet-stream`.
 - **Path traversal protection** — `..` segments return 403. Encoded slashes (`%2F`), `//` and `/./` are not served, so a guard on `/private` cannot be bypassed with another spelling.
 - **Symbolic links** are not followed by default (`symlinks: 'deny'`). A file is served only if its real location below the root is the path that was asked for. Anything else counts as a missing file, whether the link stays inside the root or leaves it, so it calls `next()`. The root itself may be a link and can be pointed elsewhere while the app runs. With `symlinks: 'allow'`, links are followed wherever they lead, so use it only for folders that nobody else can write to.
-- **Stored names only.** On macOS and Windows too, a file is served only under the name it is stored with: same letter case, same Unicode form, no Windows short names.
+- **Stored names only.** On macOS and Windows too, a file is served only under the name it is stored with: same letter case, same Unicode form, no Windows short names. This does not hold with `symlinks: 'allow'`, which skips the check that enforces it.
 - **Dotfile policy** — `'ignore'` (default) calls `next()` so routes can 404, `'deny'` returns 403, `'allow'` serves normally. With `symlinks: 'allow'` the policy also applies to the file a link leads to.
 
 ```ts

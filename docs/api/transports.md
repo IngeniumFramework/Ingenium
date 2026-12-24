@@ -207,7 +207,7 @@ It is a TypeScript assertion function, so `app.ws` is typed only after the call 
 
 `ws` is loaded when the server starts listening, or when you add the first route after that. If it is not installed you get a warning at startup, and upgrades fail. **Known limit:** on Node 20 and 22, if that first load fails for another reason, such as too many open files, it cannot be repeated, and WebSockets need a restart. Node 24 tries again at the next upgrade.
 
-Upgrades are refused with 404 (unknown path, unless something else listens for upgrades), 403 (origin) or 503 (shutting down). A handshake must finish within 10 seconds. `server.close()` closes open sockets with code 1001.
+Upgrades are refused with 404 (unknown path, unless something else listens for upgrades), 403 (origin) or 503 (shutting down). A handshake must finish within 10 seconds. `server.close({ gracefulTimeoutMs })` sends open sockets close code 1001 and gives them that long to finish. Without a deadline they are cut at once, which clients see as code 1006.
 
 `enableWebSockets` hooks into the app's `NodeAdapter`, so subclasses work, and calling it twice is harmless. `WsNodeAdapter` remains exported for apps that construct it themselves. With a transport that is not a `NodeAdapter` you get a warning, and you have to pass the `http.Server` to the registrar from your transport. HTTP/2 cleartext upgrades (`Upgrade: h2c`) on the same port need Node 24.9 or later.
 
