@@ -196,7 +196,7 @@ describe('rateLimit — options', () => {
     expect(u2Next).not.toHaveBeenCalled() // both collapse onto 'unknown'
   })
 
-  it('store.reset(key) clears the counter', async () => {
+  it('limiter.reset(key) clears the counter in a store that was passed in', async () => {
     const store = new MemoryStore()
     const mw = rateLimit({ max: 1, windowMs: 60_000, store })
     const peer = '198.51.100.1' // the key is ctx.ip, not a header value
@@ -207,7 +207,8 @@ describe('rateLimit — options', () => {
     await mw(blockedCtx, blockedNext)
     expect(blockedNext).not.toHaveBeenCalled()
 
-    await store.reset(peer)
+    // Not `store.reset(peer)`: the limiter keeps its counters under its own name.
+    await mw.reset(peer)
 
     const recoveredCtx = makeCtx({}, peer)
     const recoveredNext = vi.fn(noop)

@@ -11,6 +11,15 @@ import type { IngeniumContext } from '../context/context.ts'
  *   `sessionMiddleware` to run before this middleware. The token is only valid
  *   for the session id it was issued under, so `session.regenerate()` (login)
  *   voids it: read `ctx.csrfToken()` again afterwards.
+ *
+ *   The token is created when a handler reads `ctx.csrfToken()` or
+ *   `ctx.state.csrfToken`, and that read is what saves the session. A request
+ *   that never reads it stores nothing, so anonymous traffic does not fill the
+ *   session store. An unsafe request must therefore follow a page that read the
+ *   token; one that arrives first is refused, as it has no token to present.
+ *   Read it while the request is still inside the session middleware (a handler,
+ *   or middleware registered after it). A FIRST read in `app.onError` comes
+ *   after the session was saved, so that token is never stored.
  */
 export type CsrfStorage = 'cookie' | 'session'
 
@@ -56,18 +65,34 @@ export interface CsrfOptions {
   /** Cookie options when `storage === 'cookie'`. */
   cookie?: CsrfCookieOptions
   /**
-   * Bind a cookie-mode token to a per-session/per-user identifier (e.g. a
-   * session id or authenticated user id derived from `ctx`).
+   * Bind a cookie-mode token to the visitor it was issued to, usually the
+   * signed-in user.
    *
    * Without binding, a signed double-submit token is only proven to have been
    * minted by *this server* — any token the server ever issued is globally
    * valid for any user, so a leaked or shared token defeats the protection.
-   * When this returns a stable value, the token is HMAC'd over
-   * `raw + '.' + binding` and the binding is re-verified on unsafe requests,
-   * so a token minted for one session cannot be replayed against another.
+   * When this returns a value, the token is HMAC'd over `raw + '.' + binding`
+   * and the binding is re-verified on unsafe requests, so a token minted for
+   * one user cannot be replayed against another.
+   *
+   * The value MUST be the same on the request that renders a form and on the
+   * one that submits it; a token is refused when it is not. That rules out
+   * `ctx.session.id` on its own: a visitor whose session has not been saved
+   * (the default before login, `saveUninitialized: false`) gets a new id on
+   * every request, so no anonymous form could ever be submitted. Bind to what
+   * the session holds instead:
+   *
+   * @example
+   *   csrfMiddleware({
+   *     secret: process.env.CSRF_SECRET!,
+   *     // The signed-in user, or `undefined` (plain double-submit) before login.
+   *     sessionBinding: (ctx) => ctx.session.get<string>('userId'),
+   *   })
    *
    * May be async. The binding is evaluated again after an unsafe request, so a
-   * login or logout that changes it reissues the token cookie right away.
+   * login or logout that changes it reissues the token cookie right away. In
+   * development, a token refused because its binding changed is reported once
+   * (`IngeniumCsrfBindingChangedWarning`).
    *
    * Returning `undefined` (e.g. before login) falls back to plain
    * double-submit and emits a dev-mode warning. Has no effect in session

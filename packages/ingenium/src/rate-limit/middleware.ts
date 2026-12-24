@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { IngeniumContext } from '../context/context.ts'
-import type { IngeniumMiddleware } from '../middleware/types.ts'
 import { MemoryStore } from './store.ts'
-import type { RateLimitOptions } from './types.ts'
+import type { RateLimitMiddleware, RateLimitOptions, RateLimitStore } from './types.ts'
 import { ipNetworkKey } from '../util/ip.ts'
 
 const IS_DEV = process.env.NODE_ENV !== 'production'
@@ -41,6 +40,9 @@ function defaultKeyGenerator(ctx: IngeniumContext, ipv6Subnet: number): string {
   return ip && ip.length > 0 ? ipNetworkKey(ip, ipv6Subnet) : 'unknown'
 }
 
+/** Names in use per store, to notice two limiters that would share counters. */
+const namesInUse = new WeakMap<RateLimitStore, Set<string>>()
+
 /**
  * Fixed-window rate-limiting middleware. Each key is allowed at most `max`
  * requests per `windowMs`. Over-limit requests get a `429 Too Many
@@ -53,7 +55,7 @@ function defaultKeyGenerator(ctx: IngeniumContext, ipv6Subnet: number): string {
  *   app.use(rateLimit({ max: 100, windowMs: 60_000 }))
  *   app.use('/auth', rateLimit({ max: 5, windowMs: 60_000 }))
  */
-export function rateLimit(opts: RateLimitOptions = {}): IngeniumMiddleware {
+export function rateLimit(opts: RateLimitOptions = {}): RateLimitMiddleware {
   const windowMs = opts.windowMs ?? 60_000
   const max = opts.max ?? 100
   const ipv6Subnet = opts.ipv6Subnet ?? 64
@@ -89,7 +91,36 @@ export function rateLimit(opts: RateLimitOptions = {}): IngeniumMiddleware {
     }
   }
 
-  return async (ctx, next) => {
+  if (opts.name !== undefined && (typeof opts.name !== 'string' || opts.name.length === 0)) {
+    throw new Error(`rateLimit: name must be a non-empty string, got ${String(opts.name)}`)
+  }
+  // The built-in store belongs to this limiter alone, so its keys stay as they
+  // are. A store that was passed in may serve other limiters too (see `name`).
+  const prefix = opts.store === undefined ? '' : `${opts.name ?? `w${windowMs}m${max}`}:`
+  if (opts.store !== undefined) {
+    let names = namesInUse.get(store)
+    if (names === undefined) namesInUse.set(store, (names = new Set()))
+    if (names.has(prefix)) {
+      try {
+        process.emitWarning(
+          `Two rateLimit() instances share a store and the name "${prefix.slice(0, -1)}", so they count into the same ` +
+            'counters. Give each its own `name`, or use one instance in both places.',
+          { type: 'IngeniumRateLimitWarning' },
+        )
+      } catch {
+        // process.emitWarning can throw in unusual runtimes (workers); swallow.
+      }
+    }
+    names.add(prefix)
+  }
+  const storeKey = (key: string): string => {
+    if (typeof key === 'string' && key.length > MAX_KEY_LENGTH) {
+      key = `sha256:${createHash('sha256').update(key).digest('base64url')}`
+    }
+    return prefix === '' ? key : prefix + key
+  }
+
+  const limiter = (async (ctx, next) => {
     // Both callbacks are awaited because an un-awaited Promise fails open: it is
     // truthy (every request skipped) and unique (every request its own key).
     if (skip && (await skip(ctx))) {
@@ -97,10 +128,7 @@ export function rateLimit(opts: RateLimitOptions = {}): IngeniumMiddleware {
     }
 
     const generated = keyGenerator(ctx)
-    let key = typeof generated === 'string' ? generated : await generated
-    if (typeof key === 'string' && key.length > MAX_KEY_LENGTH) {
-      key = `sha256:${createHash('sha256').update(key).digest('base64url')}`
-    }
+    const key = storeKey(typeof generated === 'string' ? generated : await generated)
     const { count, resetAt } = await store.hit(key, windowMs)
 
     const remaining = Math.max(0, max - count)
@@ -125,5 +153,13 @@ export function rateLimit(opts: RateLimitOptions = {}): IngeniumMiddleware {
     }
 
     return next()
+  }) as RateLimitMiddleware
+  limiter.reset = async (target) => {
+    // A context goes through the key generator: the default key is not `ctx.ip`
+    // itself (IPv6 clients are grouped by network), so passing the address
+    // would clear nothing for them.
+    const key = typeof target === 'string' ? target : await keyGenerator(target)
+    await store.reset(storeKey(key))
   }
+  return limiter
 }

@@ -209,12 +209,16 @@ describe('csrfMiddleware (session storage)', () => {
     return c
   }
 
-  it('mints + stashes a token on safe GET when none in session', async () => {
+  it('mints + stashes a token when a safe GET reads it, and not before', async () => {
     const mw = csrfMiddleware({ storage: 'session' })
     const c = ctxWithSession('GET')
-    await mw(c, next)
     const sess = (c as unknown as { session: { get(k: string): unknown } }).session
-    expect(typeof sess.get('csrfToken')).toBe('string')
+    await mw(c, async () => {
+      // Untouched until asked for: see security-csrf-session-lazy.test.ts.
+      expect(sess.get('csrfToken')).toBeUndefined()
+      expect(typeof c.state.csrfToken).toBe('string')
+    })
+    expect(sess.get('csrfToken')).toBe(c.state.csrfToken)
     // No Set-Cookie in session mode (handled by sessionMiddleware separately).
     expect(readSetCookie(c).length).toBe(0)
   })

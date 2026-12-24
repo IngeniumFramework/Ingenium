@@ -1,4 +1,5 @@
 import type { IngeniumContext } from '../context/context.ts'
+import { cachePolicyForError } from '../util/response-headers.ts'
 
 /**
  * Headers that describe the representation a handler was ABOUT to send. Once
@@ -28,14 +29,15 @@ const ENTITY_HEADERS: ReadonlySet<string> = new Set([
   'transfer-encoding',
 ])
 
-/** Cache policy headers: kept only when they already forbid shared reuse. */
+/**
+ * Cache policy headers: the failed handler's permission to store and reuse
+ * must not pass to the error. See `cachePolicyForError` for what is kept.
+ */
 const CACHE_POLICY_HEADERS: ReadonlySet<string> = new Set([
   'cache-control',
   'cdn-cache-control',
   'surrogate-control',
 ])
-
-const RESTRICTIVE_CACHE_RE = /(?:^|[\s,])(?:no-store|no-cache|private)(?=$|[\s,;=])/i
 
 const noop = (): void => {}
 
@@ -70,7 +72,11 @@ export function resetResponseForError(ctx: IngeniumContext): void {
     const key = name.toLowerCase()
     if (ENTITY_HEADERS.has(key)) continue
     const value = previous[name]!
-    if (CACHE_POLICY_HEADERS.has(key) && !RESTRICTIVE_CACHE_RE.test(String(value))) continue
+    if (CACHE_POLICY_HEADERS.has(key)) {
+      const policy = cachePolicyForError(value)
+      if (policy !== undefined) kept[name] = policy
+      continue
+    }
     kept[name] = value
   }
   // Reassign rather than delete: `delete` would push the bag into dictionary

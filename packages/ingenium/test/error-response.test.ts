@@ -35,14 +35,24 @@ describe('error boundary: response reset', () => {
     })
   })
 
-  it('keeps a cache-control that forbids shared caching', async () => {
-    for (const value of ['no-store', 'private, max-age=60', 'max-age=0, No-Cache']) {
+  it('keeps a cache-control that forbids reuse', async () => {
+    for (const value of ['no-store', 'private, no-store', 'max-age=0, No-Cache']) {
       const res = await appWith((ctx) => {
         ctx.set('cache-control', value)
         throw new Error('boom')
       }).inject({ url: '/' })
       expect(res.headers['cache-control']).toBe(value)
     }
+  })
+
+  // The lifetime was meant for the page, not for the error that replaced it:
+  // see error-response-cache-lifetime.test.ts.
+  it('keeps `private` but not the lifetime next to it', async () => {
+    const res = await appWith((ctx) => {
+      ctx.set('cache-control', 'private, max-age=60')
+      throw new Error('boom')
+    }).inject({ url: '/' })
+    expect(res.headers['cache-control']).toBe('private')
   })
 
   it('destroys a stream body that will never be sent', async () => {
