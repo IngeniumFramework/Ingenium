@@ -153,6 +153,15 @@ jobs:
           cd "$RUNNER_TEMP/in"
           [[ "$TARBALL" =~ ^ingenium[0-9A-Za-z.-]*\.tgz$ ]]
           echo "$SHA256  $TARBALL" | sha256sum --check --strict -
+          # The dist-tag is the prerelease label of the version inside the
+          # tarball that was just verified, so a beta never moves `alpha`, and
+          # anything that is not -alpha/-beta stops here as well.
+          VERSION="$(tar -xzOf "./$TARBALL" package/package.json | jq -r .version)"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta)(\.[0-9]+)?$ ]]; then
+            echo "::error::Version in the tarball is not -alpha/-beta."
+            exit 1
+          fi
+          DIST_TAG="${BASH_REMATCH[1]}"
           # Trusted publishing needs npm 11.5.1 or later.
           npm --version
-          npm publish "./$TARBALL" --ignore-scripts --provenance --access public --tag alpha
+          npm publish "./$TARBALL" --ignore-scripts --provenance --access public --tag "$DIST_TAG"

@@ -43,6 +43,11 @@ jobs:
       - name: Test
         run: npx --no-install vitest run
 
+      # The gates themselves only ever run on Linux (audit.yml, publish.yml).
+      - name: Test the lockfile and tarball gates
+        if: matrix.os == 'ubuntu-latest'
+        run: node --test .github/scripts/check-lockfile.test.mjs .github/scripts/check-tarball.test.mjs
+
       - name: Build
         run: npm run build
 
@@ -72,4 +77,4 @@ jobs:
           bun-version: 1.5.0
       - run: npm ci --ignore-scripts
       # The Node jobs only see the adapter through a fake Bun.serve.
-      - run: bun --bun node_modules/vitest/vitest.mjs run packages/ingenium-bun/test/bun-adapter.test.ts packages/ingenium-bun/test/web-streams.test.ts
+      - run: bun --bun node_modules/vitest/vitest.mjs run packages/ingenium-bun/test/bun-adapter.test.ts packages/ingenium-bun/test/web-streams.test.ts packages/ingenium-bun/test/close-unused-connection.test.ts packages/ingenium-bun/test/event-stream-idle-timeout.test.ts packages/ingenium-bun/test/rejected-upload.test.ts
