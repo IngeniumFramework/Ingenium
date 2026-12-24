@@ -25,7 +25,7 @@
     "fastify": "5.12.10",
     "hono": "4.13.27",
     "ingenium": "*",
-    "tinybench": "3.1.1"
+    "tinybench": "6.0.2"
   },
   "devDependencies": {
     "@types/express": "4.17.25",
