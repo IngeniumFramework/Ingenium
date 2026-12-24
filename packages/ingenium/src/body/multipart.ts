@@ -32,6 +32,10 @@ const DASH_DASH = Buffer.from('--')
  * Only `\"` and `\\` are treated as escapes. Browsers do not escape backslashes,
  * so unescaping every `\x` would mangle a name such as `C:\temp\x.txt`.
  *
+ * After a closing quote only whitespace may precede the next `;`. Skipping
+ * ahead to that `;` accepted `name="role"junk`, which another parser reads as a
+ * different name or as no parameter at all, so the two disagree about the part.
+ *
  * The header comes from the client, so every search has to resume where the last
  * one stopped. Looking for `=` again after each `;` made thousands of `;` in one
  * header take quadratic time, and a 100 KB body blocked the process for a second.
@@ -63,7 +67,14 @@ function parseHeaderParams(value: string): Map<string, string> {
         throw new IngeniumBadRequestError('Malformed multipart header: unterminated quoted string')
       }
       out = value.slice(i + 1, end).replace(/\\(["\\])/g, '$1')
-      i = value.indexOf(';', end + 1)
+      // Walks forward from the quote, so the scan stays linear.
+      i = end + 1
+      while (value[i] === ' ' || value[i] === '\t') i++
+      if (i < value.length && value[i] !== ';') {
+        throw new IngeniumBadRequestError(
+          'Malformed multipart header: unexpected characters after quoted string',
+        )
+      }
     } else {
       const next = value.indexOf(';', i)
       out = value.slice(i, next === -1 ? undefined : next).trim()
@@ -115,12 +126,22 @@ interface PartHeaders {
 /**
  * Parse the headers of a single part from a header-block string (already
  * split off at the `\r\n\r\n` boundary). Header names are case-insensitive.
+ *
+ * `Content-Disposition` and `Content-Type` may each appear once. With two of
+ * them the last used to win, while busboy and most filters in front of an app
+ * take the first: the same part was a text field to the filter and a file (or a
+ * file of another type) to the app. Rejecting is the only reading both share.
+ * Other headers are not interpreted, so repeating them changes nothing.
  */
 function parsePartHeaders(block: string): PartHeaders {
   const lines = block.split('\r\n')
   let name: string | undefined
   let filename: string | undefined
   let contentType: string | undefined
+  // Flags rather than `!== undefined`: a disposition without a `name` and an
+  // empty `Content-Type:` are occurrences too.
+  let sawDisposition = false
+  let sawContentType = false
 
   for (const line of lines) {
     if (line.length === 0) continue
@@ -132,6 +153,10 @@ function parsePartHeaders(block: string): PartHeaders {
     const headerValue = line.slice(colon + 1).trim()
 
     if (headerName === 'content-disposition') {
+      if (sawDisposition) {
+        throw new IngeniumBadRequestError('Malformed multipart body: repeated Content-Disposition header')
+      }
+      sawDisposition = true
       // form-data; name="x"; filename="y"
       const semi = headerValue.indexOf(';')
       const disposition = (semi === -1 ? headerValue : headerValue.slice(0, semi)).trim().toLowerCase()
@@ -142,6 +167,10 @@ function parsePartHeaders(block: string): PartHeaders {
       name = params.get('name')
       filename = params.get('filename')
     } else if (headerName === 'content-type') {
+      if (sawContentType) {
+        throw new IngeniumBadRequestError('Malformed multipart body: repeated Content-Type header')
+      }
+      sawContentType = true
       contentType = headerValue
     }
     // Other headers (Content-Transfer-Encoding etc.) are ignored.

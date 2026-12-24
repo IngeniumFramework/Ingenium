@@ -7,7 +7,7 @@ import { ignoreError, parseContentLength, resolveMaxRequestBytes } from '../body
 import { describeError, warnSafely } from '../util/warn.ts'
 import { discardResponseStream, isBodyless, isEventStream, pumpBody } from './stream-pump.ts'
 import { applyRequestTarget, UNKNOWN_PEER } from './request-target.ts'
-import { guardHttp1Response } from './stall.ts'
+import { createHttp1Writer, endHttp1Response, guardHttp1Response } from './stall.ts'
 import type { TransportHooks } from './types.ts'
 
 /**
@@ -91,9 +91,7 @@ async function handleRequest(
     ctx.body._attach(req, req.headers['content-type'], contentLength, maxBytes)
 
     await hooks.dispatch(ctx)
-    // From here on only the client can hold things up.
-    guardHttp1Response(res, stallTimeoutMs)
-    writeNodeResponse(ctx, req, res)
+    writeNodeResponse(ctx, req, res, stallTimeoutMs)
   } finally {
     hooks.release(ctx)
   }
@@ -104,8 +102,17 @@ async function handleRequest(
  *
  * Reads everything it needs from `ctx` before returning, because the caller
  * releases the context straight away while a stream body is still in flight.
+ *
+ * From here on only the client can hold things up, so this is also where a
+ * client that stops reading is watched for: see `stall.ts`. `stallTimeoutMs`
+ * of `0` (the default, for callers that predate it) means no watch.
  */
-export function writeNodeResponse(ctx: IngeniumContext, req: IncomingMessage, res: ServerResponse): void {
+export function writeNodeResponse(
+  ctx: IngeniumContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  stallTimeoutMs = 0,
+): void {
   const body: ResponseBody = ctx._body
   if (res.destroyed || res.writableEnded) {
     if (body.kind === 'stream') discardResponseStream(body.data)
@@ -134,11 +141,12 @@ export function writeNodeResponse(ctx: IngeniumContext, req: IncomingMessage, re
     if (body.kind === 'stream') discardResponseStream(body.data)
     res.writeHead(status, headers)
     res.end()
+    guardHttp1Response(res, req.socket, stallTimeoutMs)
     return
   }
 
   if (body.kind === 'stream') {
-    streamNodeResponse(body.data, status, headers, req, res)
+    streamNodeResponse(body.data, status, headers, req, res, stallTimeoutMs)
     return
   }
 
@@ -159,10 +167,12 @@ export function writeNodeResponse(ctx: IngeniumContext, req: IncomingMessage, re
   if (refusing) {
     if (body.kind !== 'none') res.write(body.data)
     endAfterDraining(req, res)
+    guardHttp1Response(res, req.socket, stallTimeoutMs)
   } else if (body.kind === 'none') {
     res.end()
+    guardHttp1Response(res, req.socket, stallTimeoutMs)
   } else {
-    res.end(body.data)
+    endHttp1Response(res, req.socket, body.data, stallTimeoutMs)
   }
 }
 
@@ -184,11 +194,12 @@ function streamNodeResponse(
   headers: Record<string, string | string[]>,
   req: IncomingMessage,
   res: ServerResponse,
+  stallTimeoutMs: number,
 ): void {
   const eager = isEventStream(headers['content-type'])
   const stop = pumpBody(source, {
     writable: res,
-    write: (chunk) => res.write(chunk),
+    write: createHttp1Writer(res, req.socket, stallTimeoutMs),
     eager,
     expectedBytes: parseContentLength(headers['content-length']),
     sendHeaders: () => {

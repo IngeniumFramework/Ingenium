@@ -13,6 +13,7 @@ import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node
 import type { ListeningServer, Transport, TransportHooks } from './types.ts'
 import {
   populateFromH2,
+  reapOnceClosed,
   rejectH2IfContentLengthTooBig,
   rememberPeer,
   sendH2InternalError,
@@ -20,7 +21,7 @@ import {
 } from './http2-helpers.ts'
 import { bindServer, releaseKeepAlive } from './bind.ts'
 import { createNodeListeners } from './node-http.ts'
-import { resolveDuration, resolveStallTimeout } from './stall.ts'
+import { isTakingData, resolveDuration, resolveStallTimeout } from './stall.ts'
 import { ignoreError, resolveMaxRequestBytes } from '../body/limit.ts'
 import { describeError, warnSafely } from '../util/warn.ts'
 
@@ -31,6 +32,15 @@ import { describeError, warnSafely } from '../util/warn.ts'
  * does not. Out of the box it allows 2^32-1 concurrent streams per connection
  * and never times out an idle session or an unfinished request, so one client
  * could start unlimited handlers or hold connections open for free.
+ *
+ * One limit has no option. A connection is refused further requests
+ * (`RST_STREAM` with `ENHANCE_YOUR_CALM`) while too much response data is
+ * waiting on it: more than 10 MiB that the client is not taking (no 64 KB of
+ * the response in question received within the last 5 s), or more than 64 MiB
+ * in total. Bodies passed to `ctx.send`/`json`/`text` wait in full, so a client
+ * that downloads several large ones at once can reach the second number and
+ * a slow one the first. Bodies passed to `ctx.stream` wait a chunk at a time and
+ * do not: stream what is large.
  */
 export interface Http2LimitOptions {
   /**
@@ -181,12 +191,29 @@ export class Http2cAdapter implements Transport {
 }
 
 /**
- * Response data one connection may have waiting before new requests on it are
- * refused. The value of Node's own `maxSessionMemory`, which does not see data
- * that `createStreamWriter` has not handed over yet. Without it, 100 requests for
- * a large response on a connection that reads nothing pin 100 copies of it.
+ * Response data one connection may have waiting, on streams whose client is not
+ * taking it, before new requests on it are refused. The value of Node's own
+ * `maxSessionMemory`, which does not see data that `createStreamWriter` has not
+ * handed over yet. Without it, 100 requests for a large response on a connection
+ * that reads nothing pin 100 copies of it.
  */
-const MAX_QUEUED_PER_SESSION = 10 * 1024 * 1024
+const MAX_STUCK_PER_SESSION = 10 * 1024 * 1024
+
+/**
+ * The same including streams that are moving. Counting those against the limit
+ * above refused every other request of a client that was busy downloading one
+ * 16 MiB response. Not counting them at all would undo the limit: taking one
+ * slice of each response is enough to look busy for a while, and 100 streams
+ * could again hold 100 large bodies. So they get a ceiling of their own.
+ */
+const MAX_QUEUED_PER_SESSION = 64 * 1024 * 1024
+
+/**
+ * A stream is moving if its client took a slice (64 KB) this recently. Long
+ * enough for a phone on a bad network, far too short to be worth keeping up
+ * across 100 streams without really downloading them.
+ */
+const MOVING_WINDOW_MS = 5_000
 
 // ───── shared internals ─────────────────────────────────────────────────────
 
@@ -205,10 +232,21 @@ function serveHttp2(
   // overload sets, which TypeScript cannot call through their union.
   const onStream = (stream: ServerHttp2Stream, headers: Http2IncomingHeaders): void => {
     let queued = 0
+    let stuck = 0
+    let now = 0
     const session = stream.session
-    // At most `maxConcurrentStreams` entries.
-    if (session) for (const other of sessions.get(session) ?? []) queued += other.writableLength
-    if (queued > MAX_QUEUED_PER_SESSION) {
+    // At most `maxConcurrentStreams` entries, and nothing but the field read for
+    // the ones that have nothing waiting, which is nearly all of them.
+    if (session) {
+      for (const other of sessions.get(session) ?? []) {
+        const waiting = other.writableLength
+        if (waiting === 0) continue
+        queued += waiting
+        if (now === 0) now = Date.now()
+        if (!isTakingData(other, now, MOVING_WINDOW_MS)) stuck += waiting
+      }
+    }
+    if (stuck > MAX_STUCK_PER_SESSION || queued > MAX_QUEUED_PER_SESSION) {
       stream.on('error', ignoreError)
       stream.close(h2.NGHTTP2_ENHANCE_YOUR_CALM)
       return
@@ -304,6 +342,9 @@ async function handleStream(
     writeH2Response(ctx, stream, responseStallTimeoutMs)
   } finally {
     hooks.release(ctx)
+    // Only a request that announced a body can end up in that state, so the
+    // others (every GET) do not pay for the listener (measured: 50 ns).
+    if (!stream.endAfterHeaders) reapOnceClosed(stream)
   }
 }
 

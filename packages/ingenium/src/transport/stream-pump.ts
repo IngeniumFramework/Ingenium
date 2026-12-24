@@ -1,6 +1,7 @@
 import type { Readable, Writable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import { ignoreError } from '../body/limit.ts'
+import { SLICE_BYTES } from './stall.ts'
 
 /** What a transport has to provide for {@link pumpBody}. */
 export interface PumpTarget {
@@ -40,6 +41,11 @@ class BodyLengthMismatchError extends Error {}
  * mismatch desynchronizes the client: with too few bytes the next response is
  * read as the rest of this body, with too many the excess is read as a response.
  *
+ * A chunk larger than one slice (`Readable.from([buffer])` yields the whole
+ * buffer at once) is handed over slice by slice, each when the one before has
+ * drained. The transports tell a slow client from one that has stopped reading
+ * by completed writes, and a single write of 20 MB completes only at the end.
+ *
  * @returns a function that stops the transfer, for transports that learn about
  * a disconnect some other way.
  */
@@ -48,6 +54,10 @@ export function pumpBody(source: Readable, target: PumpTarget): () => void {
   let headersSent = false
   let settled = false
   let written = 0
+  /** What is left of a chunk that is being sent in slices. The source is paused meanwhile. */
+  let rest: Uint8Array | undefined
+  /** The source ended while `rest` was still being sent: a paused stream still reports its end. */
+  let endPending = false
 
   const cleanup = (): void => {
     settled = true
@@ -96,11 +106,34 @@ export function pumpBody(source: Readable, target: PumpTarget): () => void {
       }
     }
     if (!headersSent && !start()) return
-    if (!target.write(chunk)) source.pause()
+    if (chunk.length > SLICE_BYTES) {
+      rest = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+      source.pause()
+      sendRest()
+    } else if (!target.write(chunk)) source.pause()
+  }
+
+  const sendRest = (): void => {
+    let more = true
+    while (rest !== undefined && more) {
+      const slice = rest.subarray(0, SLICE_BYTES)
+      rest = rest.length > SLICE_BYTES ? rest.subarray(SLICE_BYTES) : undefined
+      more = target.write(slice)
+    }
+    // Otherwise 'drain' continues, with the next slice or with the source.
+    if (rest === undefined) {
+      if (endPending) finish()
+      else if (more) source.resume()
+    }
   }
 
   const onEnd = (): void => {
     if (settled) return
+    if (rest === undefined) finish()
+    else endPending = true
+  }
+
+  const finish = (): void => {
     if (!headersSent && !start()) return
     if (expectedBytes !== undefined && written < expectedBytes) {
       fail(
@@ -115,10 +148,13 @@ export function pumpBody(source: Readable, target: PumpTarget): () => void {
   }
 
   const onError = (err: Error): void => fail(err)
-  const onSourceClose = (): void =>
-    fail(source.errored ?? new Error('response stream closed before it ended'))
+  const onSourceClose = (): void => {
+    // After 'end' this is the source tidying up, not the body being cut short.
+    if (!endPending) fail(source.errored ?? new Error('response stream closed before it ended'))
+  }
   const onDrain = (): void => {
-    source.resume()
+    if (rest !== undefined) sendRest()
+    else source.resume()
   }
   const onWritableClose = (): void => {
     if (settled) return
