@@ -46,6 +46,8 @@ Event streams are exempt while they are open.
 Connections without a request, such as a browser preconnect, are closed. With
 `gracefulTimeoutMs` the remaining connections are closed after that time.
 
+Known limit: on Linux, Bun 1.5 keeps a connection that never sent a request open after `close()` has resolved, until its client leaves, the idle timeout ends it or the process exits. `close()` itself does not wait for it.
+
 ## How it works
 
 `BunAdapter` implements the framework's `Transport` interface. The app drives it

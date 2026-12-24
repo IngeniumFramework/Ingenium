@@ -173,9 +173,10 @@ async function closeServer(server: BunServer, opts?: CloseOptions): Promise<void
     await Promise.race([drained, idle, deadline])
   } finally {
     // Bun on Linux resolves `stop(false)` while a connection that never sent a
-    // request is still open (on macOS it keeps waiting, see above), and that
-    // socket then outlived close(). Nothing is in flight by now, so forcing
-    // costs no request anything.
+    // request is still open (on macOS it keeps waiting, see above). Nothing is
+    // in flight by now, so forcing costs no request anything. Known limit: on
+    // Linux, Bun 1.5 leaves such a connection open even then, until its client
+    // leaves, the idle timeout ends it or the process exits.
     if (typeof server.pendingRequests !== 'number' || server.pendingRequests === 0) force()
     clearInterval(sweep)
     clearTimeout(timer)
