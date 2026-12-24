@@ -31,7 +31,14 @@ return {current, ttl}`
 export interface RedisRateLimitStoreOptions {
   /** Connected Redis client. Caller owns lifecycle. */
   client: RedisClientLike
-  /** Key prefix for every entry. Default `'ingenium:rl:'`. */
+  /**
+   * Key prefix for every entry. Default `'ingenium:rl:'`.
+   *
+   * Not needed to keep limiters apart: `rateLimit()` puts the limiter's `name`
+   * (by default its window and limit) in front of every key it hands to a
+   * store, so several limiters can share one Redis under the same prefix. Set
+   * it to keep apps or environments apart that share a Redis.
+   */
   prefix?: string
 }
 

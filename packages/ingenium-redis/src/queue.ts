@@ -31,8 +31,35 @@ import { parseUntrusted } from './json.ts'
  *
  * Scripts that settle a job take the attempt number the caller was given. If
  * the stored count has moved on, the job was redelivered to somebody else, and
- * a late `retry`/`fail` from the previous owner must not touch it.
+ * a late `retry`/`fail` from the previous owner must not touch it. A caller
+ * without an attempt number never took the delivery; see {@link ownershipCheck}.
  */
+
+/**
+ * Opening lines of `retry` and `fail`: return 0 unless the caller may settle
+ * the job. `id`, `attempt` and `now` are the ARGV positions of the job id, the
+ * attempt the caller holds ('' = it never took this delivery) and its clock.
+ *
+ * WHY the empty attempt gets a check of its own: it used to mean "skip the
+ * check", for scripts that move stuck jobs by hand. But a worker that has
+ * forgotten its attempt looks the same, and it would dead-letter the delivery
+ * of whoever holds the job now. So without an attempt the job is only yours if
+ * nobody else has a claim: no lease on it, or one that has run out. That still
+ * lets a script move a crashed worker's job, and every job on a queue that runs
+ * without leases.
+ */
+function ownershipCheck(id: number, attempt: number, now: number): string {
+  return `if ARGV[${attempt}] ~= '' then
+  if redis.call('HGET', KEYS[2], ARGV[${id}] .. ':a') ~= ARGV[${attempt}] then
+    return 0
+  end
+else
+  local lease = redis.call('ZSCORE', KEYS[6], ARGV[${id}])
+  if lease and tonumber(lease) > tonumber(ARGV[${now}]) then
+    return 0
+  end
+end`
+}
 
 /**
  * Append a job to the tail. `now` (ARGV[1]) is the score so a freshly enqueued
@@ -60,8 +87,12 @@ return id`
  * Ids without a payload are leftovers of a settled job; skip them, or the
  * caller would take the empty reply for an empty queue. Returns
  * `{id, payloadJson, attempt}`, or nil when nothing is ready.
+ *
+ * A job without an attempt count (one written into the hash by hand) gets one
+ * here. The count is what proves ownership later, so a delivery without it
+ * could not be settled by the worker that received it.
  */
-const NEXT_SCRIPT = `-- INGENIUM_QUEUE_NEXT v2
+const NEXT_SCRIPT = `-- INGENIUM_QUEUE_NEXT v3
 local expired = redis.call('ZRANGEBYSCORE', KEYS[6], '-inf', ARGV[1], 'LIMIT', 0, 100)
 for _, id in ipairs(expired) do
   redis.call('ZREM', KEYS[6], id)
@@ -88,7 +119,12 @@ while true do
     if ARGV[2] ~= '' then
       redis.call('ZADD', KEYS[6], ARGV[2], id)
     end
-    return {id, payload, redis.call('HGET', KEYS[2], id .. ':a')}
+    local attempt = redis.call('HGET', KEYS[2], id .. ':a')
+    if not attempt then
+      attempt = '1'
+      redis.call('HSET', KEYS[2], id .. ':a', attempt)
+    end
+    return {id, payload, attempt}
   end
   redis.call('HDEL', KEYS[2], id .. ':a')
 end`
@@ -123,13 +159,11 @@ return 1`
 /**
  * Re-enqueue an in-flight job after a delay, incrementing its attempt counter
  * (the MUST-increment contract from QueueStore). ARGV: id, ready-time ms, held
- * attempt ('' = unknown, skip the ownership check). If the id is not in-flight
+ * attempt ('' = the caller never took the job), now. If the id is not in-flight
  * we do nothing: a job already acked/failed can't be retried.
  */
-const RETRY_SCRIPT = `-- INGENIUM_QUEUE_RETRY v2
-if ARGV[3] ~= '' and redis.call('HGET', KEYS[2], ARGV[1] .. ':a') ~= ARGV[3] then
-  return 0
-end
+const RETRY_SCRIPT = `-- INGENIUM_QUEUE_RETRY v3
+${ownershipCheck(1, 3, 4)}
 if redis.call('SREM', KEYS[3], ARGV[1]) == 0 then
   return 0
 end
@@ -143,17 +177,16 @@ return 1`
 
 /**
  * Move an in-flight job to the dead-letter list. ARGV: id, held attempt ('' =
- * unknown), max list length ('' = unlimited), '1' if the payload isn't JSON.
+ * the caller never took the job), max list length ('' = unlimited), '1' if the
+ * payload isn't JSON, now.
  *
  * We RPUSH a self-contained envelope `{"id":..,"d":<payload>,"a":<attempt>}`,
  * built by concatenating the raw payload JSON (no re-encode), then drop every
  * other trace of the job. A payload that isn't JSON would corrupt the envelope,
  * so it goes in as a string under "raw". No-op if the id is not in-flight.
  */
-const FAIL_SCRIPT = `-- INGENIUM_QUEUE_FAIL v2
-if ARGV[2] ~= '' and redis.call('HGET', KEYS[2], ARGV[1] .. ':a') ~= ARGV[2] then
-  return 0
-end
+const FAIL_SCRIPT = `-- INGENIUM_QUEUE_FAIL v3
+${ownershipCheck(1, 2, 5)}
 if redis.call('SREM', KEYS[3], ARGV[1]) == 0 then
   return 0
 end
@@ -188,10 +221,10 @@ const DEFAULT_VISIBILITY_TIMEOUT_MS = 5 * 60 * 1000
 const UNACKED_RETRY_MS = 1_000
 
 /**
- * How many attempt numbers of given-up jobs to remember. Only the last few
+ * How many attempt numbers of settled jobs to remember. Only the last few
  * matter: a caller that is still trying to settle a job does so within seconds.
  */
-const MAX_LAPSING = 1_000
+const MAX_SETTLED = 1_000
 
 export interface RedisQueueStoreOptions {
   /** Connected Redis client. Caller owns lifecycle. */
@@ -216,7 +249,8 @@ export interface RedisQueueStoreOptions {
    * was unreachable when the worker reported a failure.
    *
    * Must exceed the longest stretch your process blocks its event loop, or a
-   * live job is handed out twice. `0` disables leases: a crashed worker's jobs,
+   * live job is handed to a second replica and costs an attempt. `0` disables
+   * leases: a crashed worker's jobs,
    * and those whose failure could not be reported, then stay in-flight until
    * you move them yourself.
    */
@@ -277,11 +311,13 @@ export class RedisQueueStore<TData> implements QueueStore<TData> {
    */
   private readonly held: Map<string, string> = new Map()
   /**
-   * Jobs whose `retry`/`fail` was rejected: id → attempt. Their lease is left
-   * to run out. The attempt is kept for the ownership check, because the caller
-   * may try again after another worker has taken over. Capped, oldest out.
+   * Jobs this instance called `retry`/`fail` for: id → the attempt it held.
+   * Kept whether or not Redis answered or agreed, until the job is delivered
+   * here again. A repeated call must present the same attempt: if another
+   * worker has taken the job over by then, that is what tells the script to
+   * leave it alone. Capped, oldest out.
    */
-  private readonly lapsing: Map<string, string> = new Map()
+  private readonly settled: Map<string, string> = new Map()
   /**
    * Finished jobs whose `ack` was rejected. Can't outgrow the number of jobs in
    * progress, since `next()` delivers nothing until this is empty.
@@ -338,6 +374,16 @@ export class RedisQueueStore<TData> implements QueueStore<TData> {
 
       const id = String(result[0])
       const attempt = result[2] == null ? '' : String(result[2])
+      if (this.held.has(id)) {
+        // Our own job, still running: its lease ran out (a blocked event loop,
+        // heartbeats lost in an outage) and the script handed it out again, to
+        // us. Starting a second run would be wrong twice over. The job would
+        // run concurrently with itself, and `retry`/`fail` carry no attempt, so
+        // the first run to fail would settle on behalf of both and send the
+        // job out a third time. Take over the new claim for the run we have.
+        this.held.set(id, attempt)
+        continue
+      }
       let data: TData
       try {
         data = parseUntrusted(String(result[1])) as TData
@@ -345,7 +391,7 @@ export class RedisQueueStore<TData> implements QueueStore<TData> {
         // Nobody can process it, and leaving it in-flight would hide it.
         // Dead-letter it and look at the next job: returning null would tell
         // the queue there is no work.
-        await this.run(FAIL_SCRIPT, id, attempt, this.maxFailed, '1')
+        await this.run(FAIL_SCRIPT, id, attempt, this.maxFailed, '1', String(now))
         warnUnreadable(id, err)
         continue
       }
@@ -371,12 +417,15 @@ export class RedisQueueStore<TData> implements QueueStore<TData> {
 
   async retry(id: string, delayMs: number): Promise<void> {
     // `|| 0`: Redis rejects a NaN score, which would leave the job in-flight.
-    const readyAt = this.now() + Math.max(0, delayMs || 0)
-    await this.settle(id, (attempt) => this.run(RETRY_SCRIPT, id, String(Math.ceil(readyAt)), attempt))
+    const now = this.now()
+    const readyAt = now + Math.max(0, delayMs || 0)
+    await this.settle(id, (attempt) =>
+      this.run(RETRY_SCRIPT, id, String(Math.ceil(readyAt)), attempt, String(now)))
   }
 
   async fail(id: string): Promise<void> {
-    await this.settle(id, (attempt) => this.run(FAIL_SCRIPT, id, attempt, this.maxFailed, ''))
+    await this.settle(id, (attempt) =>
+      this.run(FAIL_SCRIPT, id, attempt, this.maxFailed, '', String(this.now())))
   }
 
   async size(): Promise<number> {
@@ -401,18 +450,19 @@ export class RedisQueueStore<TData> implements QueueStore<TData> {
    * it never delivered the job, e.g. in a maintenance script).
    */
   private async settle(id: string, op: (attempt: string) => Promise<unknown>): Promise<void> {
-    const attempt = this.held.get(id) ?? this.lapsing.get(id) ?? ''
+    const attempt = this.held.get(id) ?? this.settled.get(id) ?? ''
     this.release(id)
     // Before the call, not after a rejection: a repeated call must find the
-    // attempt even if this one never answers.
+    // attempt even if this one never answers. And not forgotten after it
+    // either. The script answers 0 both to a caller that lost the job and for a
+    // job that is gone, and a caller that forgot its attempt after the first
+    // would pass as one that never had the job on the next call.
     if (attempt !== '') {
-      this.lapsing.delete(id)
-      this.lapsing.set(id, attempt)
-      if (this.lapsing.size > MAX_LAPSING) this.lapsing.delete(this.lapsing.keys().next().value!)
+      this.settled.delete(id)
+      this.settled.set(id, attempt)
+      if (this.settled.size > MAX_SETTLED) this.settled.delete(this.settled.keys().next().value!)
     }
     await op(attempt)
-    // Unless the job was delivered to us again meanwhile, we're done with it.
-    if (this.lapsing.get(id) === attempt) this.lapsing.delete(id)
   }
 
   /** Repeat every unconfirmed ack. Harmless for one that did get through. */
@@ -438,7 +488,7 @@ export class RedisQueueStore<TData> implements QueueStore<TData> {
   /** Remember a delivery and keep its lease alive while the worker runs. */
   private hold(id: string, attempt: string): void {
     this.held.set(id, attempt)
-    this.lapsing.delete(id)
+    this.settled.delete(id)
     if (this.visibilityTimeoutMs === 0 || this.heartbeat !== null) return
     const every = Math.min(2_147_483_647, Math.max(1, Math.floor(this.visibilityTimeoutMs / 3)))
     this.heartbeat = setInterval(() => {

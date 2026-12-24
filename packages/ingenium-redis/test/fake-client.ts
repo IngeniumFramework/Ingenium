@@ -230,7 +230,13 @@ export class FakeRedisClient implements RedisClientLike {
       keys as [string, string, string, string, string, string]
     const redis = (cmd: string, ...args: (string | number)[]): unknown =>
       this.call(cmd, ...args.map(String))
-    const [a1 = '', a2 = '', a3 = '', a4 = ''] = argv
+    const [a1 = '', a2 = '', a3 = '', a4 = '', a5 = ''] = argv
+    /** Port of `ownershipCheck` in src/queue.ts: may this caller settle job `id`? */
+    const mayNotSettle = (id: string, attempt: string, now: string): boolean => {
+      if (attempt !== '') return redis('HGET', jobs, `${id}:a`) !== attempt
+      const lease = redis('ZSCORE', leases, id) as string | null
+      return lease !== null && Number(lease) > Number(now)
+    }
 
     switch (marker) {
       case 'INGENIUM_RATELIMIT_HIT': {
@@ -246,6 +252,31 @@ export class FakeRedisClient implements RedisClientLike {
 
       case 'INGENIUM_SESSION_REPLACE':
         return redis('SET', keys[0]!, a1, 'XX', 'EX', a2) === null ? 0 : 1
+
+      case 'INGENIUM_SESSION_RENAME':
+        if (redis('DEL', keys[0]!) === 0) return 0
+        redis('SET', keys[1]!, a1, 'EX', a2)
+        redis('SET', keys[2]!, a3, 'EX', a4)
+        return 1
+
+      case 'INGENIUM_SESSION_DESTROY': {
+        redis('DEL', keys[0]!)
+        const to = redis('GET', keys[1]!)
+        if (to !== null) redis('DEL', keys[1]!)
+        return to
+      }
+
+      case 'INGENIUM_SESSION_TRAIL_ADD': {
+        const trail = redis('GET', keys[0]!) as string | null
+        redis('SET', keys[0]!, trail === null ? a1 : `${trail},${a1}`, 'EX', a2)
+        return 1
+      }
+
+      case 'INGENIUM_SESSION_TRAIL_TAKE': {
+        const to = redis('GET', keys[0]!)
+        if (to !== null) redis('DEL', keys[0]!)
+        return to
+      }
 
       case 'INGENIUM_QUEUE_ENQUEUE': {
         const id = String(redis('INCR', seq))
@@ -275,7 +306,12 @@ export class FakeRedisClient implements RedisClientLike {
           if (payload !== null) {
             redis('SADD', inflight, id)
             if (a2 !== '') redis('ZADD', leases, a2, id)
-            return [id, payload, redis('HGET', jobs, `${id}:a`)]
+            let attempt = redis('HGET', jobs, `${id}:a`) as string | null
+            if (attempt === null) {
+              attempt = '1'
+              redis('HSET', jobs, `${id}:a`, attempt)
+            }
+            return [id, payload, attempt]
           }
           redis('HDEL', jobs, `${id}:a`)
         }
@@ -301,7 +337,7 @@ export class FakeRedisClient implements RedisClientLike {
         return 1
 
       case 'INGENIUM_QUEUE_RETRY':
-        if (a3 !== '' && redis('HGET', jobs, `${a1}:a`) !== a3) return 0
+        if (mayNotSettle(a1, a3, a4)) return 0
         if (redis('SREM', inflight, a1) === 0) return 0
         redis('ZREM', leases, a1)
         if (redis('HEXISTS', jobs, a1) === 0) return 0
@@ -310,7 +346,7 @@ export class FakeRedisClient implements RedisClientLike {
         return 1
 
       case 'INGENIUM_QUEUE_FAIL': {
-        if (a2 !== '' && redis('HGET', jobs, `${a1}:a`) !== a2) return 0
+        if (mayNotSettle(a1, a2, a5)) return 0
         if (redis('SREM', inflight, a1) === 0) return 0
         redis('ZREM', leases, a1)
         const payload = redis('HGET', jobs, a1) as string | null

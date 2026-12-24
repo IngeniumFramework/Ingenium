@@ -18,7 +18,7 @@
  *   RedisQueueStore,
  * } from 'ingenium-redis'
  *
- * const client = createClient({ url: process.env.REDIS_URL })
+ * const client = createClient({ url: process.env.REDIS_URL! })
  * await client.connect()
  *
  * const app = ingenium()
