@@ -14,6 +14,17 @@
 | **v0.1.0** | Stable API for verb registration, `ctx` and middleware. | planned |
 | **v1.0.0** | API frozen. SemVer stability commitment. Production deployments officially supported. | planned |
 
+## Shipped in 0.0.7
+
+A second hardening release. See the [changelog](../CHANGELOG.md) and [Upgrading to 0.0.7](./upgrading-to-0.0.7.md).
+
+- Prefix middleware that compares paths the way the router reads them.
+- `requestTimeoutMs` for hooks and error handling.
+- Named rate limiters that can share a store, and `limiter.reset(key)`.
+- CSRF tokens in the session only for visitors that need one.
+- WebSocket listeners that cannot end the process.
+- Type declarations for CommonJS projects.
+
 ## Shipped in 0.0.6
 
 A hardening release. The [changelog](../CHANGELOG.md) has the full list and [Upgrading to 0.0.6](./upgrading-to-0.0.6.md) the breaking changes.
@@ -78,6 +89,9 @@ during development, not marketing material.
 
 - **Inline OpenAPI accepts raw schemas only** — `app.get('/path', { response: Schema }, handler)` works for raw OpenAPI Schema objects, but Standard Schema / Zod validators passed inline still throw at registration (validator → JSON Schema conversion is deferred; see below). `app.describe(...)` accepts validators that can export JSON Schema, such as Zod 4.2+, and others through `toJsonSchema`.
 - **`ingenium.problemDetails()` does not cover unmatched routes.** Their 404 and 405 keep the default JSON shape.
+- **Middleware does not run for WebSockets.** This includes `app.ws()` routes and libraries connected with `app.upgradeWith()`.
+- **Bun: unread request bodies.** What a handler does not read, or what is over the limit, is received and thrown away until the idle timeout, without a size limit.
+- **`ws` on Node 20 and 22.** If the first load of the package fails for a reason other than a missing package, it cannot be repeated without a restart.
 
 ---
 

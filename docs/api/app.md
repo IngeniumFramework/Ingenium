@@ -47,7 +47,7 @@ interface IngeniumAppOptions {
 | `poolSize` | `1024` | Max number of pooled `IngeniumContext` instances kept on the free list. Excess contexts are released back to the GC. |
 | `transport` | `new NodeAdapter()` | Inject a custom transport: `BunAdapter`, `Http2Adapter`, `Http2cAdapter`, or your own implementation of `Transport`. |
 | `trustProxy` | `false` | Whose `X-Forwarded-*` headers count when computing `ctx.ip`, `ctx.protocol` and `ctx.hostname`. See [context.md](./context.md#network-info). |
-| `requestTimeoutMs` | none | Answer 503 when a handler takes longer. Set this in production. The handler itself keeps running, because JavaScript cannot cancel a promise; the framework ignores what it writes afterwards. Hooks and `onError` are not covered. |
+| `requestTimeoutMs` | none | Answer 503 when `onRequest` hooks, middleware, the handler and `onResponse` hooks together take longer. Set this in production. The code itself keeps running, because JavaScript cannot cancel a promise; the framework ignores what it writes afterwards. `onError` hooks and `app.onError` get one more period of the same length, then the default error response is sent. |
 | `maxRequestBytes` | `2_097_152` (2 MiB) | Ceiling for every request body, however it is read. The limits of `ctx.body.*` apply within it, so raise both for large uploads. `Infinity` turns it off. |
 | `queueDrainTimeoutMs` | `10_000` | How long `close()` waits for running [queue](#background-jobs) jobs. |
 | `cookieSecrets` | none | Secrets for signed cookies. The first signs, all verify, so you can rotate by putting the new one in front. |
@@ -242,8 +242,10 @@ Read-only handle to the lifecycle hooks registry.
 | `onCompose(fn)` | Before each composition: the first request or `listen()`, and again after a later registration. May be async. |
 | `onRoute(fn)` | Once per route during each composition. |
 | `onRequest(fn)` | Before decorators, routing and middleware. |
-| `onResponse(fn)` | After the handler, or after middleware that answered by itself. Not when something threw. |
+| `onResponse(fn)` | After the handler, or after middleware that answered by itself. Not when something threw or timed out. |
 | `onError(fn)` | When something threw. Observation only: the error boundary still writes the response. |
+
+The response waits for `onRequest`, `onResponse` and `onError` hooks, and [`requestTimeoutMs`](#ingeniumappoptions) counts them. Do not `await` work that the client does not need, such as sending metrics.
 
 ### Composition and dispatch
 

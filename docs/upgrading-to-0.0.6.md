@@ -5,6 +5,9 @@ those fixes change behaviour that an app may rely on. This page lists every
 breaking change with the edit it needs. The full list of changes is in the
 [changelog](../CHANGELOG.md#006---2026-12-23).
 
+0.0.6 has security holes of its own. Install 0.0.7 or later instead, and read
+[Upgrading to 0.0.7](./upgrading-to-0.0.7.md) after this page.
+
 ## Before you start
 
 - **Upgrade all `ingenium*` packages in one step.** `ingenium-bun` 0.0.6 relies

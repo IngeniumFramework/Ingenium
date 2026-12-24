@@ -45,7 +45,9 @@ A rejected request also gets a fresh cookie, so the client can read it and try a
 
 Synchronizer pattern. The token is stored on `ctx.session.csrfToken`. Requires `sessionMiddleware` to run before the CSRF middleware. The signature step is skipped — the session id already authenticates the binding.
 
-If `ctx.session` isn't present when validation runs, you get a clear `Error("csrfMiddleware: storage='session' requires sessionMiddleware to run first")` rather than a silent failure.
+The token is created when a handler first reads `ctx.csrfToken()` or `ctx.state.csrfToken`, and that read saves the session. A request that never reads it stores nothing and sets no cookie, so anonymous traffic does not fill your session store. An unsafe request from a session without a token gets a 403, so the client has to load a page or route that reads the token first. Read it in a handler, or in middleware after `sessionMiddleware`. A token first read in `app.onError` is not saved.
+
+If `ctx.session` isn't present, you get a clear `Error("csrfMiddleware: storage='session' requires sessionMiddleware to run first")` rather than a silent failure.
 
 A token is valid for the session id it was issued under, so `ctx.session.regenerate()` voids it. This stops a token that was planted before login from working afterwards. `ctx.state.csrfToken` and `ctx.csrfToken()` give the new token as soon as `regenerate()` has resolved. A page rendered later has it already; a single-page app has to receive it:
 
@@ -63,7 +65,7 @@ app.post('/login', async (ctx) => {
 ```ts
 interface CsrfOptions {
   secret?: string | string[]              // required for 'cookie'; first signs, all verify
-  storage?: 'cookie' | 'session'          // default 'cookie'
+  storage?: 'cookie' | 'session'          // default 'cookie'; anything else throws
   cookie?: CsrfCookieOptions
   sessionBinding?: (ctx) => string | undefined | Promise<string | undefined>
   allowedOrigins?: readonly string[]      // default: Origin is not checked
@@ -85,14 +87,17 @@ interface CsrfCookieOptions {
 
 ### `sessionBinding`
 
-Without it, a token is only known to come from this server, so any token is valid for any user. Return something that identifies the session, and a token works for that session only:
+Without it, a token is only known to come from this server, so any token is valid for any user. Return something that identifies the user, and a token works for that user only:
 
 ```ts
+// after sessionMiddleware
 app.use(ingenium.csrf({
   secret: process.env.CSRF_SECRET!,
-  sessionBinding: (ctx) => ctx.state.userId as string | undefined,
+  sessionBinding: (ctx) => ctx.session.get<string>('userId'),
 }))
 ```
+
+The value must be the same when a form is rendered and when it is sent. Do not use `ctx.session.id`: a visitor whose session is not saved yet gets a new id on every request, so every form before login would fail. If a token is refused because the value changed, you get an `IngeniumCsrfBindingChangedWarning` in development.
 
 If the binding changes during a request, as on login or logout, the response carries a new token cookie. Without a binding you get an `IngeniumCsrfUnboundTokenWarning` in development. The option has no effect with `storage: 'session'`.
 

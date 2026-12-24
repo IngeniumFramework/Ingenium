@@ -153,7 +153,7 @@ app.get('/a', (ctx) => ({ ok: true }))           // → 200 application/json
 app.get('/b', (ctx) => 'hello')                  // → 200 text/plain
 app.get('/c', (ctx) => '<h1>hi</h1>')            // → 200 text/html
 app.get('/d', (ctx) => Buffer.from([1, 2, 3]))   // → 200 octet-stream
-app.get('/e', (ctx) => undefined)                // → 204 No Content
+app.get('/e', (ctx) => undefined)                // → 204 No Content, unless you set another status
 ```
 
 ---

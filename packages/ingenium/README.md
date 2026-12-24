@@ -196,7 +196,7 @@ await app.listen(3000)
 
 What differs in practice:
 
-1. **Handlers may return values.** `return obj` is `ctx.json(obj)`. A handler that returns nothing and writes nothing answers 204, where Express would hang.
+1. **Handlers may return values.** `return obj` is `ctx.json(obj)`. A handler that returns nothing, writes nothing and sets no status answers 204, where Express would hang.
 2. **Body parsing is lazy.** There is no `ctx.body` object to read fields from. Call `await ctx.body.json()` in the handler.
 3. **Middleware is `(ctx, next)`, and `next` returns a promise.** Always `await next()`. There is no `next(err)`: throw instead.
 4. **Per-request data goes on `ctx.state`,** or on a typed [decorator](#plugins).
@@ -285,14 +285,14 @@ flowchart TD
   handler -. "any step throws" .-> onError["onError hooks observe<br/>(full path)"]
   onError --> custom{{"app.onError handler<br/>gives a response?"}}
   custom -- "yes" --> write
-  custom -- "no handler, or it<br/>throws or writes nothing" --> boundary["Default boundary:<br/>{ error, code }"]
+  custom -- "no handler, or it throws,<br/>writes nothing or takes longer<br/>than requestTimeoutMs" --> boundary["Default boundary:<br/>{ error, code }"]
   boundary --> write
 ```
 
 Three details that the graph cannot show:
 
 - Middleware wraps what follows it, so code after `await next()` runs on the way back out. A middleware that does not call `next()` ends the chain there.
-- `onResponse` runs only when nothing threw. To observe every request, use a middleware with `try`/`finally`, or add an `onError` hook.
+- `onResponse` runs only when nothing threw or timed out. To observe every request, use a middleware with `try`/`finally`, or add an `onError` hook.
 - `onRequest` runs before decorators exist and before the route is known, so `ctx.params` and decorated properties are not available in it.
 
 ### Lazy compose and the dirty bit
@@ -328,14 +328,14 @@ stateDiagram-v2
 
 ### Request timeout guard
 
-JavaScript cannot cancel a running promise, so a handler that exceeds `requestTimeoutMs` keeps going after the client has its 503. Each dispatch therefore carries an epoch number in `AsyncLocalStorage`. When the timer wins, the context moves to a new epoch, late writes from the old one are dropped, and the context is never reused.
+JavaScript cannot cancel a running promise, so code that exceeds `requestTimeoutMs` keeps going after the client has its 503. Each dispatch therefore carries an epoch number in `AsyncLocalStorage`. When the timer wins, the context moves to a new epoch, late writes from the old one are dropped, and the context is never reused.
 
 ```mermaid
 sequenceDiagram
   participant C as Client
   participant A as App
   participant G as Timeout guard
-  participant H as Handler
+  participant H as Hooks, middleware, handler
   participant X as Context
 
   C->>A: request
@@ -343,7 +343,7 @@ sequenceDiagram
   G->>X: remember the epoch, wrap the response writers
   G->>H: run inside AsyncLocalStorage(epoch)
 
-  alt handler finishes first
+  alt they finish first
     H->>X: ctx.json(...)
     H-->>G: done
     G->>X: restore the writers
@@ -352,7 +352,8 @@ sequenceDiagram
   else timer fires first
     G->>X: advance the epoch, mark as timed out
     G-->>A: throw IngeniumTimeoutError
-    A-->>C: 503 REQUEST_TIMEOUT
+    A->>A: onError hooks and app.onError, at most requestTimeoutMs more
+    A-->>C: 503 REQUEST_TIMEOUT, or the response of app.onError
     A->>X: discard, never pooled again
     Note over H: still running
     H->>X: late ctx.json(...)
@@ -360,7 +361,7 @@ sequenceDiagram
   end
 ```
 
-The guard covers middleware and the handler. It does not cover `onRequest`, `onResponse` or `onError` code, and it does not stop side effects such as a database write that is already under way.
+The guard covers `onRequest` hooks, middleware, the handler and `onResponse` hooks. `onError` hooks and `app.onError` get one more period of `requestTimeoutMs`, also when the original failure was not a timeout; after that the client gets the default error response. The guard does not stop side effects such as a database write that is already under way.
 
 ### Graceful shutdown
 
@@ -625,14 +626,14 @@ A failure throws `IngeniumValidationError` (422) with a `fields` map. Nested pat
 
 | Returned value | Response |
 |---|---|
-| `undefined` or `null` | 204, no body |
+| `undefined` or `null` | 204, or the status you set, no body |
 | string starting with `<` | `text/html` |
 | any other string | `text/plain` |
 | `Buffer` or `Uint8Array` | `application/octet-stream` |
 | `Readable` | streamed |
 | anything else (object, array, number, boolean) | `application/json` |
 
-The status is 200 unless you set one with `ctx.status()`. If a writer such as `ctx.json()` or `ctx.redirect()` was already called, the return value is ignored.
+Otherwise the status is 200 unless you set one with `ctx.status()`. If a writer such as `ctx.json()` or `ctx.redirect()` was already called, the return value is ignored.
 
 A string built from user input that starts with `<` is sent as HTML. Use `ctx.text()` when the content is not yours.
 
@@ -845,7 +846,9 @@ const client = createClient({ url: process.env.REDIS_URL ?? 'redis://localhost:6
 await client.connect()
 
 const app = ingenium()
-app.use(ingenium.rateLimit({ windowMs: 60_000, max: 100, store: new RedisRateLimitStore({ client }) }))
+const store = new RedisRateLimitStore({ client })
+app.use(ingenium.rateLimit({ windowMs: 60_000, max: 100, store }))
+app.use('/login', ingenium.rateLimit({ name: 'login', windowMs: 900_000, max: 5, store })) // counts on its own
 app.use(sessionMiddleware({
   secret: process.env.SESSION_SECRET!,
   store: new RedisSessionStore({ client }),
@@ -880,7 +883,7 @@ app.use(ingenium.static('./public', {
 app.use(ingenium.static('./assets', { prefix: '/assets' }))
 ```
 
-Supports `HEAD`, weak ETags, `If-None-Match`, `If-Modified-Since` and single byte ranges. Paths that leave the root answer 403, as do symbolic links by default (`symlinks: 'allow'` changes that). A file that does not exist falls through to your routes. To serve under a URL prefix, use the `prefix` option: `ctx.path` is not rewritten by `app.use('/assets', ...)`.
+Supports `HEAD`, weak ETags, `If-None-Match`, `If-Modified-Since` and single byte ranges. Paths that leave the root answer 403. Symbolic links below the root count as missing files by default (`symlinks: 'allow'` changes that). A file that does not exist falls through to your routes. To serve under a URL prefix, use the `prefix` option: `ctx.path` is not rewritten by `app.use('/assets', ...)`.
 
 ### CORS
 
@@ -1201,7 +1204,7 @@ app.ws('/echo', (socket) => {
 await app.listen(3000)
 ```
 
-Browsers do not apply CORS to WebSockets, so the `origin` option is what stops other sites from connecting with your users' cookies. `true` means same origin; a list, a RegExp or a function also works. Messages are limited to 1 MiB unless you set `maxPayload`. `app.upgradeWith((httpServer) => ...)` hands over the HTTP server to another library such as socket.io. WebSockets need the Node transport.
+Browsers do not apply CORS to WebSockets, so the `origin` option is what stops other sites from connecting with your users' cookies. `true` means the same host; a list or a function also works. `app.use()` middleware does not run for WebSockets, so check in the handler who is connecting. Messages are limited to 1 MiB unless you set `maxPayload`. `app.upgradeWith((httpServer) => ...)` hands over the HTTP server to another library such as socket.io. WebSockets need the Node transport.
 
 ---
 

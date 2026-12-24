@@ -46,7 +46,7 @@ onRoute              (per route, during compose)
 onRequest            (sequential, in registration order)
 [decorators applied]
 [middleware + handler]
-onResponse           (only on success, also when middleware answered without a route)
+onResponse           (only on success and in time, also when middleware answered without a route)
 onError              (only on throw — observation only; boundary still writes)
 ```
 
@@ -56,6 +56,10 @@ mask the original error. To change the response, use
 [`app.onError`](./api/errors.md#customizing-with-apponerror).
 
 `onRequest` runs before the decorators are applied, so it cannot read them.
+
+The client waits for hooks. With `requestTimeoutMs` set, `onRequest` and `onResponse`
+hooks count towards it, and a request that exceeds it gets a 503. `onError` hooks and
+`app.onError` together get one more period of the same length.
 
 ## Async plugins
 

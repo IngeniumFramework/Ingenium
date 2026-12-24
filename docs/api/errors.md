@@ -106,7 +106,7 @@ Thrown for malformed input — invalid JSON, body already consumed, missing body
 
 | Class | Status and code | Thrown when |
 |---|---|---|
-| `IngeniumTimeoutError` | 503 `REQUEST_TIMEOUT` | A handler exceeds `requestTimeoutMs`. |
+| `IngeniumTimeoutError` | 503 `REQUEST_TIMEOUT` | Hooks, middleware and the handler together exceed `requestTimeoutMs`. |
 | `IngeniumCsrfError` | 403 `CSRF_FAILED` | The CSRF check fails. |
 | `IngeniumHaltError` | any `HALT` | `ctx.halt(status, body?)`. The boundary sends `body` as it is. |
 | `IngeniumHeaderInjectionError` | 500 `HEADER_INJECTION` | A response header contains a line break. |
@@ -136,7 +136,7 @@ Some errors are plain `IngeniumError`s that you can tell apart by `code`:
 
 For unknown errors (anything not extending `IngeniumError`), the boundary writes a 500 with code `INTERNAL_ERROR`. The message of the error is included in development only; with `NODE_ENV=production` it is `Internal Server Error`, because messages from drivers and libraries often contain hosts, paths or credentials. Log errors with `hooks.onError`.
 
-Before any of this is written, the response the failed handler had started is dropped: its status, its body, and the headers that described it, such as `Content-Type` and `ETag`, plus `Cache-Control` values that would let a cache keep the error. Cookies, CORS headers and `Vary` stay.
+Before any of this is written, the response the failed handler had started is dropped: its status, its body, and the headers that described it, such as `Content-Type` and `ETag`, and the lifetime in `Cache-Control`: a policy with `no-store` or `no-cache` stays, any other `private` policy becomes `private`, and the rest goes. Cookies, CORS headers and `Vary` stay.
 
 `IngeniumMethodNotAllowedError` additionally sets `Allow: <comma-joined methods>`.
 
@@ -157,6 +157,8 @@ app.onError((err, ctx) => {
 
 The handler runs before the default boundary. You can answer in two ways. Call a `ctx` writer, or return a value, which is sent like a handler's return value with the status of the error (500 if it has none). Returning nothing without touching the response leaves it to the default boundary. If you only set a status, the response is empty.
 
+With [`requestTimeoutMs`](./app.md#ingeniumappoptions), `hooks.onError` listeners and this handler together get one more period of it. After that the client gets the default error response, unless the handler has already written one, and an `IngeniumTimeoutWarning` is emitted. Do not wait for a log server here.
+
 Throwing (or re-throwing the original) hands the error back to the default boundary. If your custom handler throws a *new* error, that new error is what the default boundary sees.
 
 `hooks.onError` listeners are observation only — they fire BEFORE the boundary writes a response and cannot swallow or replace the error. For logging, use `hooks.onError`; for response control, use `app.onError`.
@@ -171,6 +173,17 @@ The framework emits `process.emitWarning` for common misuse patterns when `NODE_
 | `IngeniumTrustProxyWarning` | `ctx.ip` / `ctx.ips` / `ctx.protocol` / `ctx.hostname` was read with `trustProxy: false` while the request carries `X-Forwarded-For`. Hints to configure `trustProxy` if running behind a reverse proxy. | Yes — first occurrence only. |
 | `IngeniumResponseObjectWarning` | A handler returned a fetch-style global `Response` object. Ingenium handlers return plain values or call `ctx.json/...`. The Response is ignored and the request falls through to 204. | Yes — first occurrence only. |
 | `IngeniumLateWriteWarning` | A handler wrote to the response after `requestTimeoutMs` had ended its request (see ADR 0004). The write is dropped, `ctx.status()` and `ctx.set()` included. | Once per request. |
+
+| `IngeniumCsrfBindingChangedWarning` | A CSRF token was refused because [`sessionBinding`](./csrf.md#sessionbinding) returned another value than when the token was issued. | Once per `ingenium.csrf()`. |
+| `IngeniumCompatWarning` | (`ingenium-compat`) A wrapped Express middleware changed `req.method`, `req.url`, `req.query` or `req.headers`. Ingenium does not see such changes. | Once for each of the four. |
+
+These are emitted in production too:
+
+| Warning name | Condition | Once per process? |
+|---|---|---|
+| `IngeniumTimeoutWarning` | `onError` hooks and `app.onError` took longer than `requestTimeoutMs`. The request was answered without them. | No, once per request. |
+| `IngeniumRateLimitWarning` | Two `rateLimit()` instances use one store object and the same [name](./middleware.md#several-limiters), so they share counters. | Once per extra limiter. |
+| `IngeniumJwksUnpinnedWarning` | (`ingenium-auth`) A JWKS request went through a replaced global `fetch` or a proxy, so it is not tied to the address that was checked. | Yes |
 
 These warnings are non-fatal; the request continues. They surface as warnings (not errors) so existing test runners and process listeners can catch them with `process.on('warning', ...)`.
 

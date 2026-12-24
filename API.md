@@ -1,4 +1,4 @@
-# Ingenium Public API Contract (v0.0.6)
+# Ingenium Public API Contract (v0.0.7)
 
 This is the locked public API for downstream code (tests, compat shim, examples, benchmarks, docs). If you find a gap in this spec while implementing, **stop and ask**, do not invent an API.
 
@@ -39,7 +39,8 @@ import {
   static_, cors_, csrfMiddleware, rateLimit, idempotencyMiddleware, problemDetailsMiddleware,
   openapiHandler, sse, startKeepAlive,
   sessionMiddleware, compose, composeWithHandler,
-  type StaticOptions, type CorsOptions, type CsrfOptions, type RateLimitOptions,
+  type StaticOptions, type CorsOptions, type CsrfOptions,
+  type RateLimitOptions, type RateLimitMiddleware,
   type IdempotencyOptions, type ProblemDetailsOptions, type SessionOptions, type Session,
   type SseOptions, type SseStream, type SseEvent,
 } from 'ingenium'
@@ -105,7 +106,7 @@ const app = ingenium({
   poolSize?: number,               // default 1024
   transport?: Transport,           // default NodeAdapter
   trustProxy?: TrustProxy,         // default false
-  requestTimeoutMs?: number,       // default none; must be > 0
+  requestTimeoutMs?: number,       // default none; must be > 0; covers hooks, middleware and handler
   maxRequestBytes?: number,        // default 2 MiB; Infinity disables
   queueDrainTimeoutMs?: number,    // default 10_000
   cookieSecrets?: string | string[],  // first signs, all verify
@@ -154,7 +155,7 @@ Built-in middleware, no install required:
 ingenium.static(root, opts?)
 ingenium.cors(opts?)
 ingenium.csrf(opts?)
-ingenium.rateLimit(opts)
+ingenium.rateLimit(opts?)          // returns a RateLimitMiddleware with reset(key)
 ingenium.idempotency(opts?)
 ingenium.problemDetails(opts?)
 ingenium.openapiHandler(opts)      // a handler, not middleware
@@ -258,7 +259,7 @@ request ends while the handler is still running, and the handler can then write 
 a context that already serves another request.
 
 Handler return values are reflected to the wire:
-- `undefined` or `null`, with nothing written: 204 No Content
+- `undefined` or `null`, with nothing written: 204 No Content, or the status you set with `ctx.status()` if it is not 200
 - `ctx` itself, as in `(ctx) => ctx.status(201)`: no body; the status and headers you set are sent
 - `string` starting with `<`: text/html
 - other `string`: text/plain
@@ -282,6 +283,8 @@ The message of an error that does not extend `IngeniumError` is replaced by
   the error, or 500.
 - Throw to delegate to the default boundary. Returning nothing without writing
   does the same.
+- With `requestTimeoutMs`, `onError` hooks and the handler get one more period of it.
+  After that the default boundary answers.
 
 ## Composition lifecycle
 
@@ -297,8 +300,9 @@ The message of an error that does not extend `IngeniumError` is replaced by
 
 - `/users/:id`: required param
 - `/users/:id?`: optional param; also serves `/users`
-- `/users/:id(\\d+)`: constrained param
+- `/users/:id(\\d+)`: constrained param. The constraint ends the segment; text after it throws
 - `/files/*path`: wildcard tail
+- `:` and `*` count only at the start of a segment: `/v:version` is a literal path
 - Static segments win over `:param` over `*wild`. If a branch leads nowhere, the
   router goes back and tries the next one
   ([ADR 0007](docs/adr/0007-router-backtracking-and-optional-params.md)).

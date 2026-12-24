@@ -45,12 +45,14 @@ Prefix normalization: leading `/` is added if missing, trailing `/` is stripped,
 
 ## Path syntax
 
+`:` and `*` have a meaning only at the start of a segment. `/v:version` and `/things:batchGet` are literal paths without params.
+
 | Token | Meaning | `params` value |
 |---|---|---|
 | `/static` | Literal segment. | n/a |
 | `/:name` | Required named param. Matches one path segment (no `/`). | `params.name: string` |
 | `/:name?` | Optional named param. Matches zero or one segment. When it is missing, the key is absent from `params`. | `params.name?: string` |
-| `/:name(regex)` | Constrained param. Matches one segment **only if** it fully matches `regex` (anchored). Otherwise the router tries the next candidate. | `params.name: string` |
+| `/:name(regex)` | Constrained param. Matches one segment **only if** it fully matches `regex` (anchored). Otherwise the router tries the next candidate. Nothing may follow the closing parenthesis, see below. | `params.name: string` |
 | `/*name` | Greedy wildcard tail. Matches the rest of the path including `/`. | `params.name: string`; for a bare `*`, `params.wildcard` |
 
 Examples:
@@ -61,6 +63,8 @@ router.get('/users/:id?',          handler)   // /users  AND  /users/42
 router.get('/files/*path',         handler)   // /files/a/b/c.png  → params.path = 'a/b/c.png'
 router.get('/blog/:year/:slug',    handler)   // /blog/2025/hello
 ```
+
+A constraint is the last thing in its segment. `/files/:name([a-z]+).json` throws when the app is composed; make the text part of the pattern, as in `/files/:name([a-z]+\\.json)`. The value then includes the `.json`.
 
 Param values are URL-decoded, so `:name` can hold a `/` that the client sent as `%2F`. Add a constraint, or check the value, before you use it in a file path or another URL.
 
