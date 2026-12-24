@@ -17,15 +17,16 @@ Each server exposes the same routes:
 - `POST /users` — 201 with the new user, 400 if `id` or `name` aren't strings
 - `GET  /api/health` — 200 with `{ ok: true }` (mounted via a sub-router)
 
-Invalid JSON is a 400 in both. Unmatched routes are a 404 in both: Express answers with an HTML page, Ingenium with `{ error, code }`.
+Invalid JSON is a 400 in both, a body over the limit a 413 and an unmatched route a 404. The bodies of these framework-made errors differ: for the 400 and the 413 Express answers through the example's error handler with `{ error: 'bad request' }` and Ingenium with its own `{ error, code }`; for the 404 Express sends an HTML page and Ingenium `{ error, code }`.
 
 ## Diffs to look for
 
 1. **Imports**: `express` -> `ingenium`. `express.Router()` -> `ingenium.Router()`.
 2. **Handler signature**: `(req, res, next)` collapses into a single `ctx`. `req.params` -> `ctx.params`, `req.body` -> `await ctx.body.json()`, `res.json(x)` -> `ctx.json(x)` or just `return x`.
 3. **Body parsing**: `express.json()` is up-front and required; `ingenium.json()` is accepted for compatibility but body parsing is actually lazy (`ctx.body.json()` inside the handler).
-4. **Error handling**: Express's 4-arg middleware becomes `app.onError(handler)`. Framework errors (404, invalid JSON) reach it with their status attached; rethrow them to use the built-in responses.
-5. **Logger middleware**: Express needs a `res.on('finish')` hook to time the response. Ingenium just `await next()` and the timer naturally wraps the request.
+4. **Content-Type**: `express.json()` only parses a request sent as `application/json` and leaves `req.body` as `{}` for anything else. `ctx.body.json()` does not look at the header: it parses whatever arrives. So `POST /users` with `Content-Type: text/plain` and JSON in the body is a 400 in Express, and would be a 201 in Ingenium. `ingenium-version.ts` checks the header itself (`isJson`) to answer the same. Keep that check when you port a route that relies on it.
+5. **Error handling**: Express's 4-arg middleware becomes `app.onError(handler)`. Framework errors (404, invalid JSON) reach it with their status attached; rethrow them to use the built-in responses.
+6. **Logger middleware**: Express needs a `res.on('finish')` hook to time the response. Ingenium just `await next()` and the timer naturally wraps the request.
 
 ## The one intentional breaking change
 
