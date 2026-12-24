@@ -82,12 +82,12 @@ describe.skipIf(hasBun)('close() and unused connections (fake server)', () => {
     expect(stopCalls).toEqual([false, true])
   })
 
-  it('does not force anything when the server drains by itself', async () => {
+  it('closes what is left, once, when the server reports that it has drained', async () => {
     drained = Promise.resolve()
     const server = await listen()
     await server.close()
     await delay(200)
-    expect(stopCalls).toEqual([false])
+    expect(stopCalls).toEqual([false, true])
   })
 
   it('waits as before on a runtime that does not report requests in flight', async () => {

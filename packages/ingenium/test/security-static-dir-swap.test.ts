@@ -40,7 +40,10 @@ let canSymlink = false
 let canLinkFiles = false
 try {
   // realpath: on macOS the temp folder is itself reached through a symlink.
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ingenium-dir-swap-')))
+  // `.native`, as the middleware's own `realpath` is: on Windows the temp
+  // folder is spelled with a short name (`RUNNER~1`) that only it expands, and
+  // every path the hooks compare has to be in the same spelling.
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ingenium-dir-swap-')))
   root = path.join(base, 'public')
   fs.mkdirSync(path.join(root, 'x'), { recursive: true })
   fs.mkdirSync(path.join(base, 'outside'))

@@ -142,14 +142,20 @@ async function closeServer(server: BunServer, opts?: CloseOptions): Promise<void
   const drained = Promise.resolve(server.stop(false))
   let sweep: ReturnType<typeof setInterval> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
-  // Not awaited below: resolution of stop(true) is not needed once every
-  // connection has been told to close.
+  // Not awaited: resolution of stop(true) is not needed once every connection
+  // has been told to close. Once is enough, whichever of the three asks.
+  let forced = false
+  const force = (): void => {
+    if (forced) return
+    forced = true
+    void server.stop(true)
+  }
   const idle = new Promise<void>((resolve) => {
     // Without the count there is no telling an unused connection from a busy one.
     if (typeof server.pendingRequests !== 'number') return
     sweep = setInterval(() => {
       if (server.pendingRequests !== 0) return
-      void server.stop(true)
+      force()
       resolve()
     }, IDLE_SWEEP_MS)
     // The stopping server keeps the process alive as long as it has connections.
@@ -159,13 +165,18 @@ async function closeServer(server: BunServer, opts?: CloseOptions): Promise<void
   const deadline = new Promise<void>((resolve) => {
     if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) return
     timer = setTimeout(() => {
-      void server.stop(true)
+      force()
       resolve()
     }, Math.min(Math.max(0, timeoutMs), 2 ** 31 - 1))
   })
   try {
     await Promise.race([drained, idle, deadline])
   } finally {
+    // Bun on Linux resolves `stop(false)` while a connection that never sent a
+    // request is still open (on macOS it keeps waiting, see above), and that
+    // socket then outlived close(). Nothing is in flight by now, so forcing
+    // costs no request anything.
+    if (typeof server.pendingRequests !== 'number' || server.pendingRequests === 0) force()
     clearInterval(sweep)
     clearTimeout(timer)
   }

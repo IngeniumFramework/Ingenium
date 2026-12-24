@@ -161,10 +161,12 @@ describe('response mapping', () => {
 })
 
 describe('close()', () => {
-  it('lets requests finish, and does not force when they do', async () => {
+  it('lets requests finish, then closes the connections that are left', async () => {
     const { server } = await boot(() => {})
     await server.close({ gracefulTimeoutMs: 1_000 })
-    expect(stopCalls).toEqual([false])
+    // The forced stop comes after the graceful one has resolved: Bun on Linux
+    // resolves it while idle connections are still open.
+    expect(stopCalls).toEqual([false, true])
   })
 
   it('forces connections closed after gracefulTimeoutMs', async () => {
