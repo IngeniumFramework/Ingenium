@@ -287,7 +287,9 @@ const nativeFetch = globalThis.fetch
  *
  * WHY: connecting straight to the resolved address would bypass a mandatory
  * egress proxy and turn into an auth outage. In that setup the proxy does the
- * resolving, so there is no connection of ours to pin.
+ * resolving, so there is no connection of ours to pin. The price is that a
+ * wrapped `fetch` without a proxy (an APM agent, a test mock) loses the pinning
+ * too; see {@link warnUnpinned}.
  */
 function appOwnsTransport(): boolean {
   if (globalThis.fetch !== nativeFetch) return true
@@ -296,6 +298,36 @@ function appOwnsTransport(): boolean {
     const name = slots[Symbol.for(key)]?.constructor?.name
     return name !== undefined && name !== 'Agent' && name !== 'Dispatcher1Wrapper'
   })
+}
+
+let warnedUnpinned = false
+
+/**
+ * Say, once per process, that JWKS requests are not pinned in this setup.
+ *
+ * WHY a warning and no fix: with `fetch` the name is resolved a second time by
+ * whoever connects, and only a dispatcher of our own could prevent that. Using
+ * one would send the request past the app's proxy or mock, which is the very
+ * thing this path exists to respect. The address check above still runs, so a
+ * static internal address is refused; what is lost is the defence against a
+ * resolver that answers "public" to the check and "internal" to the connection.
+ */
+function warnUnpinned(): void {
+  if (warnedUnpinned) return
+  warnedUnpinned = true
+  try {
+    process.emitWarning(
+      'ingenium-auth: global `fetch` was replaced or a proxy dispatcher is installed, so JWKS ' +
+        'requests go through it and are not pinned to the address that passed the private-network ' +
+        'check. A resolver that changes its answer in between (DNS rebinding) can then point the ' +
+        'request at an internal address. This is expected behind an egress proxy that does its own ' +
+        'filtering, and with a test mock. If a tenant or a request can influence `jwksUrl`, load ' +
+        'the keys with a `secret` function instead.',
+      'IngeniumJwksUnpinnedWarning',
+    )
+  } catch {
+    /* worker runtimes can throw on emitWarning; a diagnostic must not fail the fetch */
+  }
 }
 
 /**
@@ -505,6 +537,8 @@ async function fetchText(url: string, allowLocal: boolean): Promise<string> {
   if (appOwnsTransport()) {
     // An unresolvable name is fine here: behind a proxy only the proxy may be
     // able to resolve external hosts.
+    // Plain http to localhost has no address check, so nothing is lost there.
+    if (!localAllowed) warnUnpinned()
     const res = await fetch(url, { redirect: 'error', signal })
     if (!res.ok) throw new Error('jwks_fetch_failed')
     return readBoundedText(res, MAX_JWKS_BODY_BYTES)
