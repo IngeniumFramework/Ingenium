@@ -4,7 +4,7 @@
  */
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
-import { IngeniumContext } from 'ingenium'
+import { IngeniumApp, IngeniumContext } from 'ingenium'
 import { expressCompat, type ExpressMiddleware } from '../src/index.ts'
 import { boot, send } from './harness.ts'
 
@@ -143,5 +143,40 @@ describe('req.query', () => {
     await sleep(20)
     // The server is still there.
     expect((await send(port, '/?a=1')).status).toBe(200)
+  })
+
+  it('a guard that was shown an empty query cannot let the handler run', async () => {
+    // The guard reads a query over the limit, sees none of it, finds nothing
+    // forbidden and calls next() in the same tick. The 400 used to arrive a
+    // tick later: over HTTP after the handler had run, through inject() not at
+    // all.
+    let ran = 0
+    let guardSaw = -1
+    const app = new IngeniumApp()
+    const configure = (target: IngeniumApp): void => {
+      target.use(
+        expressCompat((req, res, next) => {
+          guardSaw = Object.keys(req.query).length
+          if (req.query.admin) return void res.status(403).end()
+          next()
+        }),
+      )
+      target.get('/', () => ({ ran: ++ran }))
+      target.post('/', () => ({ ran: ++ran }))
+    }
+    configure(app)
+    const port = await boot(configure)
+    const over = `/?${manyKeys(1001)}&admin=1`
+
+    for (const method of ['GET', 'POST'] as const) {
+      const http = await send(port, over, { method })
+      expect([method, http.status, guardSaw, ran]).toEqual([method, 400, 0, 0])
+      const injected = await app.inject({ method, url: over })
+      expect([method, injected.status, ran]).toEqual([method, 400, 0])
+    }
+    // Under the limit the guard sees the parameter and refuses, as before.
+    expect((await send(port, `/?${manyKeys(10)}&admin=1`)).status).toBe(403)
+    expect((await app.inject({ method: 'GET', url: '/?a=1' })).status).toBe(200)
+    expect(ran).toBe(1)
   })
 })

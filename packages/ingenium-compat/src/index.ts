@@ -2,7 +2,7 @@ import { Writable, type Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import type { IngeniumContext, IngeniumMiddleware } from 'ingenium'
 import { statusOfError, toIngeniumError } from './errors.ts'
-import { createReqShim, releaseReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
+import { createReqShim, refusalOf, releaseReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
 import { abandon, currentDownstream, isOrphaned, runDownstream, type Downstream } from './orphan.ts'
 import {
   configureResShim,
@@ -237,6 +237,14 @@ export function expressCompat(
         // Truthiness, like Express: `next(null)`, `next(0)`, `next('')` go on.
         if (err) {
           fail(err)
+          return
+        }
+        // The shim refused the request while the middleware read it (a query
+        // over the parameter limit, which the middleware saw as empty). The
+        // handler must not run on a request a guard could not inspect.
+        const refused = refusalOf(req)
+        if (refused !== undefined) {
+          fail(refused)
           return
         }
         // The request is already answered, or its context belongs to another

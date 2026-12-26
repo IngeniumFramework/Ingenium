@@ -70,7 +70,8 @@ table names a version that is not installed or a test that no longer exists.
   spelling. See the security note in the
   [support table](../../docs/express-middleware-support.md#security-a-guard-that-reads-the-path).
 - **`req.query`** is parsed on first use and holds at most 1,000 parameters; a query
-  with more fails the request with a 400 when a middleware reads it.
+  with more fails the request with a 400 when a middleware reads it, and the handler
+  does not run.
 - **`next()` after `res.end()`.** The middleware's own response is sent and the rest
   of the chain does not run.
 - **Endless responses.** A response that the middleware writes itself is collected and

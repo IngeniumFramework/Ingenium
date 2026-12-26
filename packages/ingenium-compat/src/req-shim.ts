@@ -187,6 +187,10 @@ export class IngeniumReqShim extends Readable {
     // Not thrown where there is a listener: the caller may be a callback of the
     // middleware, where nothing would catch it. `expressCompat` listens.
     if (this.listenerCount('error') === 0) throw err
+    // `destroy()` reports on a later tick. A guard that reads the (empty) query
+    // and calls `next()` in the same tick would have the handler running by
+    // then, so the refusal is also recorded here for `next()` to find.
+    REFUSED.set(this, err)
     this.destroy(err)
     return (this[QUERY] = Object.create(null) as Query)
   }
@@ -385,6 +389,21 @@ function parseQuery(rawQuery: string): Query | null {
     else out[key] = [existing, value]
   }
   return out
+}
+
+/** Requests this shim has refused, with the error they are to be answered with. */
+const REFUSED = new WeakMap<IngeniumReqShim, Error>()
+
+/**
+ * The error a request was refused with while the middleware was reading it,
+ * if any. `expressCompat` asks before it runs the rest of the chain: the
+ * stream's own 'error' event comes a tick too late to stop a synchronous
+ * `next()`.
+ *
+ * @internal
+ */
+export function refusalOf(req: IngeniumReqShim): Error | undefined {
+  return REFUSED.get(req)
 }
 
 /** The request's parsed query, parsed at most once for all of its shims. */

@@ -155,7 +155,9 @@ answers by itself.
 query with more than 1,000 parameters fails the request with a 400 at that
 point. Express (`qs`) would hand the middleware the first 1,000 and drop the
 rest silently, but the handler behind it reads all of them from `ctx.query`,
-and a guard must not be shown fewer parameters than the handler.
+and a guard must not be shown fewer parameters than the handler. The
+middleware that read the query sees it empty, and when it calls `next()` the
+rest of the chain, the handler included, does not run.
 
 ### `next()` after the response was ended
 
