@@ -41,8 +41,11 @@ describe('security: HTTP/2 resource limits', () => {
   })
 
   it('closes idle connections but not ones with a request in progress', async () => {
-    const client = await connect({ sessionIdleTimeoutMs: 60 }, async () => {
-      await delay(250)
+    // The idle window also has to cover the gap between connecting and sending
+    // the request. At 60 ms a busy machine lost that race: the server closed
+    // the still idle session and refused the stream.
+    const client = await connect({ sessionIdleTimeoutMs: 300 }, async () => {
+      await delay(900)
       return 'slow'
     })
     let body = ''
