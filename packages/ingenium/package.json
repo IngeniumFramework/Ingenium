@@ -1,7 +1,7 @@
 {
   "name": "ingenium",
   "version": "0.0.7",
-  "description": "Express DX, Hono/Fastify throughput. A Node.js HTTP framework.",
+  "description": "A typed HTTP framework for Node.js 20+ and Bun 1.1+ that keeps the shape of Express.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",

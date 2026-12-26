@@ -1,5 +1,6 @@
 /**
- * Ingenium — Express DX, Hono/Fastify throughput.
+ * Ingenium: a typed HTTP framework for Node.js and Bun that keeps the shape
+ * of Express.
  *
  * @packageDocumentation
  */
