@@ -14,7 +14,7 @@ import {
 } from 'node:fs'
 import { request } from 'node:http'
 import { createRequire } from 'node:module'
-import { createServer, connect } from 'node:net'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -88,38 +88,35 @@ export function linkDependencies(dir: string): void {
   )
 }
 
-function freePort(): Promise<number> {
-  return new Promise((ok, fail) => {
-    const probe = createServer()
-    probe.once('error', fail)
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address() as { port: number }
-      probe.close(() => ok(port))
-    })
-  })
-}
-
 export interface RunningApp {
   port: number
   output(): string
   stop(): Promise<void>
 }
 
-/** Starts the app's `main` file and resolves once its port accepts connections. */
+/** Loaded into each app before its own code, see the file. */
+const REPORT_PORT = join(HERE, 'report-port.cjs')
+
+/**
+ * Starts the app's `main` file and resolves once it listens.
+ *
+ * The app gets `PORT=0` and says which port it was given (`report-port.cjs`).
+ * A port picked here and passed in could be taken by another test's server
+ * before the app binds it.
+ */
 export async function startApp(dir: string, env: Record<string, string> = {}): Promise<RunningApp> {
   const main = (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { main: string }).main
-  const port = await freePort()
   let log = ''
-  const child: ChildProcess = spawn(process.execPath, ['--import', TSX, main], {
+  const child: ChildProcess = spawn(process.execPath, ['--require', REPORT_PORT, '--import', TSX, main], {
     cwd: dir,
     env: {
       ...process.env,
       ...env,
-      PORT: String(port),
+      PORT: '0',
       NODE_ENV: 'production',
       TSX_TSCONFIG_PATH: join(dir, 'tsconfig.run.json'),
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
   })
   child.stdout!.on('data', (chunk: Buffer) => (log += chunk.toString()))
   child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString()))
@@ -135,25 +132,23 @@ export async function startApp(dir: string, env: Record<string, string> = {}): P
     await gone
   }
 
-  const deadline = Date.now() + 20_000
-  for (;;) {
-    if (exited !== undefined)
-      throw new Error(`${main} exited with ${String(exited)} before listening:\n${log}`)
-    const open = await new Promise<boolean>((answer) => {
-      const socket = connect(port, '127.0.0.1')
-      socket.once('connect', () => {
-        socket.destroy()
-        answer(true)
-      })
-      socket.once('error', () => answer(false))
+  let reported = ''
+  const port = await new Promise<number>((ok, fail) => {
+    const timer = setTimeout(() => {
+      void stop().then(() => fail(new Error(`${main} did not listen within 20 s:\n${log}`)))
+    }, 20_000)
+    child.once('exit', (code) => {
+      clearTimeout(timer)
+      fail(new Error(`${main} exited with ${String(code)} before listening:\n${log}`))
     })
-    if (open) break
-    if (Date.now() > deadline) {
-      await stop()
-      throw new Error(`${main} did not listen on ${port} in time:\n${log}`)
-    }
-    await new Promise((wait) => setTimeout(wait, 50))
-  }
+    child.stdio[3]!.on('data', (chunk: Buffer) => {
+      reported += chunk.toString()
+      const line = reported.indexOf('\n')
+      if (line === -1) return
+      clearTimeout(timer)
+      ok(Number(reported.slice(0, line)))
+    })
+  })
   return { port, output: () => log, stop }
 }
 
