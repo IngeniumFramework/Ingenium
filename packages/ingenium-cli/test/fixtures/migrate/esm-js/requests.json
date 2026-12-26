@@ -13,7 +13,7 @@
   { "path": "/things/t1" },
   { "path": "/things/t2" },
   { "path": "/things/zzz" },
-  { "path": "/things/latest", "differs": ["ROUTE_PRECEDENCE"] },
+  { "path": "/things/latest" },
   { "method": "PUT", "path": "/things/t1", "headers": { "content-type": "application/json" }, "body": "{\"title\":\"uno\"}" },
   { "method": "DELETE", "path": "/things/t2" },
   { "path": "/maybe/yes" },

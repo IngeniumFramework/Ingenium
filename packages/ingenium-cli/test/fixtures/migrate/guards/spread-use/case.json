@@ -1,0 +1,23 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/admin/report",
+      "headers": {
+        "authorization": "Bearer user"
+      }
+    },
+    {
+      "path": "/admin/report"
+    },
+    {
+      "path": "/admin/report",
+      "headers": {
+        "authorization": "Bearer admin"
+      }
+    }
+  ]
+}

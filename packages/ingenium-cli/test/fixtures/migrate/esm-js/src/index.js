@@ -34,8 +34,8 @@ app.get('/prefs', (req, res) => {
 })
 
 app.post('/things', [validate, normalize], create)
-app.route('/things/:id').get(show).put(update).delete(remove)
 app.get('/things/latest', latest)
+app.route('/things/:id').get(show).put(update).delete(remove)
 
 app.get('/maybe/:id', (req, res, next) => {
   if (req.params.id === 'yes') return res.send('found')

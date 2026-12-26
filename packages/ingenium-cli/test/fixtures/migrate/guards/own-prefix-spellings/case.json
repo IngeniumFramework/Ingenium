@@ -1,0 +1,316 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health"
+    }
+  ],
+  "probes": [
+    {
+      "path": "/health/../admin/users"
+    },
+    {
+      "path": "/admin/../admin/users"
+    },
+    {
+      "path": "/./admin/users"
+    },
+    {
+      "path": "/admin/./users"
+    },
+    {
+      "path": "/health/%2e%2e/admin/users"
+    },
+    {
+      "path": "/%2e/admin/users"
+    },
+    {
+      "path": "/admin%2fusers"
+    },
+    {
+      "path": "/admin%2Fusers"
+    },
+    {
+      "path": "/%2fadmin/users"
+    },
+    {
+      "path": "/admin\\users"
+    },
+    {
+      "path": "/admin;x/users"
+    },
+    {
+      "path": "/admin/users;x"
+    },
+    {
+      "path": "/admin/users/.."
+    },
+    {
+      "path": "/admin/users/."
+    },
+    {
+      "path": "//admin//users//"
+    },
+    {
+      "path": "/admin/users?"
+    },
+    {
+      "path": "/admin/users%20"
+    },
+    {
+      "path": "/admin/users%00"
+    },
+    {
+      "path": "/admin/users%3f"
+    },
+    {
+      "path": "http://x/admin/users"
+    },
+    {
+      "path": "//x/admin/users"
+    },
+    {
+      "path": "/ADMIN/USERS"
+    },
+    {
+      "path": "/admin/Users"
+    },
+    {
+      "path": "/admin/users/%2e%2e/users"
+    },
+    {
+      "path": "/health/..%2fadmin/users"
+    },
+    {
+      "path": "/health/..;/admin/users"
+    },
+    {
+      "path": "/admin/users/"
+    },
+    {
+      "path": "/health/../admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/../admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/./admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/./users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health/%2e%2e/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/%2e/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin%2fusers",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin%2Fusers",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/%2fadmin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin\\users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin;x/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users;x",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users/..",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users/.",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "//admin//users//",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users?",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users%20",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users%00",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users%3f",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "http://x/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "//x/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/ADMIN/USERS",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/Users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users/%2e%2e/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health/..%2fadmin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health/..;/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users/",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "http://x//admin/users"
+    },
+    {
+      "path": "http://x//admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "///admin/users"
+    },
+    {
+      "path": "///admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users//"
+    },
+    {
+      "path": "/admin/users//",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "//admin/users?x=1"
+    },
+    {
+      "path": "//admin/users?x=1",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "http://x/admin//users"
+    },
+    {
+      "path": "http://x/admin//users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/users/?x=//"
+    },
+    {
+      "path": "/admin/users/?x=//",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}

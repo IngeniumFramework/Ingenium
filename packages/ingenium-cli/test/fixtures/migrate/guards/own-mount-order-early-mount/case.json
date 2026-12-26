@@ -1,0 +1,23 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/api/special"
+    },
+    {
+      "path": "/api/special",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/api/other"
+    },
+    {
+      "path": "/api/other",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}

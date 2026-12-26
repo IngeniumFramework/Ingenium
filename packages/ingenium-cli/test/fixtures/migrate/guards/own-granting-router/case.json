@@ -1,0 +1,22 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/api/data"
+    },
+    {
+      "path": "/api/full"
+    }
+  ],
+  "probes": [
+    {
+      "path": "/api//data"
+    },
+    {
+      "path": "/API/data"
+    }
+  ]
+}

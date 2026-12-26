@@ -1,5 +1,34 @@
 // Text edits and the unified diff shown by a dry run.
 
+/**
+ * Characters that a terminal acts on instead of showing: the C0 and C1
+ * controls (ESC starts every ANSI sequence), DEL, the Unicode line and
+ * paragraph separators, and the bidirectional overrides that reorder what is
+ * displayed. Tab is left alone.
+ */
+const UNPRINTABLE = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]/g
+
+/**
+ * Makes text from the project safe to print: file names, string literals and
+ * source lines can hold escape sequences that erase or rewrite lines of the
+ * report, and a file name can hold a newline that starts a forged one.
+ * Every such character is shown as `\xNN` or `\uNNNN`, newlines included.
+ */
+export function printable(text: string): string {
+  return text.replace(UNPRINTABLE, (char) => {
+    const code = char.charCodeAt(0)
+    return code < 0x100
+      ? `\\x${code.toString(16).padStart(2, '0')}`
+      : `\\u${code.toString(16).padStart(4, '0')}`
+  })
+}
+
+/** `printable` for one line of a file, which keeps the line ending it has. */
+function printableLine(line: string): string {
+  const ending = /\r?\n$/.exec(line)?.[0] ?? ''
+  return printable(line.slice(0, line.length - ending.length)) + ending
+}
+
 export interface Edit {
   /** Offsets into the original text. `start === end` inserts. */
   start: number
@@ -103,7 +132,8 @@ export function unifiedDiff(path: string, before: string | undefined, after: str
   const b = splitLines(after)
   const ops = diffLines(a, b)
 
-  const out: string[] = [before === undefined ? '--- /dev/null\n' : `--- a/${path}\n`, `+++ b/${path}\n`]
+  const shown = printable(path)
+  const out: string[] = [before === undefined ? '--- /dev/null\n' : `--- a/${shown}\n`, `+++ b/${shown}\n`]
   let i = 0
   let aLine = 1
   let bLine = 1
@@ -134,7 +164,9 @@ export function unifiedDiff(path: string, before: string | undefined, after: str
       `@@ -${aCount === 0 ? aStart - 1 : aStart},${aCount} +${bCount === 0 ? bStart - 1 : bStart},${bCount} @@\n`,
     )
     for (const op of hunk) {
-      out.push(op.kind + op.line)
+      // The diff is for reading. A line with control characters is shown
+      // escaped, which a patch tool would not apply; --write is what applies.
+      out.push(op.kind + printableLine(op.line))
       if (!op.line.endsWith('\n')) out.push('\n\\ No newline at end of file\n')
     }
     for (let j = i; j < end; j++) {

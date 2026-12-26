@@ -1,0 +1,8 @@
+{
+  "name": "guard-spread-guards",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}

@@ -41,18 +41,16 @@ app.get("/back", function (req, res) {
   res.redirect("back");
 });
 
-app.get("/method", function (req, res) {
-  req.method = "PATCH";
-  res.send(req.method);
-});
-
-app.get(/^\/numbers\/(\d+)$/, function (req, res) {
-  res.json({ n: Number(req.params[0]) });
-});
-
-app.get("/pages/:slug?", function (req, res) {
-  res.json({ slug: req.params.slug || "index" });
-});
+app.get(
+  "/method",
+  function (req, res, next) {
+    req.method = "PATCH";
+    next();
+  },
+  function (req, res) {
+    res.send(req.method);
+  }
+);
 
 app.get(
   "/skip",

@@ -1,0 +1,14 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "RES_REWRITE"
+  ],
+  "untouched": [
+    "app.use((req, res, next) => {"
+  ],
+  "requests": [
+    {
+      "path": "/me"
+    }
+  ]
+}

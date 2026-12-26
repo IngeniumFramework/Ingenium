@@ -1,0 +1,31 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/api/admin/users"
+    },
+    {
+      "path": "/api/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "//api/admin/users"
+    },
+    {
+      "path": "/api//admin/users"
+    },
+    {
+      "path": "/api/admin//users"
+    },
+    {
+      "path": "/API/ADMIN/users"
+    },
+    {
+      "path": "/api/admin/users/"
+    }
+  ]
+}

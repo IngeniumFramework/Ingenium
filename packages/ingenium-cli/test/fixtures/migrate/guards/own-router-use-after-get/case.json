@@ -1,0 +1,31 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "MIDDLEWARE_AFTER_ROUTES"
+  ],
+  "untouched": [
+    "router.use(requireAuth)"
+  ],
+  "requests": [
+    {
+      "path": "/r/closed"
+    },
+    {
+      "path": "/r/closed",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/r/open"
+    }
+  ],
+  "probes": [
+    {
+      "path": "//r/closed"
+    },
+    {
+      "path": "/r/closed/"
+    }
+  ]
+}

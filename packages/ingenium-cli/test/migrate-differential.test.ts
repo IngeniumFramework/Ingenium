@@ -5,7 +5,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
@@ -163,5 +163,29 @@ describe('migrate esm-ts: the migrated project still type-checks', () => {
     })
     expect(result.stdout + result.stderr).toBe('')
     expect(result.status).toBe(0)
-  }, 90_000)
+
+    // The bridge is a file of the project from now on, so it also has to pass
+    // the stricter options a project may have turned on.
+    const bridge = readdirSync(join(dir, 'src')).find((name) => name.startsWith('express-bridge.'))
+    expect(bridge).toBeDefined()
+    writeFileSync(
+      join(dir, 'tsconfig.bridge.json'),
+      JSON.stringify({
+        extends: './tsconfig.repo.json',
+        compilerOptions: {
+          noUnusedLocals: true,
+          noUnusedParameters: true,
+          noImplicitReturns: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          verbatimModuleSyntax: true,
+        },
+        include: [],
+        files: [`src/${bridge}`],
+      }),
+    )
+    const strict = spawnSync(process.execPath, [TSC, '-p', 'tsconfig.bridge.json'], { cwd: dir, encoding: 'utf8' })
+    expect(strict.stdout + strict.stderr).toBe('')
+    expect(strict.status).toBe(0)
+  }, 120_000)
 })

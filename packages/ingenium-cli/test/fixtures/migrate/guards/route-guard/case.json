@@ -1,0 +1,23 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "ROUTE_PRECEDENCE"
+  ],
+  "untouched": [
+    "app.get('/admin/secrets', (req, res) => {"
+  ],
+  "requests": [
+    {
+      "path": "/admin/secrets"
+    },
+    {
+      "path": "/admin/secrets",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/other"
+    }
+  ]
+}

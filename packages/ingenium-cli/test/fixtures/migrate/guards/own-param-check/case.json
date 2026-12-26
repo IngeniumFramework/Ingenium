@@ -1,0 +1,55 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/files/report"
+    },
+    {
+      "path": "/files/..%2F..%2Fetc%2Fpasswd"
+    },
+    {
+      "path": "/files/%2e%2e%2fetc"
+    },
+    {
+      "path": "/files/a%5Cb"
+    },
+    {
+      "path": "/files/a%00b"
+    },
+    {
+      "path": "/files/a%252Fb"
+    },
+    {
+      "path": "/files/a%20b"
+    },
+    {
+      "path": "/files/caf%C3%A9"
+    }
+  ],
+  "probes": [
+    {
+      "path": "/files/%zz"
+    },
+    {
+      "path": "/files/a;b"
+    },
+    {
+      "path": "/files/a%2"
+    },
+    {
+      "path": "/files/%c3%28"
+    },
+    {
+      "path": "/files/..%252F..%252Fetc"
+    },
+    {
+      "path": "/files/%2E%2E"
+    },
+    {
+      "path": "/files/..;/x"
+    },
+    {
+      "path": "/files/a%0d%0ab"
+    }
+  ]
+}

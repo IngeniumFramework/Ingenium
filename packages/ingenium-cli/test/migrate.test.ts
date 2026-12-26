@@ -2,7 +2,10 @@
 // must not read, and what it must report instead of converting.
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { createHash } from 'node:crypto'
 import {
+  existsSync,
+  realpathSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,7 +18,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { bridgeSource } from '../src/migrate/bridge.ts'
+import { bridgeSource, bridgeState } from '../src/migrate/bridge.ts'
 import { migrate } from '../src/migrate/index.ts'
 import { addDependencies, readManifest } from '../src/migrate/manifest.ts'
 import { parseModule } from '../src/migrate/source.ts'
@@ -25,7 +28,10 @@ import { copyFixture, FIXTURES, makeWorkDir, reportedCodes, runMigrate, snapshot
 const require = createRequire(import.meta.url)
 const ts = require('typescript') as typeof import('typescript')
 
-const ALL_FIXTURES = readdirSync(FIXTURES).sort()
+// The apps directly below the fixture folder. `guards/` holds the cases of migrate-guards.test.ts.
+const ALL_FIXTURES = readdirSync(FIXTURES)
+  .filter((name) => existsSync(join(FIXTURES, name, 'package.json')))
+  .sort()
 
 let work: string
 let serial = 0
@@ -114,10 +120,41 @@ describe('migrate: running it again', () => {
     await runMigrate(dir, true)
     const bridge = join(dir, 'express-bridge.cjs')
     const current = readFileSync(bridge, 'utf8')
-    writeFileSync(bridge, current.replace('function hidden(', 'function hiddenOld('))
-    const { output } = await runMigrate(dir, true)
+    // What another version would have written: another body, under its own digest.
+    const body = current.slice(current.indexOf('\n') + 1).replace('function hidden(', 'function hiddenOld(')
+    const digest = createHash('sha256').update(body).digest('hex').slice(0, 16)
+    writeFileSync(
+      bridge,
+      current.slice(0, current.indexOf('\n') + 1).replace(/sha256:[0-9a-f]{16}/, `sha256:${digest}`) + body,
+    )
+    const { output, exitCode } = await runMigrate(dir, true)
+    expect(exitCode).toBe(0)
     expect(output).toContain('Wrote express-bridge.cjs.')
     expect(readFileSync(bridge, 'utf8')).toBe(current)
+  })
+
+  it('leaves a bridge that somebody edited alone, says so, and exits 3', async () => {
+    const dir = fresh('cjs-basic')
+    await runMigrate(dir, true)
+    const bridge = join(dir, 'express-bridge.cjs')
+    const edited = readFileSync(bridge, 'utf8') + '\n// LOCAL FIX by the user\n'
+    writeFileSync(bridge, edited)
+    for (const write of [false, true]) {
+      const { output, exitCode } = await runMigrate(dir, write)
+      expect(exitCode).toBe(3)
+      expect(output).toMatch(/express-bridge\.cjs:1 {2}BRIDGE_EDITED/)
+      expect(output).toContain('No changes.')
+      expect(readFileSync(bridge, 'utf8')).toBe(edited)
+    }
+  })
+
+  it('does not take a checkout with other line endings for an edit', async () => {
+    const dir = fresh('cjs-basic')
+    await runMigrate(dir, true)
+    const bridge = join(dir, 'express-bridge.cjs')
+    writeFileSync(bridge, readFileSync(bridge, 'utf8').replace(/\n/g, '\r\n'))
+    const { output } = await runMigrate(dir, false)
+    expect(output).not.toContain('BRIDGE_EDITED')
   })
 })
 
@@ -144,8 +181,10 @@ describe('migrate: stays inside the target folder', () => {
     const { output } = await runMigrate(dir, true)
     expect(readFileSync(join(outside, 'router.js'), 'utf8')).toBe(router)
     expect(readdirSync(outside).sort()).toEqual(['project', 'router.js'])
-    expect(output).toContain('UNVERIFIED_HANDLER')
+    // What it brings in is not known, so the app that mounts it is left as it is.
+    expect(output).toMatch(/app\.js:3 {2}CREATION/)
     expect(output).toContain('../router is outside the folder being migrated')
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('const app = express()')
   })
 
   it('skips node_modules, build output and dot folders', async () => {
@@ -252,7 +291,7 @@ describe.skipIf(process.platform === 'win32')('migrate: symbolic links', () => {
       rmSync(join(dir, 'app.js'))
       symlinkSync(victim, join(dir, 'app.js'))
       await expect(
-        writeChangeForTest(dir, { rel: 'app.js', before: TINY_APP, after: 'changed' }),
+        writeChangeForTest(dir, realpathSync(dir), { rel: 'app.js', before: TINY_APP, after: 'changed' }),
       ).rejects.toThrow('symbolic link')
       expect(readFileSync(victim, 'utf8')).toBe(TINY_APP)
     } finally {
@@ -270,11 +309,16 @@ describe('migrate: what it cannot convert', () => {
     expect(result.output).toMatch(/routes\/broken\.js:\d+ {2}SYNTAX_ERROR/)
     expect(result.output).toContain('The file was skipped')
     expect(readFileSync(join(dir, 'routes', 'broken.js'), 'utf8')).toBe(broken)
-    // The router in it stays an Express router, so the app must not mount it as an Ingenium one.
-    expect(result.output).toMatch(/app\.js:11 {2}MOUNT_UNCONVERTED/)
-    const app = readFileSync(join(dir, 'app.js'), 'utf8')
-    expect(app).toContain("app.use('/broken', broken)")
-    expect(app).toContain("app.get('/', expressBridge.handler(")
+    // The router in it stays an Express router, and so does the app that mounts it.
+    expect(result.output).toMatch(/app\.js:5 {2}CREATION/)
+    expect(result.output).toContain('stays Express')
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(
+      readFileSync(join(FIXTURES, 'broken-file', 'app.js'), 'utf8'),
+    )
+    // An app that has nothing to do with the broken file is converted.
+    expect(readFileSync(join(dir, 'health.js'), 'utf8')).toContain(
+      "app.get('/health', expressBridge.handler(",
+    )
   })
 
   it('lists every unsupported construct of cjs-unsupported and leaves each line as it was', async () => {
@@ -289,13 +333,10 @@ describe('migrate: what it cannot convert', () => {
       'UNSUPPORTED_MIDDLEWARE',
       'ERROR_MIDDLEWARE_POSITION',
       'ROUTE_ALL',
-      'ROUTE_PATH',
       'MIDDLEWARE_AFTER_ROUTES',
       'REQ_UNSUPPORTED_MEMBER',
       'RES_UNSUPPORTED_MEMBER',
       'PARAM_NAME_CONFLICT',
-      'MOUNT_UNCONVERTED',
-      'USE_PATH',
       'APP_ESCAPES',
       'CREATION',
       'UNKNOWN_RECEIVER',
@@ -314,14 +355,9 @@ describe('migrate: what it cannot convert', () => {
       "app.param('id', (req, res, next, id) => {",
       "app.use(methodOverride('_method'))",
       'app.use((err, req, res, next) => {',
-      "app.all('/api/*splat', (req, res, next) => {",
+      "app.all('/api/everything', (req, res, next) => {",
       'app.use((req, res, next) => {',
       "app.get('/private', (req, res) => {",
-      "app.get(['/a', '/b'], (req, res) => {",
-      "app.use('/admin', admin)",
-      "app.use('/legacy', legacy)",
-      "app.use(/^\\/re/, (req, res) => res.send('regex mount'))",
-      'addLateRoutes(app)',
       'const server = http.createServer(app)',
       "server.listen(app.get('port') || 3000)",
     ]
@@ -330,7 +366,25 @@ describe('migrate: what it cannot convert', () => {
       expect(migrated, line).toContain(line)
     }
     // Files whose router could not become an Ingenium router are byte for byte the same.
-    for (const file of ['routes/admin.js', 'routes/legacy.js', 'routes/late.js']) {
+    // So is the app that mounts them: an Express router cannot run on an Ingenium app.
+    expect(result.output).toMatch(/mounts\.js:8 {2}CREATION/)
+    expect(result.output).toContain('it mounts router (mounts.js:9), which stays Express')
+    // And an app with paths that are not plain strings: all three are named in one run.
+    expect(result.output).toMatch(/patterns\.js:5 {2}CREATION/)
+    for (const place of [
+      'patterns.all() at patterns.js:7',
+      'patterns.get() at patterns.js:12',
+      'patterns.use() at patterns.js:16',
+    ]) {
+      expect(result.output).toContain(`${place} has a path that is not a plain string`)
+    }
+    for (const file of [
+      'routes/admin.js',
+      'routes/legacy.js',
+      'routes/late.js',
+      'mounts.js',
+      'patterns.js',
+    ]) {
       expect(readFileSync(join(dir, file), 'utf8')).toBe(
         readFileSync(join(FIXTURES, 'cjs-unsupported', file), 'utf8'),
       )
@@ -353,7 +407,7 @@ describe('migrate: what it cannot convert', () => {
         'function legacy() {',
         '  const app = express()',
         "  app.get('/', (req, res) => res.send('express'))",
-        '  return app',
+        '  app.listen(3000)',
         '}',
         '',
         'function modern() {',
@@ -540,7 +594,14 @@ describe('migrate: what the report no longer says, and what it still does', () =
     ["app.use(require('morgan')('dev'))", 'MIDDLEWARE_CAVEAT'],
     ["app.use(require('errorhandler')())", 'UNSUPPORTED_MIDDLEWARE'],
     ["app.use(require('hpp')())", 'UNSUPPORTED_MIDDLEWARE'],
-    ["app.use(require('some-unknown-middleware')())", 'UNVERIFIED_MIDDLEWARE'],
+    [
+      "app.get('/a', require('some-unknown-middleware')(), (req, res) => res.send('a'))",
+      'UNVERIFIED_MIDDLEWARE',
+    ],
+    // In use() the unread value could be a router, so the app as a whole stays Express.
+    ["app.use(require('some-unknown-middleware')())", 'CREATION'],
+    ['app.use(makeGuard())', 'CREATION'],
+    ['app.use(...guards)', 'CREATION'],
     ["app.get('/a', (req, res) => res.redirect('back'))", 'RES_REDIRECT_BACK'],
     ["app.get('/a', (req, res) => res.status(200).render('page'))", 'RES_UNSUPPORTED_MEMBER'],
     ["app.get('/a', (req, res) => res.status(200).type('png').send('a'))", 'RES_TYPE_LOOKUP'],
@@ -599,7 +660,6 @@ describe('migrate: when the bridge is used', () => {
     ["app.use((req, res, next) => { req.agent = req.get('user-agent'); next() })", 'req.get()'],
     ["app.use((req, res, next) => { res.cookie('seen', '1'); next() })", 'res.cookie()'],
     ["app.use((req, res, next) => { res.clearCookie('seen'); next() })", 'res.clearCookie()'],
-    ['app.use((req, res, next) => { audit(req); next() })', 'req handed to other code'],
     ["app.use('/files', express.static('files'))", 'a mount path to strip'],
   ])('uses it for middleware with %s (%s)', async (line) => {
     const dir = single([line])
@@ -922,7 +982,7 @@ describe('migrate: the report points at documentation that exists', () => {
 
   it('explains every code it can print in the migration guide', () => {
     const guide = readFileSync(join(REPO_ROOT, 'docs', 'migration-guide.md'), 'utf8')
-    const sources = ['plan.ts', 'handler.ts', 'scan.ts', 'index.ts']
+    const sources = ['plan.ts', 'handler.ts', 'scan.ts', 'index.ts', 'survey.ts']
       .map((file) =>
         readFileSync(join(REPO_ROOT, 'packages', 'ingenium-cli', 'src', 'migrate', file), 'utf8'),
       )
@@ -956,7 +1016,13 @@ describe('migrate: generated code and text utilities', () => {
     const source = bridgeSource(flavor)
     const file = `express-bridge.${flavor === 'cjs' ? 'cjs' : flavor === 'esm' ? 'mjs' : 'ts'}`
     expect(parseModule(ts, file, source).syntaxErrors).toEqual([])
-    expect(source.startsWith('// express-bridge: generated by "ingenium migrate".')).toBe(true)
+    expect(source).toMatch(/^\/\/ express-bridge: generated by "ingenium migrate" \(sha256:[0-9a-f]{16}\)\. /)
+    expect(bridgeState(source)).toBe('generated')
+    expect(bridgeState(source.replace(/\n/g, '\r\n'))).toBe('generated')
+    expect(bridgeState(source + '// a change\n')).toBe('edited')
+    // A bridge of a version that put no digest in the line is not known to be untouched.
+    expect(bridgeState(source.replace(/ \(sha256:[0-9a-f]{16}\)/, ''))).toBe('edited')
+    expect(bridgeState('// some other file\n')).toBe('not-a-bridge')
     // The type comments of the template are either gone or turned into types.
     expect(source).not.toContain('/*:')
     expect(source.includes(': IngeniumContext<any>')).toBe(flavor === 'ts')
@@ -1009,5 +1075,348 @@ describe('migrate: generated code and text utilities', () => {
     expect(unifiedDiff('new.txt', undefined, 'a\nb\n')).toBe(
       '--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n',
     )
+  })
+})
+
+describe('migrate: an app the tool cannot follow stays Express as a whole', () => {
+  let serial = 0
+  const project = (files: Record<string, string>): string => {
+    const dir = join(work, `whole-${++serial}`)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"dependencies":{"express":"^4.21.0"}}\n')
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
+    return dir
+  }
+  const GUARD =
+    'function guard(req, res, next) {\n  if (!req.headers.authorization) return res.sendStatus(401)\n  next()\n}\n'
+  const APP = `const express = require('express')\nconst app = express()\n${GUARD}`
+  const ROUTE = "app.get('/admin', (req, res) => res.send('in'))\n"
+
+  it.each([
+    ['is given another name', `${APP}const server = app\nserver.use(guard)\n${ROUTE}app.listen(3000)\n`],
+    [
+      'is passed to a function of the project',
+      `${APP}function secure(target) {\n  target.use(guard)\n}\nsecure(app)\n${ROUTE}app.listen(3000)\n`,
+    ],
+    [
+      'is put into an object',
+      `${APP}const context = { app }\ncontext.app.use(guard)\n${ROUTE}app.listen(3000)\n`,
+    ],
+    ['is put into an array', `${APP}const apps = [app]\napps[0].use(guard)\n${ROUTE}app.listen(3000)\n`],
+    [
+      'is assigned to a property',
+      `${APP}globalThis.server = app\nglobalThis.server.use(guard)\n${ROUTE}app.listen(3000)\n`,
+    ],
+    [
+      'is returned from a function',
+      `const express = require('express')\n${GUARD}function build() {\n  const app = express()\n  ${ROUTE}  return app\n}\nconst app = build()\napp.use(guard)\napp.listen(3000)\n`,
+    ],
+    [
+      'gets a registration inside a callback',
+      `${APP}setImmediate(() => {\n  app.use(guard)\n})\n${ROUTE}app.listen(3000)\n`,
+    ],
+    ['is passed to a constructor', `${APP}new Gateway(app)\n${ROUTE}app.listen(3000)\n`],
+    [
+      'is passed to a package the tool does not know',
+      `${APP}require('some-plugin')(app)\n${ROUTE}app.listen(3000)\n`,
+    ],
+  ])('when it %s', async (_label, source) => {
+    const dir = project({ 'app.js': source })
+    for (const write of [false, true]) {
+      const { exitCode, output } = await runMigrate(dir, write)
+      expect(exitCode, output).toBe(3)
+      expect(output).toMatch(/app\.js:\d+ {2}CREATION/)
+      expect(output).toContain('stays Express code')
+      expect(output).toContain('No changes.')
+      expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(source)
+      expect(readdirSync(dir).sort()).toEqual(['app.js', 'package.json'])
+    }
+  })
+
+  it('converts an app that is only handed to a server, and reports where', async () => {
+    const source = `const http = require('http')\n${APP}app.use(guard)\n${ROUTE}http.createServer(app).listen(3000)\n`
+    const dir = project({ 'app.js': source })
+    const { exitCode, output } = await runMigrate(dir, true)
+    expect(exitCode).toBe(3)
+    expect(output).toMatch(/app\.js:\d+ {2}APP_ESCAPES/)
+    const after = readFileSync(join(dir, 'app.js'), 'utf8')
+    expect(after).toContain('const app = ingenium()')
+    expect(after).toContain('http.createServer(app).listen(3000)')
+  })
+
+  it('still converts an app whose listen() sits in a function', async () => {
+    const source = `${APP}app.use(guard)\n${ROUTE}async function main() {\n  app.listen(3000)\n}\nmain()\n`
+    const dir = project({ 'app.js': source })
+    const { exitCode, output } = await runMigrate(dir, true)
+    expect(exitCode, output).toBe(0)
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('app.use(expressCompat(guard))')
+  })
+})
+
+describe('migrate: a file that cannot be read', () => {
+  const setup = (name: string, broken: string): string => {
+    const dir = join(work, name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"dependencies":{"express":"^4.21.0"}}\n')
+    writeFileSync(
+      join(dir, 'app.js'),
+      "const express = require('express')\nconst app = express()\napp.get('/admin', (req, res) => res.send('in'))\nmodule.exports = app\n",
+    )
+    writeFileSync(join(dir, 'guards.js'), broken)
+    writeFileSync(join(dir, 'server.js'), "require('./guards')\nrequire('./app').listen(3000)\n")
+    return dir
+  }
+
+  it('keeps an app Express when a file with a syntax error imports it', async () => {
+    const dir = setup('unread-syntax', "const app = require('./app')\napp.use((req, res, next) => {\n")
+    const before = snapshot(dir)
+    const { exitCode, output } = await runMigrate(dir, true)
+    expect(exitCode).toBe(3)
+    expect(output).toMatch(/guards\.js:\d+ {2}SYNTAX_ERROR/)
+    expect(output).toMatch(/app\.js:2 {2}CREATION/)
+    expect(output).toContain('guards.js could not be read and imports app.js')
+    expect(snapshot(dir)).toEqual(before)
+  })
+
+  it('reports a file that is nested too deep to analyse, skips it, and converts the rest', async () => {
+    const dir = setup('unread-deep', `module.exports = 'a'${" + 'a'".repeat(4000)}\n`)
+    const { exitCode, output } = await runMigrate(dir, true)
+    expect(exitCode).toBe(3)
+    expect(output).toMatch(/guards\.js:1 {2}NOT_ANALYSED/)
+    // Nothing in that file names app.js, so the app is converted.
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('const app = ingenium()')
+  })
+
+  it('keeps an app Express when a file nested too deep imports it', async () => {
+    const dir = setup(
+      'unread-deep-import',
+      `require('./app').use(guard)\nmodule.exports = 'a'${" + 'a'".repeat(4000)}\n`,
+    )
+    const before = snapshot(dir)
+    const { exitCode, output } = await runMigrate(dir, true)
+    expect(exitCode).toBe(3)
+    expect(output).toMatch(/guards\.js:1 {2}NOT_ANALYSED/)
+    expect(output).toMatch(/app\.js:2 {2}CREATION/)
+    expect(snapshot(dir)).toEqual(before)
+  })
+})
+
+// File names with line breaks and escape sequences do not exist on Windows.
+const hostile = process.platform === 'win32' ? describe.skip : describe
+
+hostile('migrate: text that comes from the project is escaped before it is printed', () => {
+  const ESC = '\u001b'
+  const FILE = `a.js\n\nNo changes.\n${ESC}[8m.js`
+  let output = ''
+
+  beforeAll(async () => {
+    const dir = join(work, 'hostile-names')
+    mkdirSync(dir)
+    writeFileSync(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'r', dependencies: { express: `^4.0.0${ESC}[2K\rExpress 9.9.9 FORGED` } }),
+    )
+    writeFileSync(
+      join(dir, FILE),
+      [
+        "const express = require('express')",
+        'const app = express()',
+        "app.set('trust proxy', true)",
+        "app.get('/x', (req, res) => res.render('x'))",
+        `app.get('/y', (req, res) => res.render("${ESC}[1A${ESC}[2Kerased\u2028and rewritten\u202e"))`,
+        `app.get('/z', (req, res) => res.send('bell\u0007 and title ${ESC}]0;TITLE\u0007'))`,
+        'app.listen(3000)',
+        '',
+      ].join('\n'),
+    )
+    symlinkSync('/etc/hosts', join(dir, `link${ESC}]0;TITLE-SET-BY-FILENAME\u0007.js`))
+    output = (await runMigrate(dir, false)).output
+  })
+
+  it('prints nothing that a terminal acts on', () => {
+    // Line breaks and tabs are the only control characters left, and the line breaks are the report's own.
+    expect(output).not.toMatch(
+      /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/,
+    )
+  })
+
+  it('shows what was there, escaped', () => {
+    expect(output).toContain('a.js\\x0a\\x0aNo changes.\\x0a\\x1b[8m.js:3  APP_SETTING')
+    expect(output).toContain('Express ^4.0.0\\x1b[2K\\x0dExpress 9.9.9 FORGED')
+    expect(output).toContain('skipped link\\x1b]0;TITLE-SET-BY-FILENAME\\x07.js: symbolic link, not followed')
+    expect(output).toContain('\\u2028and rewritten\\u202e')
+    expect(output).toContain('--- a/a.js\\x0a\\x0aNo changes.\\x0a\\x1b[8m.js')
+  })
+
+  it('lets a file name forge no line of the report', () => {
+    const lines = output.split('\n')
+    expect(lines).not.toContain('No changes.')
+    expect(lines.filter((line) => line.startsWith('Stage 1'))).toHaveLength(1)
+  })
+})
+
+// The request does not look the same behind the shim as it does in Express:
+// the path is the text the client sent while the router reads it more
+// loosely, the address and the host name are spelled differently, and what a
+// function changes on req or res is lost on the next one. Code that depends on
+// any of that is left alone. These are the shapes the tool has to see through.
+describe('migrate: code that decides by the request, or changes it, is not converted', () => {
+  let serial = 0
+  const blockers = async (
+    lines: string[],
+  ): Promise<{ codes: string[]; source: string; exitCode: number }> => {
+    const dir = join(work, `request-${++serial}`)
+    mkdirSync(dir)
+    const source = [
+      "const express = require('express')",
+      "const rateLimit = require('express-rate-limit')",
+      'const app = express()',
+      ...lines,
+      "app.get('/admin/users', (req, res) => res.json([]))",
+      'app.listen(3000)',
+      '',
+    ].join('\n')
+    writeFileSync(join(dir, 'app.js'), source)
+    writeFileSync(join(dir, 'package.json'), '{"dependencies":{"express":"^4.21.0"}}\n')
+    const result = await runMigrate(dir, true)
+    const needs = result.output.split('\n\n').find((part) => part.startsWith('Needs a manual change')) ?? ''
+    const codes = [...needs.matchAll(/^ {2}\S.*:\d+ {2}([A-Z_]+)$/gm)].map((match) => match[1]!)
+    return { codes, source: readFileSync(join(dir, 'app.js'), 'utf8'), exitCode: result.exitCode }
+  }
+  const guard = (body: string): string => `app.use((req, res, next) => { ${body}; next() })`
+  const DENY = 'return res.sendStatus(401)'
+
+  it.each([
+    ['a comparison', guard(`if (req.path === '/admin') ${DENY}`)],
+    ['startsWith()', guard(`if (req.path.startsWith('/admin')) ${DENY}`)],
+    ['a regular expression', guard(`if (/^\\/admin/.test(req.originalUrl)) ${DENY}`)],
+    ['match()', guard(`if (req.url.match(/admin/)) ${DENY}`)],
+    ['a switch', guard(`switch (req.path) { case '/admin': ${DENY} }`)],
+    ['a list', guard(`if (!OPEN.includes(req.path)) ${DENY}`)],
+    ['a lookup', guard(`if (!OPEN[req.path]) ${DENY}`)],
+    ['a function the tool cannot read', guard(`if (!isOpen(req.path)) ${DENY}`)],
+    ['new URL()', guard(`if (new URL(req.url, 'http://x').pathname === '/admin') ${DENY}`)],
+    ['a name for it', guard(`const where = req.path; if (where.startsWith('/admin')) ${DENY}`)],
+    [
+      'a name for a name',
+      guard(`const a = req.path; const b = a.toLowerCase(); if (b.startsWith('/admin')) ${DENY}`),
+    ],
+    ['a later assignment', guard(`let where; where = req.url; if (where === '/admin') ${DENY}`)],
+    ['destructuring', guard(`const { path } = req; if (path.startsWith('/admin')) ${DENY}`)],
+    [
+      'destructuring with a new name',
+      guard(`const { originalUrl: u } = req; if (u.includes('admin')) ${DENY}`),
+    ],
+    ['the parts of it', guard(`const [, first] = req.path.split('/'); if (first === 'admin') ${DENY}`)],
+    [
+      'a loop over the parts',
+      guard(`for (const part of req.path.split('/')) { if (part === 'admin') ${DENY} }`),
+    ],
+    ['some()', guard(`if (req.path.split('/').some((part) => part === 'admin')) ${DENY}`)],
+    ['decodeURIComponent()', guard(`if (decodeURIComponent(req.path).startsWith('/admin')) ${DENY}`)],
+    ['String()', guard(`if (String(req.url).includes('admin')) ${DENY}`)],
+    ['replace()', guard(`if (req.path.replace(/\\/+/g, '/').startsWith('/admin')) ${DENY}`)],
+    ['a template string', guard('const key = `${req.method} ${req.path}`; if (!OPEN.has(key)) ' + DENY)],
+    ['a concatenation', guard(`const key = req.method + ' ' + req.path; if (!OPEN.includes(key)) ${DENY}`)],
+    ['its length', guard(`if (req.path.length > 40) ${DENY}`)],
+    ['a value kept on req', guard(`req.where = req.path.toLowerCase()`)],
+    [
+      'a helper that takes req',
+      `function open(r) { return r.path === '/login' }\n${guard(`if (!open(req)) ${DENY}`)}`,
+    ],
+    [
+      'a helper that returns the path',
+      `const pathOf = (r) => r.path\n${guard(`if (pathOf(req) !== '/login') ${DENY}`)}`,
+    ],
+    [
+      'an option of a middleware',
+      "app.use(rateLimit({ limit: 5, skip: (req) => !req.path.startsWith('/login') }))",
+    ],
+    [
+      'an option that destructures',
+      "app.use(rateLimit({ limit: 5, skip: ({ path }) => path !== '/login' }))",
+    ],
+    [
+      'an option that is a function of the file',
+      "function skip(req) { return req.path !== '/login' }\napp.use(rateLimit({ limit: 5, skip }))",
+    ],
+    [
+      'options kept in a constant',
+      "const options = { limit: 5, skip: (req) => req.url.indexOf('/login') !== 0 }\napp.use(rateLimit(options))",
+    ],
+  ])('the path, through %s', async (_label, code) => {
+    const { codes, source, exitCode } = await blockers([code])
+    expect(codes).toContain('PATH_DECISION')
+    expect(exitCode).toBe(3)
+    // Left exactly as it was.
+    for (const line of code.split('\n')) expect(source).toContain(line)
+  })
+
+  it.each([
+    ['printing it', guard('console.log(req.method, req.url)')],
+    ['a logger', guard('logger.info({ url: req.originalUrl, path: req.path })')],
+    ['debug()', guard("debug('%s %s', req.method, req.url)")],
+    [
+      'sending it back',
+      "app.get('/where', (req, res) => res.json({ path: req.path, url: req.originalUrl }))",
+    ],
+    ['a redirect to it', "app.get('/old', (req, res) => res.redirect(301, '/new' + req.url))"],
+    [
+      'an error that names it',
+      "app.get('/gone', (req, res, next) => next(new Error('nothing at ' + req.path)))",
+    ],
+  ])('but not %s', async (_label, code) => {
+    const { codes, exitCode } = await blockers([code])
+    expect(codes).toEqual([])
+    expect(exitCode).toBe(0)
+  })
+
+  it.each([
+    ['ADDRESS_DECISION', guard(`if (req.ip !== '127.0.0.1') ${DENY}`)],
+    ['ADDRESS_DECISION', guard(`const ip = req.ip; if (!ALLOWED.includes(ip)) ${DENY}`)],
+    ['ADDRESS_DECISION', guard(`if (BLOCKED.has(req.socket.remoteAddress)) ${DENY}`)],
+    ['ADDRESS_DECISION', guard(`if (req.connection.remoteAddress !== LOCAL) ${DENY}`)],
+    ['ADDRESS_DECISION', guard(`if (inRange(req.ip, '10.0.0.0/8')) ${DENY}`)],
+    ['ADDRESS_DECISION', "app.use(rateLimit({ limit: 5, skip: (req) => req.ip === '10.0.0.1' }))"],
+    ['HOSTNAME_DECISION', guard(`if (INTERNAL.includes(req.hostname)) ${DENY}`)],
+    ['HOSTNAME_DECISION', guard(`const host = req.hostname; if (host.endsWith('.internal')) ${DENY}`)],
+    ['HOSTNAME_DECISION', guard(`if (req.hostname === '[::1]') ${DENY}`)],
+    ['REQ_REWRITE', guard("req.url = req.url.replace(/^\\/v1/, '')")],
+    ['REQ_REWRITE', guard('req.query = clean(req.query)')],
+    ['REQ_REWRITE', guard("delete req.headers['x-forwarded-user']")],
+    ['REQ_REWRITE', guard('req.params.id = String(Number(req.params.id))')],
+    ['REQ_REWRITE', guard('Object.assign(req.query, { safe: true })')],
+    ['REQ_REWRITE', `function scrub(r) { r.query = {} }\n${guard('scrub(req)')}`],
+    ['RES_REWRITE', guard('const json = res.json; res.json = (body) => json.call(res, redact(body))')],
+    ['RES_REWRITE', guard('res.end = function () {}')],
+    ['RES_REWRITE', `function quiet(r) { r.send = () => r }\n${guard('quiet(res)')}`],
+    ['RES_ESCAPES', guard('instrument(res)')],
+    ['REQ_ESCAPES', guard('audit(req)')],
+    ['REQ_ESCAPES', guard('const { headers, ...rest } = req; use(rest)')],
+    ['DYNAMIC_MEMBER', guard(`if (req[field] === '/admin') ${DENY}`)],
+  ])('%s: %s', async (code, line) => {
+    const { codes, source, exitCode } = await blockers([line])
+    expect(codes).toContain(code)
+    expect(exitCode).toBe(3)
+    for (const part of line.split('\n')) expect(source).toContain(part)
+  })
+
+  it.each([
+    ['a host name compared with one plain name', guard(`if (req.hostname !== 'example.com') ${DENY}`)],
+    [
+      'a status set through statusCode',
+      "app.get('/gone', (req, res) => { res.statusCode = 410; res.end() })",
+    ],
+    ['a body that middleware replaces', guard('req.body = { name: String((req.body || {}).name) }')],
+    ['a property that middleware adds', guard("req.user = { name: 'a' }")],
+    [
+      'a handler that changes its own copy and answers',
+      "app.get('/q', (req, res) => { req.query.page = 1; res.json(req.query) })",
+    ],
+    ['a handler that pipes into res', "app.get('/file', (req, res) => { open().pipe(res) })"],
+  ])('converts %s', async (_label, line) => {
+    const { codes, exitCode } = await blockers([line])
+    expect(codes).toEqual([])
+    expect(exitCode).toBe(0)
   })
 })

@@ -1,6 +1,7 @@
 // Turns the findings of a run into the text the command prints.
 
 import { DOCS, type Finding, type Severity } from './model.ts'
+import { printable } from './text.ts'
 
 export interface ReportInput {
   target: string
@@ -41,7 +42,25 @@ function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`
 }
 
-export function renderReport(input: ReportInput): string {
+/**
+ * Everything that is printed and comes from the project goes through
+ * `printable`: paths, the Express range of package.json, and messages, which
+ * quote names and string literals of the source.
+ */
+export function renderReport(raw: ReportInput): string {
+  const input: ReportInput = {
+    ...raw,
+    target: printable(raw.target),
+    typescript: printable(raw.typescript),
+    expressRange: raw.expressRange === undefined ? undefined : printable(raw.expressRange),
+    changed: raw.changed.map((file) => ({ ...file, path: printable(file.path) })),
+    skipped: raw.skipped.map((file) => ({ path: printable(file.path), why: printable(file.why) })),
+    findings: raw.findings.map((finding) => ({
+      ...finding,
+      file: printable(finding.file),
+      message: printable(finding.message),
+    })),
+  }
   const out: string[] = []
   const line = (text = ''): void => {
     out.push(text)
@@ -102,6 +121,10 @@ export function renderReport(input: ReportInput): string {
   if (blockers > 0) {
     line(
       `${plural(blockers, 'place')} ${blockers === 1 ? 'needs' : 'need'} a manual change. The app does not work as before until ${blockers === 1 ? 'it is' : 'they are'} done.`,
+    )
+    // Said once more at the end, where a reader who skipped the list still sees it.
+    line(
+      'Code that was left as it is fails on Ingenium instead of letting a request through. Do not deploy before this command exits with 0.',
     )
   }
   return out.join('\n') + '\n'

@@ -1,0 +1,29 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "ROUTE_PRECEDENCE"
+  ],
+  "untouched": [
+    "api.get('/special', (req, res) => {"
+  ],
+  "requests": [
+    {
+      "path": "/api/special"
+    },
+    {
+      "path": "/api/special",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/api/other"
+    },
+    {
+      "path": "/api/other",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}

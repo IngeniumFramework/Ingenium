@@ -1,0 +1,32 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/api/data"
+    },
+    {
+      "path": "/api/data",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/api/status"
+    },
+    {
+      "path": "/api/status",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/api/extra"
+    },
+    {
+      "path": "/api/extra",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}

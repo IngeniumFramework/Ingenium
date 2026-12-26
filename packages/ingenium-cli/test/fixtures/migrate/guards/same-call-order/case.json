@@ -1,0 +1,17 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/api/users"
+    },
+    {
+      "path": "/api/nothing"
+    },
+    {
+      "path": "/elsewhere",
+      "differs": [
+        "DEFAULT_404"
+      ]
+    }
+  ]
+}
