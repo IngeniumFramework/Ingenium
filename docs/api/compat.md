@@ -46,19 +46,27 @@ The shim wraps a `(req, res, next)` middleware so it can run inside an Ingenium 
 - Control flow:
   - If the middleware writes the response (`res.json/send/end`), the Ingenium chain is short-circuited.
   - If it calls `next()`, the downstream chain runs. When the middleware patched `res.write`/`res.end`, the downstream response is replayed through `res` so the patch takes effect; otherwise the downstream response is left untouched (fast path).
-  - If it calls `next(err)`, throws, or returns a promise that rejects, the wrapper rejects to the global `onError` boundary. Errors with a 4xx `status`, such as those of `body-parser`, become an `IngeniumError` with that status; the original is in `err.cause`.
-- Mirrors `req.*` mutations (`req.user`, `req.body`, `req.cookies`, …) back to `ctx.state` before the downstream chain reads them.
-- Changes to `req.method`, `req.url`, `req.query` and `req.headers` are **not** carried over. Middleware that works by rewriting them, such as `method-override`, `hpp` or `express-mongo-sanitize`, has no effect on Ingenium handlers. In development you get an `IngeniumCompatWarning`.
+  - If it calls `next(err)`, throws, or returns a promise that rejects, the wrapper rejects to the global `onError` boundary. Errors made by `http-errors` with a 4xx status, such as those of `body-parser`, become an `IngeniumError` with that status; so does a 5xx other than 500 (the 503 of `connect-timeout`), without its message. The original is in `err.cause`.
+  - If the handler throws, the middleware still gets to finish before the error goes on: `express-session` saves the session and sets its cookie, `response-time` adds its header.
+- What a middleware adds to `req` (`req.user`, `req.body`, `req.session`, …) lives in `ctx.state` and is shared with it, in both directions. `ctx.state.session.regenerate(cb)` and Passport's `ctx.state.login(user, cb)` work in a handler.
+- `req.params` is a copy of `ctx.params`, for middleware in front of a route.
+- Changes to `req.method`, `req.url`, `req.query`, `req.params` and `req.headers` are **not** carried over. Middleware that works by rewriting them, such as `method-override`, `hpp` or `express-mongo-sanitize`, has no effect on Ingenium handlers. In development you get an `IngeniumCompatWarning`.
+- A path given to `app.use(path, expressCompat(mw))` is **not** stripped from `req.url`.
+- An error reply, and the 404 for a request no route answers, are written after every middleware has returned. A wrapped `compression` does not compress them, and a wrapped logger records no status for them.
+- `expressCompat()` throws for an Express error-handling middleware, `(err, req, res, next)`, and for anything that is not a single function. Use `app.onError` for the former.
 - Once the request is over the shims are disconnected, so middleware that is still running cannot touch a later request.
 
-## Compatibility status
+## Which middleware works
 
-The matrix is validated end-to-end in [`packages/ingenium-compat/test/e2e.test.ts`](../../packages/ingenium-compat/test/e2e.test.ts). Headline notes:
+See the [Express middleware support table](../express-middleware-support.md): 26 packages, each with the version tested and one of three results.
 
-- **Supported** — `cors`, `helmet`, `cookie-parser`, `morgan`, `express-rate-limit`, `compression`, `body-parser`, `express-session`, `multer`, `passport.initialize`, `serve-static`.
-- **Partial** — `passport.authenticate` (`res.redirect`/cookie writes work; session-backed strategies need a session store).
+- **Works**: `cors`, `helmet`, `body-parser` (and `express.json()` and friends), `cookie-parser`, `multer`, `express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`, `response-time`, `connect-timeout`, `vhost`, `passport-local`, `passport-jwt`.
+- **Works, with a caveat** that the table states: `express-session`, `cookie-session`, `compression`, `morgan`, `pino-http`, `express-validator`, `serve-static` (and `express.static()`), `http-proxy-middleware`, `passport`.
+- **Not supported**: `method-override`, and error-handling middleware such as `errorhandler`.
 
-For the full per-middleware status and internals, see [`packages/ingenium-compat/COMPATIBILITY.md`](../../packages/ingenium-compat/COMPATIBILITY.md).
+Every row is backed by a test in [`packages/ingenium-compat/test/differential/`](../../packages/ingenium-compat/test/differential) that runs the same middleware stack under Express and under the shim, on real sockets, and compares status, headers and body. A caveat is pinned by a test of its own.
+
+For how the shim works and its other limits, see [`packages/ingenium-compat/COMPATIBILITY.md`](../../packages/ingenium-compat/COMPATIBILITY.md).
 
 ## When to use the shim vs a native equivalent
 
