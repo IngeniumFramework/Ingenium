@@ -6,6 +6,21 @@ Ingenium changes three things about Express: routes are matched in a trie instea
 
 **Status: alpha (0.0.x).** The API can still change before 0.1.0. It suits side projects and internal tools today. For anything else, pin an exact version and read the [changelog](https://github.com/IngeniumFramework/Ingenium/blob/main/CHANGELOG.md) before upgrading.
 
+Not every part is equally settled:
+
+| Area | State |
+|---|---|
+| Routing, context, middleware, body parsing, errors, plugins, scopes | alpha: this is the API that 0.1.0 will freeze |
+| Static files, CORS, CSRF, sessions, rate limiting, idempotency, SSE, `ingenium-auth`, the Redis session, rate-limit and idempotency stores | alpha |
+| Express compatibility shim | alpha, tested against [this list of middleware](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) |
+| Route schemas, route contracts and the typed client | experimental, new in 0.0.8 |
+| Request IDs, access log, `ingenium-otel` | experimental, new in 0.0.8 |
+| Background jobs, cron and the Redis queue store | experimental |
+| HTTP/2 transports, WebSockets | experimental |
+| Bun adapter | experimental |
+
+Experimental means less exercised, and free to change or go in any 0.0.x release.
+
 ---
 
 ## Table of contents

@@ -6,6 +6,20 @@
 
 **Alpha API surface.** Verb registration, `ctx` shape, and middleware composition are stable enough to use; everything tagged `@internal` may change before 0.1.0.
 
+## Stability by area
+
+**Alpha.** Routing, context, middleware, body parsing, errors, plugins and scopes, the built-in middleware (static files, CORS, CSRF, sessions, rate limiting, idempotency, SSE), `ingenium-auth`, the Redis session, rate-limit and idempotency stores, and the Express compatibility shim. This is what 0.1.0 will freeze.
+
+**Experimental.** Less exercised, and free to change or go in any 0.0.x release:
+
+- Route schemas, route contracts and the typed client (new in 0.0.8).
+- Request IDs, the access log and `ingenium-otel` (new in 0.0.8).
+- Background jobs, cron and the Redis queue store.
+- The HTTP/2 transports and WebSockets.
+- The Bun adapter.
+
+The experimental list is where the framework is widest for the number of people looking at it. Parts leave the list when a real deployment has run on them, not when a release number changes.
+
 ## Version targets
 
 | Milestone | Goal | Status |
