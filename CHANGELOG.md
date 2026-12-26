@@ -22,6 +22,8 @@ has the details.
 
 ### Security
 
+- **`ingenium-compat`: a long query string could stall the server.** Every `expressCompat()` wrapper parsed the query of every request, with work that grew with the square of the number of parameters: one 16 KB query string took about 40 ms per wrapper. It is now parsed once per request, only when a wrapped middleware reads `req.query`, and a request with more than 1,000 parameters gets a 400 there. 0.0.7 and earlier are affected.
+- **`ingenium-compat`: a wrapped guard that answered and then still called `next()` let the handler run and replace its answer.** A 401 from such a middleware went out as the handler's 200. The rest of the chain no longer runs once the middleware has ended the response. 0.0.7 and earlier are affected.
 - **Prefix middleware did not run for a literal route written with an escaped slash or a backslash** (`ingenium`, 0.0.7 and earlier). `app.use('/admin', auth)` was skipped for a route registered as `/admin%2Fx` or `/admin\x`, although the same request path was covered when a param or wildcard route served it. It takes a route pattern spelled that way, so few apps are affected. Found by the new fuzz tests.
 - **Known and not fixed:** a middleware prefix that itself contains an escaped slash followed by a constrained param, such as `app.use('/a%2Fb/:id([^/]+)', guard)`, is skipped for a request path with a second escaped slash (`/a%2Fb/%2Fx`) that a wildcard route serves. Do not write prefixes with escaped slashes.
 
@@ -63,6 +65,7 @@ has the details.
 - **`params`, `query`, `body` and `filterResponse` are built-in route option keys.** A declarator registered under one of these names with `app.declare()` keeps the name.
 - **`ingenium-compat`: `expressCompat()` throws a `TypeError`** for an error-handling middleware (four arguments) or a value that is not a function. Both used to answer every request with 500. Use `app.onError` for error handling.
 - **`ingenium-compat`: responses of wrapped middleware match Express more closely.** `res.set('Content-Type', ...)` and `res.type()` add the charset Express adds, `res.send(Buffer)` has a default type, 204 and 304 replies carry no `Content-Type`, and `res.redirect()` sends Express's redirect page and escapes `Location` the same way.
+- `ingenium-compat`: on a route with a response schema, `res.json()` and `res.send(object)` go through the same check as `ctx.json()`.
 - `ingenium-compat`: http-errors 5xx statuses are kept (`connect-timeout` answers 503, not 500). Loggers record no status for failed or unmatched requests instead of a wrong 200. `IngeniumCompatWarning` also fires for a rewritten `req.params`, and a `ctx.state.params` key is no longer put on `req`.
 - **`ctx.set()` refuses a header value that Node cannot send**: a control character, or one outside Latin-1 such as `✓`. It throws `IngeniumHeaderInjectionError` where the header is set. Until now the handler finished, Node refused the response, and the client got a bare 500 while hooks and logs had recorded the handler's status. Encode such values, for example with `encodeURIComponent`.
 - An app that registers `accessLog()`, `observeRequests()` or `tracing()` leaves the dispatch fast path, as an app with hooks does. Other apps are not affected.

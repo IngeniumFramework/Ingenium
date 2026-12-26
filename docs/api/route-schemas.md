@@ -63,7 +63,7 @@ A validator in `response` is run on the JSON the handler sends. The **output** o
 - **A mismatch:** 500 with code `RESPONSE_VALIDATION_FAILED` and the fixed message `Response did not match the route schema`. The details are on `error.issues` for `onError` hooks and are not sent to the client.
 - **What is checked:** a returned object or array, `ctx.json()`, `ctx.jsonWithEtag()` (and `respondJsonWithEtag()`), and `ctx.halt(status, object)`.
 - **A status set after the body:** `ctx.json(row, 400); ctx.status(200)` is a 500. The body was judged under the status it was written with, and may not leave under one that needs a check it did not get.
-- **What is not:** `ctx.send()`, `ctx.text()`, `ctx.html()`, streams, and anything written by `app.onError`, `onError` hooks, `after` filters or the default error boundary.
+- **What is not:** `ctx.send()`, `ctx.text()`, `ctx.html()`, streams, and anything written outside the handler: by a middleware of the route (inline or `app.use`), by `app.onError`, `onError` hooks, `after` filters or the default error boundary. The schema describes what the handler answers; a guard's 401 is not that.
 - **Asynchronous validators:** work for a returned value. `ctx.json()` cannot wait for one and answers 500; return the value instead.
 - **Cost:** one validation per response. This is a safety check, not a faster serialiser. `filterResponse: false` keeps the schema for types and documentation and sends the value as it is.
 
