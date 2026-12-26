@@ -26,6 +26,7 @@ Ingenium changes three things about Express: routes are matched in a trie instea
   - [Middleware](#middleware)
   - [Body parsing](#body-parsing)
   - [Schema validation](#schema-validation)
+  - [Typed client](#typed-client)
   - [Response reflection](#response-reflection)
   - [Errors](#errors)
   - [Plugins](#plugins)
@@ -621,6 +622,57 @@ app.get('/list', (ctx) => ctx.query.parse(Page))
 ```
 
 A failure throws `IngeniumValidationError` (422) with a `fields` map. Nested paths are joined with dots, as in `user.email`. Without a schema, `ctx.body.json()` returns `unknown`.
+
+#### Route schemas
+
+The same validators can go in the route's options. They then validate the request before the handler runs, type `ctx.valid`, fill the OpenAPI document, and check the JSON the handler sends.
+
+```ts
+const User = z.object({ id: z.number(), name: z.string() })
+
+app.post(
+  '/users',
+  { body: z.object({ name: z.string().min(1) }), response: { 201: User } },
+  async (ctx) => {
+    const row = await db.users.insert(ctx.valid.body) // { name: string }
+    return ctx.json(row, 201) // sent as { id, name }, whatever else `row` has
+  },
+)
+```
+
+- `params`, `query` and `body` run after the route's middleware, so a guard answers before the body is parsed.
+- `response` sends the validator's output. A field that the schema does not list does not leave, and a body that does not match is a 500 instead of a leak.
+- This costs one validation per response. `filterResponse: false` keeps the schema for types and documentation only.
+
+The rules for status codes and what is not checked are in [docs/api/route-schemas.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/route-schemas.md).
+
+### Typed client
+
+Describe a route as data with `defineRoute`, implement it on the server, and call it from a front end with the same types. The client entry point, `ingenium/client`, has no Node dependencies.
+
+```ts
+// contracts.ts, shared by server and front end
+import { z } from 'zod'
+import { defineRoute } from 'ingenium/client'
+
+export const getUser = defineRoute('GET', '/users/:id', {
+  response: z.object({ id: z.number(), name: z.string() }),
+})
+```
+
+```ts
+// server
+app.implement(getUser, (ctx) => db.users.find(ctx.params.id))
+
+// front end
+import { createClient } from 'ingenium/client'
+const api = createClient({ getUser }, { baseUrl: 'https://api.example.com' })
+
+const res = await api.getUser({ params: { id: '42' } })
+if (res.ok) res.data.name // string
+```
+
+A non-2xx answer is a result with `ok: false` and `data: unknown`, not an exception. See [docs/api/client.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/client.md). This part is new in 0.0.8 and experimental.
 
 ### Response reflection
 
