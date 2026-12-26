@@ -46,8 +46,11 @@ has the details.
 
 *CLI (`ingenium-cli`)*
 
-- **`ingenium migrate [dir] [--write] [--typescript=<path>]`** moves an Express 4 or 5 app onto Ingenium. It rewrites the app and routers, keeps every handler and middleware behind the compat shim, and prints what is left to port, what could not be converted and where responses differ. Dry run by default. Tested by running each fixture on Express and on Ingenium and comparing the responses.
-- Exit code `3`: `migrate` left code for a manual change.
+- **`ingenium migrate [dir] [--write] [--typescript=<path>]`** (experimental) moves an Express 4 or 5 app onto Ingenium. It rewrites the app and routers, keeps every handler and middleware behind the compat shim, and prints what is left to port, what could not be converted and where responses differ. Dry run by default.
+  - **The rule it keeps:** the migrated app may be stricter than the original and is never more permissive. Where the command cannot show that a guard still runs in front of everything it ran in front of, it leaves the code as it was, lists it and exits with `3`. Code left that way fails on Ingenium (a 500, or a throw at startup) instead of letting a request through.
+  - **It refuses more than it converts.** An app built in a factory function, passed to other code or registered on from several files is not converted at all. Middleware registered between routes, wildcard and pattern routes, guards the command cannot read, and middleware outside the [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) are left for a manual change. Most existing apps have one of these.
+  - Tested by running 77 fixture apps on Express and as migrated and comparing the responses, 71 of them one way each of registering a guard.
+- Exit code `3`: `migrate` left code for a manual change, so the app is not ready to deploy.
 
 *Express shim (`ingenium-compat`)*
 
@@ -69,6 +72,8 @@ has the details.
 - `ingenium-compat`: http-errors 5xx statuses are kept (`connect-timeout` answers 503, not 500). Loggers record no status for failed or unmatched requests instead of a wrong 200. `IngeniumCompatWarning` also fires for a rewritten `req.params`, and a `ctx.state.params` key is no longer put on `req`.
 - **`ctx.set()` refuses a header value that Node cannot send**: a control character, or one outside Latin-1 such as `✓`. It throws `IngeniumHeaderInjectionError` where the header is set. Until now the handler finished, Node refused the response, and the client got a bare 500 while hooks and logs had recorded the handler's status. Encode such values, for example with `encodeURIComponent`.
 - An app that registers `accessLog()`, `observeRequests()` or `tracing()` leaves the dispatch fast path, as an app with hooks does. Other apps are not affected.
+- **A route path that is not a string throws a `TypeError` at registration**, on the app, scopes and routers. A `RegExp` or an array, which Express accepts, used to be turned into text and registered as a route nobody asked for (`app.get(/re/, ...)` answered the path `/re`), so a guard ported that way protected nothing.
+- `ingenium-compat`: `req.hostname` keeps the brackets on an IPv6 address (`[::1]`) and is `undefined` when the request has no `Host` header, as under Express. It used to be `::1` and `localhost`.
 - `ingenium-cli`: an option that belongs to another command, as in `ingenium new x --write`, is an error (exit 2) instead of being ignored.
 - The package description no longer compares throughput with Hono and Fastify. The repo publishes no benchmark numbers.
 
@@ -84,7 +89,8 @@ has the details.
 
 - **A middleware that decides from `ctx.path` by hand can be bypassed with a doubled slash.** `//admin/x` reaches the route `/admin/x`, while `ctx.path.startsWith('/admin')` is false for it. This is not new in 0.0.8. Guards mounted on a prefix (`app.use('/admin', guard)`, scopes, mounted routers) are not affected. See [Guard by prefix](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/routing.md#guard-by-prefix-not-by-reading-the-path).
 - No middleware sees the final status of a request that no route answers: the 404 or 405 is decided after the middleware chain returns. `accessLog()` and `observeRequests()` see it; plain middleware and wrapped Express loggers do not.
-- `ingenium migrate` writes a helper file, `express-bridge`, into the project for what the shim does not do itself. It is not updated by `npm update`.
+- `ingenium migrate` writes a helper file, `express-bridge`, into the project for what the shim does not do itself. It is not updated by `npm update`. The command leaves a bridge file you have edited alone.
+- `ingenium migrate` reads the code, without type information and without running it. Its guard for a file or folder swapped while it runs narrows that race and does not close it: run it on a checkout only you can write to. It was tested on fixture apps against Express 4.22, not against Express 5 and not on real-world apps.
 - The typed client's error results are `unknown`, and its result types rest on trusting the server unless `validateResponse` is on.
 
 ## [0.0.7] - 2026-12-23

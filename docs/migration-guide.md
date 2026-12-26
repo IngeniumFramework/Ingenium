@@ -14,6 +14,13 @@ npx ingenium-cli migrate            # prints a report and a diff, writes nothing
 npx ingenium-cli migrate --write    # applies the diff
 ```
 
+**The command is experimental, and it refuses more than it converts.** It rewrites only
+what it can show stays as strict as it was. An app built in a factory function or
+registered on from several files, middleware registered between routes, and wildcard or
+pattern routes are left exactly as they were: the command lists them and exits with `3`.
+Most existing apps have at least one of these, so read the first run as a list of what
+to move by hand, with the mechanical part done where that was safe.
+
 It needs the `typescript` package to parse the project (plain JavaScript too) and takes
 the one the project has installed. See [`docs/api/cli.md`](api/cli.md#ingenium-migrate-dir)
 for the flags, the exit codes, and what the command reads, writes and executes.
@@ -161,7 +168,7 @@ code to `3`.
 | --- | --- |
 | `PATH_DECISION` | Code that decides something from `req.path`, `req.url`, `req.originalUrl` or `req.baseUrl`: a comparison, `startsWith()`, `includes()`, a regular expression, a `switch`, or handing the path to a function the command cannot read. This also goes for a function among the options of a middleware (`rateLimit({ skip: (req) => ... })`). Such a check sees the path as the client sent it, while the router does not, so `if (req.path.startsWith('/admin')) requireAuth(...)` can be walked around. Mount the middleware on the prefix instead, `app.use('/admin', guard)`, which is matched the way routes are. |
 | `ADDRESS_DECISION` | Code that decides something from `req.ip`, `req.ips` or the address of the socket. Express, listening on every interface, reports an IPv4 client as `::ffff:203.0.113.7`. Ingenium listens on `127.0.0.1` unless `listen()` is given a host and reports `203.0.113.7` there. A list written for one form does not match the other. |
-| `HOSTNAME_DECISION` | Code that decides something from `req.hostname` in another way than comparing it with one plain name. For a `Host` header that is an IPv6 address Express gives `[::1]` and the shim gives `::1`. `req.hostname === 'example.com'` is not affected and is converted. |
+| `HOSTNAME_DECISION` | Code that decides something from `req.hostname` in another way than comparing it with one plain name. Express and the shim give the same name for a well-formed `Host` header, `[::1]` with the brackets included. A malformed one (an IPv6 address without brackets, a name with two colons) is cut at a different colon, so a name on a list can match under one and not the other. `req.hostname === 'example.com'` is converted. |
 | `REQ_REWRITE` | Middleware that changes `req.method`, `req.url`, `req.originalUrl`, `req.path`, `req.baseUrl`, `req.query`, `req.params` or `req.headers`. Behind the shim every function gets its own copy of these, so what runs next sees what the client sent: a sanitizer is lost. Changes to `req.body` and properties you add (`req.user`) do carry over and are converted. |
 | `RES_REWRITE` | Middleware that replaces a part of `res`, such as `res.json = ...` to filter what is sent. Every function gets its own `res`, so the replacement is lost. |
 | `REQ_ESCAPES`, `RES_ESCAPES`, `DYNAMIC_MEMBER` | `req` is handed to code the command cannot read, collected with `...rest`, or read with a computed name, so the command cannot tell whether any of the above happens. The same for `res` in middleware that passes the request on. |
@@ -210,7 +217,7 @@ whole.
 | `REDIRECT_BODY` | Express 5 sends a whole HTML page with a redirect, to a client that accepts HTML. | The one paragraph that Express 4 sends. Status and `Location` are the same. |
 | `CONTENT_TYPE_CHARSET` | With `res.send()` of a string, a charset in the `Content-Type` is replaced by `utf-8`. A type that is not in lower case gets no charset from `res.set()`. `res.writeHead()` sends a type as written. | The charset you wrote is kept; a text type gets `; charset=utf-8` in all three cases. |
 | `REQ_ADDRESS_FORM`, `REQ_IPS` | `req.ip` is `::ffff:203.0.113.7` for an IPv4 client, because Express listens on every interface. `req.ips` is empty unless `trust proxy` is set. | `req.ip` is `203.0.113.7` while Ingenium listens on an IPv4 address, which is its default. `req.ips` holds the address of the client. This is for code that prints or stores the address; code that decides by it is not converted (`ADDRESS_DECISION`). |
-| `REQ_HOSTNAME_FORM` | `req.hostname` is `[::1]` for a `Host` header that is an IPv6 address. | `::1`. |
+| `REQ_HOSTNAME_FORM` | A malformed `Host` header (an IPv6 address without brackets, a name with two colons) is cut at its first colon. | It is cut at its last colon. A well-formed header gives the same name. |
 | `EMPTY_RESPONSE_HEADERS` | A 204 keeps a `Content-Length: 0` that code set (`cors` does, on preflight answers). | No `Content-Length` on a 204. |
 | `CLEAR_COOKIE_OPTIONS` | Express 4 applies `maxAge` and `expires` given to `res.clearCookie()`. | Ignored, as in Express 5. |
 | `RESPONSE_BUFFERED`, `RESPONSE_FRAMING` | `res.write()` and `res.writeHead()` send each piece as it is written, chunked. So does a compressed response. | The pieces are collected and sent with `Content-Length` when the response ends, or streamed once they pass 1 MiB. |
@@ -619,6 +626,19 @@ Once you have migrated, consider the native versions:
 - **No `next('route')` semantics.** Ingenium doesn't have Express's
   router-skip control flow. Use early `return` from a handler, branch
   inside one route, or split into separate routers.
+- **`app.listen(port)` listens on `127.0.0.1`, not on every interface.** Express
+  listens on every interface, so an app moved into a container, or reached from
+  another machine, stops answering until you pass the host:
+  `app.listen(port, '0.0.0.0')`. An address check changes with it: Express on
+  every interface reports an IPv4 client as `::ffff:203.0.113.7`, Ingenium on an
+  IPv4 host as `203.0.113.7`.
+- **A route path is one string.** `app.get(/^\/admin/, ...)` and
+  `app.get(['/a', '/b'], ...)` throw a `TypeError` at registration. Register each
+  path on its own and use `:name` and `*name` segments.
+- **The most specific route answers, not the first one registered.**
+  `app.get('*', requireAuth)` in front of other routes guards nothing here: a
+  request for `/admin/users` goes to the `/admin/users` route and never reaches
+  the wildcard. Put a guard in `app.use()` or on a prefix.
 - **Lazy composition, not frozen-after-listen.** You can `app.get(...)`
   after `app.listen(...)` and the next request will see it (a dirty flag
   triggers recomposition). Useful for tests; avoid in hot paths.

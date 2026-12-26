@@ -1311,7 +1311,7 @@ The [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs
 
 The main limits: a middleware cannot rewrite the request for the router (`req.url`, `req.method`), a mount path is not stripped from `req.url`, and error and 404 replies are written after the wrapped chain returns, so they are not compressed or logged with a status. How the shim works is in [COMPATIBILITY.md](https://github.com/IngeniumFramework/Ingenium/blob/main/packages/ingenium-compat/COMPATIBILITY.md). For new code the built-in equivalents avoid the extra layer.
 
-To move a whole Express app, `npx ingenium-cli migrate` rewrites it to run on Ingenium with your handlers unchanged behind the shim, and prints what is left to port and what answers differently. Nothing is written without `--write`. See the [migration guide](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/migration-guide.md#automated-migration-ingenium-migrate).
+To move a whole Express app, `npx ingenium-cli migrate` (experimental) rewrites it to run on Ingenium with your handlers unchanged behind the shim, and prints what is left to port and what answers differently. Nothing is written without `--write`. It converts only what it can show stays as strict as it was: an app built in a factory function, middleware registered between routes, and wildcard or pattern routes are left as they are, and the command exits with `3` and a list. Expect that on most existing apps. See the [migration guide](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/migration-guide.md#automated-migration-ingenium-migrate).
 
 ---
 
