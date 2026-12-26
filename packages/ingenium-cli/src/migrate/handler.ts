@@ -44,7 +44,25 @@ export interface HandlerVerdict {
   isAsync: boolean
   /** The function reads `req.query`, which Express 4 parses with `qs`. */
   readsQuery: boolean
+  /**
+   * The function needs more than `expressCompat()` gives it: `req.get()`,
+   * `res.cookie()`, or code the tool could not read that may need them.
+   */
+  needsBridge: boolean
+  /** The function calls `res.redirect()`. */
+  redirects: boolean
+  /** The function sets a `Content-Length` header by hand. */
+  setsContentLength: boolean
 }
+
+/** What the generated bridge adds to the shim's `req` and `res`. */
+const BRIDGE_ONLY: ReadonlySet<string> = new Set([
+  'req.get',
+  'req.header',
+  'res.cookie',
+  'res.clearCookie',
+  'res.contentType',
+])
 
 /**
  * Express and Node request members the shim does not have. Any other name is
@@ -67,7 +85,6 @@ const REQ_UNSUPPORTED: ReadonlySet<string> = new Set([
   'subdomains',
   'host',
   'next',
-  'connection',
   'trailers',
   'rawTrailers',
   'setTimeout',
@@ -125,15 +142,32 @@ const RES_SUPPORTED: ReadonlySet<string> = new Set([
   'uncork',
 ])
 
-/** `res.type()` shorthands that give the same header behind the shim as in Express. */
-const TYPE_SHORTHANDS: ReadonlySet<string> = new Set(['json', 'html', 'text', 'txt'])
+/** Methods of `res` that return `res`, so that a chain goes on. */
+const RES_CHAINABLE: ReadonlySet<string> = new Set([
+  'status',
+  'set',
+  'header',
+  'type',
+  'contentType',
+  'vary',
+  'append',
+  'cookie',
+  'clearCookie',
+  'links',
+  'location',
+  'attachment',
+  'setHeader',
+])
 
-/** Express appends `; charset=utf-8` to these when the app sets them without one. */
-function needsCharset(contentType: string): boolean {
-  const type = contentType.trim().toLowerCase()
-  if (type.includes('charset')) return false
-  return type.startsWith('text/') || type === 'application/json' || type === 'application/javascript'
-}
+/**
+ * `res.type()` shorthands that give the same header behind the shim as in
+ * Express. The shim also knows `js`, as `text/javascript`: that is what
+ * Express 5 answers, and Express 4 answers `application/javascript`.
+ */
+const TYPE_SHORTHANDS: ReadonlySet<string> = new Set(['json', 'html', 'text', 'txt', 'css', 'xml'])
+
+/** The types that Express and the shim both give a charset when the app names none. */
+const TEXTUAL_TYPE = /^text\/|^application\/(?:javascript|json)\s*(?:;|$)/
 
 const EXPRESS_REQ_NAME = /^_*(req|request)$/i
 const EXPRESS_RES_NAME = /^_*(res|resp|response)$/i
@@ -173,6 +207,9 @@ export function analyzeHandler(
 ): HandlerVerdict {
   const issues: Issue[] = []
   let readsQuery = false
+  let needsBridge = false
+  let redirects = false
+  let setsContentLength = false
   const add = (severity: Severity, code: string, node: TS.Node, message: string, doc: string): void => {
     issues.push({ code, severity, file: module.rel, line: lineOf(module, node), message, doc })
   }
@@ -232,25 +269,66 @@ export function analyzeHandler(
     )
   }
 
-  const contentTypeValue = (node: TS.Node, value: TS.Expression | undefined): void => {
+  /**
+   * A literal Content-Type in the two forms where the shim and Express still
+   * part ways. Everything else, a value the tool cannot read included, gets
+   * the same header from both.
+   */
+  const contentTypeValue = (node: TS.Node, value: TS.Expression | undefined, viaWriteHead = false): void => {
     const text = literalText(value)
-    if (text === undefined || needsCharset(text)) {
+    if (text === undefined) return
+    const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(text)?.[1]
+    const type = text.split(';')[0]!.trim()
+    if (charset !== undefined && charset.toLowerCase() !== 'utf-8') {
       add(
         'difference',
         'CONTENT_TYPE_CHARSET',
         node,
-        text === undefined
-          ? 'Content-Type is set from a value the tool cannot read. Express adds "; charset=utf-8" to text types that lack one; the shim sends the value as written.'
-          : `Content-Type "${text}" goes out without "; charset=utf-8". Express adds it; write it out here.`,
+        `Content-Type "${text}": when a string is sent with res.send(), Express replaces the charset with utf-8 (the body is encoded as UTF-8 either way). The shim keeps "${charset}".`,
+        DOCS.differences,
+      )
+    } else if (
+      type !== type.toLowerCase() &&
+      TEXTUAL_TYPE.test(type.toLowerCase()) &&
+      charset === undefined
+    ) {
+      add(
+        'difference',
+        'CONTENT_TYPE_CHARSET',
+        node,
+        `Content-Type "${text}" is not in lower case. Express then adds no charset when it is set (and lower-cases it in res.send()); the shim adds "; charset=utf-8" and keeps the spelling. Write it in lower case.`,
+        DOCS.differences,
+      )
+    } else if (viaWriteHead && charset === undefined && TEXTUAL_TYPE.test(type)) {
+      add(
+        'difference',
+        'CONTENT_TYPE_CHARSET',
+        node,
+        `res.writeHead() with Content-Type "${text}": Node sends it as written, the shim adds "; charset=utf-8".`,
         DOCS.differences,
       )
     }
   }
 
-  /** The first `res.write()` call, if any: the response is produced in pieces. */
+  const contentLengthIn = (object: TS.Expression | undefined): void => {
+    if (propertyNamed(object, 'content-length') !== undefined) setsContentLength = true
+  }
+
+  /** The first `res.write()` or `res.writeHead()` call, if any: the response is produced in pieces. */
   let writes: TS.Node | undefined
 
   const onRequestMember = (name: string, access: TS.Node): void => {
+    if (BRIDGE_ONLY.has(`req.${name}`)) needsBridge = true
+    if (name === 'ips') {
+      add(
+        'difference',
+        'REQ_IPS',
+        access,
+        "req.ips: Express gives an empty list unless 'trust proxy' is set. Behind the shim it holds the address of the client.",
+        DOCS.differences,
+      )
+      return
+    }
     if (REQ_UNSUPPORTED.has(name)) {
       add(
         'blocker',
@@ -311,6 +389,7 @@ export function analyzeHandler(
       )
       return
     }
+    if (BRIDGE_ONLY.has(`res.${name}`)) needsBridge = true
     if (call === undefined) return
     const args = call.arguments
     switch (name) {
@@ -318,22 +397,27 @@ export function analyzeHandler(
         writes ??= access
         break
       }
+      case 'writeHead': {
+        writes ??= access
+        for (const arg of args) {
+          const property = propertyNamed(arg, 'content-type')
+          if (property !== undefined && ts.isPropertyAssignment(property)) {
+            contentTypeValue(access, property.initializer, true)
+          }
+          contentLengthIn(arg)
+        }
+        break
+      }
       case 'redirect': {
-        if (args.some((arg) => literalText(arg) === 'back')) {
+        redirects = true
+        // Express 5 dropped the special case and redirects to the literal "back", as the shim does.
+        if (context.expressMajor !== 5 && args.some((arg) => literalText(arg) === 'back')) {
           add(
             'blocker',
             'RES_REDIRECT_BACK',
             access,
-            'res.redirect("back") is an Express 4 special case the shim does not have.',
+            'res.redirect("back") is an Express 4 special case (the Referer header) that the shim does not have.',
             DOCS.responses,
-          )
-        } else {
-          add(
-            'difference',
-            'REDIRECT_BODY',
-            access,
-            'res.redirect(): status and Location are the same; Express also sends a short "Redirecting to" body with Content-Type and Vary: Accept, the shim sends an empty body.',
-            DOCS.differences,
           )
         }
         break
@@ -374,15 +458,16 @@ export function analyzeHandler(
       case 'contentType': {
         const text = literalText(args[0])
         if (text !== undefined && TYPE_SHORTHANDS.has(text)) break
+        if (text === 'js' && context.expressMajor === 5) break
         if (text !== undefined && text.includes('/')) {
-          if (needsCharset(text)) contentTypeValue(access, args[0])
+          contentTypeValue(access, args[0])
           break
         }
         add(
           'blocker',
           'RES_TYPE_LOOKUP',
           access,
-          `res.${name}(${text === undefined ? '...' : `"${text}"`}): Express looks the name up in its MIME table; the shim only knows json, html, text and txt and sends application/octet-stream for the rest. Pass the full type, such as "image/png".`,
+          `res.${name}(${text === undefined ? '...' : `"${text}"`}): Express looks the name up in its MIME table. The shim carries none: it knows html, text, txt, css, json and xml (and js, as text/javascript) and sends application/octet-stream for the rest. Pass the full type, such as "image/png".`,
           DOCS.responses,
         )
         break
@@ -391,27 +476,16 @@ export function analyzeHandler(
       case 'header':
       case 'setHeader':
       case 'append': {
-        if (literalText(args[0])?.toLowerCase() === 'content-type') {
+        const header = literalText(args[0])?.toLowerCase()
+        if (header === 'content-length') setsContentLength = true
+        if (header === 'content-type') {
           contentTypeValue(access, args[1])
         } else {
+          contentLengthIn(args[0])
           const property = propertyNamed(args[0], 'content-type')
-          if (property !== undefined) {
-            contentTypeValue(access, ts.isPropertyAssignment(property) ? property.initializer : undefined)
+          if (property !== undefined && ts.isPropertyAssignment(property)) {
+            contentTypeValue(access, property.initializer)
           }
-        }
-        break
-      }
-      case 'sendStatus': {
-        const status = args[0]
-        const code = status !== undefined && ts.isNumericLiteral(status) ? Number(status.text) : undefined
-        if (code === undefined || code === 204 || code === 304) {
-          add(
-            'difference',
-            'SENDSTATUS_CONTENT_TYPE',
-            access,
-            'res.sendStatus() for 204 or 304: Express sends no Content-Type, the shim sends "text/plain; charset=utf-8". The status and the empty body are the same.',
-            DOCS.differences,
-          )
         }
         break
       }
@@ -436,6 +510,21 @@ export function analyzeHandler(
     const member = which === 'req' ? onRequestMember : onResponseMember
     if (ts.isPropertyAccessExpression(parent) && parent.expression === current) {
       member(parent.name.text, parent)
+      // `res.status(404).render('x')`: what follows a call that returns res is a member of res as well.
+      let access: TS.PropertyAccessExpression = parent
+      while (which === 'res' && RES_CHAINABLE.has(access.name.text)) {
+        const call = access.parent
+        if (call === undefined || !ts.isCallExpression(call) || call.expression !== access) break
+        const following = call.parent
+        if (
+          following === undefined ||
+          !ts.isPropertyAccessExpression(following) ||
+          following.expression !== call
+        )
+          break
+        member(following.name.text, following)
+        access = following
+      }
       return
     }
     if (ts.isElementAccessExpression(parent) && parent.expression === current) {
@@ -497,7 +586,6 @@ export function analyzeHandler(
     }
   }
 
-  let plainNext = 0
   const onNextReference = (id: TS.Identifier): void => {
     const parent = id.parent
     if (ts.isCallExpression(parent) && parent.expression === id) {
@@ -512,7 +600,6 @@ export function analyzeHandler(
           DOCS.gotchas,
         )
       } else if (arg === undefined) {
-        plainNext++
         if (context.role === 'terminal') {
           add(
             'difference',
@@ -591,7 +678,7 @@ export function analyzeHandler(
         'difference',
         'RESPONSE_BUFFERED',
         writes,
-        'res.write(): behind the shim the pieces are collected and sent together when the response ends (or once they pass 1 MiB), with Content-Length instead of chunked encoding. A client that waits for the first piece waits for all of them.',
+        'res.write() and res.writeHead(): behind the shim the pieces are collected and sent together when the response ends (or once they pass 1 MiB), with Content-Length instead of chunked encoding. A client that waits for the first piece waits for all of them.',
         DOCS.limits,
       )
     }
@@ -599,7 +686,16 @@ export function analyzeHandler(
 
   const isAsync =
     (ts.getCombinedModifierFlags(fn as unknown as TS.Declaration) & ts.ModifierFlags.Async) !== 0
-  return { issues, isAsync, readsQuery }
+  // Code the tool did not follow may use anything, so it gets everything.
+  const unread = issues.some((issue) => ['REQ_ESCAPES', 'RES_ESCAPES', 'DYNAMIC_MEMBER'].includes(issue.code))
+  return {
+    issues,
+    isAsync,
+    readsQuery,
+    needsBridge: needsBridge || unread,
+    redirects,
+    setsContentLength,
+  }
 }
 
 /** An identifier that reads a variable, as opposed to naming a property or declaring something. */

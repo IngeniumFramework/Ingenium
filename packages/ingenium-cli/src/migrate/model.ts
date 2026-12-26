@@ -28,6 +28,7 @@ export interface Finding {
 const REPO = 'https://github.com/IngeniumFramework/Ingenium/blob/main'
 const GUIDE = `${REPO}/docs/migration-guide.md`
 const COMPAT = `${REPO}/packages/ingenium-compat/COMPATIBILITY.md`
+const SUPPORT = `${REPO}/docs/express-middleware-support.md`
 
 export const DOCS = {
   migrate: `${GUIDE}#automated-migration-ingenium-migrate`,
@@ -45,7 +46,8 @@ export const DOCS = {
   compat: `${GUIDE}#express-style-middleware-via-the-compat-shim`,
   gotchas: `${GUIDE}#things-that-look-the-same-but-arent`,
   shutdown: `${GUIDE}#graceful-shutdown`,
-  matrix: `${COMPAT}#matrix`,
+  supportTable: `${SUPPORT}#the-table`,
+  errorReplies: `${SUPPORT}#replies-written-by-the-error-boundary`,
   limits: `${COMPAT}#limits`,
   app: `${REPO}/docs/api/app.md`,
 } as const
@@ -63,39 +65,72 @@ export const NAMES = {
   bridge: 'expressBridge',
 } as const
 
-/** Middleware the compat package tests end to end (COMPATIBILITY.md, "Matrix"). */
+/**
+ * Middleware that the compat package compares with Express, package by
+ * package (docs/express-middleware-support.md, "The table"). Anything else is
+ * wrapped and listed for review.
+ */
 export const VERIFIED_MIDDLEWARE: ReadonlySet<string> = new Set([
   'cors',
   'helmet',
-  'cookie-parser',
-  'morgan',
-  'express-rate-limit',
-  'compression',
   'body-parser',
+  'cookie-parser',
   'express-session',
+  'cookie-session',
+  'compression',
+  'morgan',
+  'pino-http',
   'multer',
-  'passport',
+  'express-fileupload',
+  'express-validator',
+  'express-rate-limit',
+  'express-slow-down',
   'serve-static',
+  'serve-favicon',
+  'http-proxy-middleware',
+  'passport',
+  'passport-local',
+  'passport-jwt',
+  'response-time',
+  'connect-timeout',
+  'vhost',
 ])
 
 /**
- * Middleware whose whole job is to rewrite `req.method`, `req.url`, `req.query`
- * or `req.headers`. Behind the shim it runs without an error and changes
- * nothing (COMPATIBILITY.md, "Limits"), so wrapping it would be the silent
- * change this command exists to prevent.
+ * Middleware that must not be wrapped, with what happens if it is. The first
+ * three exist to rewrite `req.method`, `req.url`, `req.query` or
+ * `req.headers`: behind the shim they run without an error and change nothing
+ * (COMPATIBILITY.md, "Limits"), which is the silent change this command exists
+ * to prevent. The last is error middleware, which `expressCompat()` refuses.
  */
-export const REWRITING_MIDDLEWARE: ReadonlySet<string> = new Set([
-  'method-override',
-  'hpp',
-  'express-mongo-sanitize',
-])
+export const UNSUPPORTED_MIDDLEWARE: Readonly<Record<string, string>> = {
+  'method-override':
+    'works by rewriting the request. Behind the shim it runs without an error and changes nothing: the route was chosen before any middleware ran. Send the real method.',
+  hpp: 'works by rewriting req.query. Behind the shim it runs without an error and changes nothing. Do the same check in an Ingenium middleware.',
+  'express-mongo-sanitize':
+    'works by rewriting the request. Behind the shim it runs without an error and changes nothing. Do the same check in an Ingenium middleware.',
+  errorhandler:
+    'is error middleware, which expressCompat() refuses with a TypeError at startup. Use app.onError((err, ctx) => ...).',
+}
 
 /**
- * Middleware that patches `res.write` and `res.end` to change the response on
- * its way out. The shim replays what the routes wrote through it, but not what
- * Ingenium's own error boundary writes.
+ * Where a supported package answers differently behind the shim, in the words
+ * of its row in the support table. `compression` is not here: what it does not
+ * see is the same for every app and is reported once (ERROR_BOUNDARY_REPLIES).
  */
-export const RESPONSE_TRANSFORMERS: ReadonlySet<string> = new Set(['compression', 'express-session'])
+export const MIDDLEWARE_CAVEATS: Readonly<Record<string, string>> = {
+  'express-session':
+    'after session.destroy(), req.session is still the destroyed object until the request is over. Express deletes it.',
+  'cookie-session':
+    'its Set-Cookie is written around res. The shim supports that through Node internals and warns (IngeniumCompatWarning) on a Node version where it does not work.',
+  morgan:
+    'a request that Ingenium answers itself (its own 404, 405 or 500, or an error raised inside app.use() middleware) is logged with "-" for the status and for every :res[...] token.',
+  'pino-http':
+    'a request that Ingenium answers itself (its own 404, 405 or 500, or an error raised inside app.use() middleware) is logged as errored or aborted, with statusCode null.',
+  'express-validator':
+    'validation works, and a sanitized req.body reaches the handler. A sanitized req.query or req.params (toInt(), trim()) does not: every wrapped function gets its own copy of both.',
+  'http-proxy-middleware': 'HTTP requests only. WebSocket upgrades do not pass through middleware.',
+}
 
 /** The native replacement the migration guide names for a package, if any. */
 export const NATIVE_EQUIVALENT: Readonly<Record<string, string>> = {
@@ -108,6 +143,8 @@ export const NATIVE_EQUIVALENT: Readonly<Record<string, string>> = {
   multer: 'ctx.body.multipart()',
   csurf: 'ingenium.csrf()',
   passport: 'ingenium-auth',
+  'passport-jwt': 'ingenium-auth',
+  'connect-timeout': 'requestTimeoutMs',
 }
 
 /** Ingenium's default `maxRequestBytes`. A body parser configured above it is capped by it. */

@@ -1,11 +1,14 @@
 // The module `ingenium migrate` adds to a migrated project.
 //
-// `expressCompat` is built for middleware: its `req` has no `params`, its
-// `res` has no `cookie()`, and it knows nothing about the mount path Express
-// strips before calling a mounted middleware. A route handler needs all three.
-// Rather than rewrite handler bodies (which is the manual stage), the command
-// writes this one file next to the app. It is plain code in the user's
-// project: visible in review, and deleted once the last handler is native.
+// `expressCompat` wraps one middleware and stops there. Four things an Express
+// app relies on are outside its scope: `req.get()` and `res.cookie()`, the
+// mount path that Express strips before it calls a mounted middleware,
+// middleware registered after the routes, and error middleware. Rather than
+// rewrite handler bodies (which is the manual stage), the command writes this
+// one file next to the app, and only when the app needs one of the four: a
+// handler that uses nothing else is wrapped with `expressCompat` alone. The
+// file is plain code in the user's project: visible in review, and deleted
+// once nothing imports it.
 
 import { BRIDGE_MARKER } from './model.ts'
 
@@ -21,10 +24,9 @@ const TEMPLATE = `${BRIDGE_MARKER}
 //
 // Runs Express-style (req, res, next) code on Ingenium while it waits to be
 // ported to native handlers. Everything goes through expressCompat() from
-// ingenium-compat. This file adds what a route handler needs on top of what
-// that gives a middleware: req.params, req.get(), res.cookie(), the mount path
-// Express strips from req.url, and the Express rules for what runs when no
-// route answered and when something failed.
+// ingenium-compat. This file adds the four things that function leaves out:
+// req.get() and res.cookie(), the mount path Express strips from req.url,
+// middleware registered after the routes, and error middleware.
 /* eslint-disable */
 import { IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } from 'ingenium'
 /*:: import type { IngeniumContext } from 'ingenium' */
@@ -35,7 +37,7 @@ import { expressCompat } from 'ingenium-compat'
 /*:: type Bridged = (ctx: IngeniumContext<any>, next?: Next) => Promise<void> */
 /*:: interface Boundary { fallbacks: Bridged[]; errors: ExpressFunction[] } */
 
-// Not enumerable: expressCompat copies every enumerable property a middleware
+// Not enumerable: expressCompat moves every enumerable property a middleware
 // leaves on req into ctx.state, and these are not request state.
 function hidden(target /*: any */, name /*: string */, value /*: unknown */) /*: void */ {
   Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: false })
@@ -84,14 +86,8 @@ function serializeCookie(name /*: string */, value /*: string */, options /*: an
   return out
 }
 
-function augment(req /*: any */, res /*: any */, ctx /*: IngeniumContext<any> */) /*: void */ {
-  // body-parser 2, which is express.json() in Express 5, asks the on-finished
-  // package whether the request is already over, and that looks at
-  // req.socket.readable. The shim's socket has no such field, which reads as
-  // "over", and the parser would skip every body.
-  if (req.socket && req.socket.readable === undefined) req.socket.readable = true
-  // A copy: Express hands out a plain object the handler may change.
-  hidden(req, 'params', { ...ctx.params })
+// What the shim's req and res lack and Express handlers commonly use.
+function augment(req /*: any */, res /*: any */) /*: void */ {
   const header = (name /*: string */) /*: unknown */ => {
     if (typeof name !== 'string') throw new TypeError('name must be a string to req.get')
     const key = name.toLowerCase()
@@ -153,7 +149,7 @@ export function handler(fn /*: ExpressFunction */) /*: Bridged */ {
   }
   return (ctx, next) =>
     run(ctx, next || fallthrough, (req, res, done) => {
-      augment(req, res, ctx)
+      augment(req, res)
       return fn(req, res, done)
     })
 }
@@ -174,7 +170,7 @@ export function mount(prefix /*: string */, fn /*: ExpressFunction | Router */) 
     run(ctx, next || fallthrough, (req, res, done) => {
       const url /*: string */ = req.url
       const after = url.charAt(base.length)
-      augment(req, res, ctx)
+      augment(req, res)
       // Ingenium also applies a prefix to a path spelled with escapes, dot
       // segments or another case. Express strips only what matches literally.
       // Either way fn runs: skipping it here could skip an auth check for a
@@ -281,7 +277,7 @@ async function runErrorHandlers(list /*: ExpressFunction[] */, index /*: number 
   const passed = new IngeniumNotFoundError()
   try {
     await run(ctx, () => Promise.reject(passed), (req, res, done) => {
-      augment(req, res, ctx)
+      augment(req, res)
       return fn(expressError(err), req, res, done)
     })
   } catch (thrown) {

@@ -49,8 +49,7 @@
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "express": "^4.21.0",
-    "helmet": "^7.1.0",
-    "on-finished": "^2.4.1",
+    "helmet": "^8.3.1",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0",
     "vitest": "^4.1.12"
