@@ -34,6 +34,7 @@ on:
           - ingenium-bun
           - ingenium-cli
           - ingenium-compat
+          - ingenium-otel
           - ingenium-redis
 
 permissions: {}
@@ -83,7 +84,7 @@ jobs:
           PKG: ${{ inputs.package }}
         run: |
           case "$PKG" in
-            ingenium|ingenium-auth|ingenium-bun|ingenium-cli|ingenium-compat|ingenium-redis) ;;
+            ingenium|ingenium-auth|ingenium-bun|ingenium-cli|ingenium-compat|ingenium-otel|ingenium-redis) ;;
             *) echo "::error::Unknown package."; exit 1 ;;
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

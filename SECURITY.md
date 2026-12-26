@@ -59,7 +59,7 @@ In scope:
 
 - The packages published from this repository
   (`ingenium`, `ingenium-auth`, `ingenium-bun`, `ingenium-cli`,
-  `ingenium-compat`, `ingenium-redis`).
+  `ingenium-compat`, `ingenium-otel`, `ingenium-redis`).
 - The CLI and its scaffolded templates.
 - Documentation that asserts security behavior (e.g. `sessionMiddleware`
   signing, `cors` defaults, `rateLimit` key generation).

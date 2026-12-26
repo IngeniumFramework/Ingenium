@@ -18,7 +18,7 @@ const REPO = join(dirname(GATE), '..', '..')
 const scratch = mkdtempSync(join(tmpdir(), 'check-tarball-'))
 after(() => rmSync(scratch, { recursive: true, force: true }))
 
-const LIBRARIES = ['ingenium', 'ingenium-auth', 'ingenium-bun', 'ingenium-compat', 'ingenium-redis']
+const LIBRARIES = ['ingenium', 'ingenium-auth', 'ingenium-bun', 'ingenium-compat', 'ingenium-otel', 'ingenium-redis']
 const LIBRARY_FILES = [
   'LICENSE',
   'README.md',
@@ -34,7 +34,16 @@ const LIBRARY_FILES = [
   'src/transport/http2-helpers.ts',
 ]
 const CLI_FILES = ['LICENSE', 'README.md', 'bin/ingenium.mjs', 'dist/cli.js', 'package.json']
-const filesOf = (name) => (name === 'ingenium-cli' ? CLI_FILES : LIBRARY_FILES)
+// The core package has a second entry point, `ingenium/client`.
+const CORE_FILES = [
+  ...LIBRARY_FILES,
+  'dist/client.cjs',
+  'dist/client.d.cts',
+  'dist/client.d.ts',
+  'dist/client.js',
+]
+const filesOf = (name) =>
+  name === 'ingenium-cli' ? CLI_FILES : name === 'ingenium' ? CORE_FILES : LIBRARY_FILES
 
 let counter = 0
 function run(name, { files = filesOf(name), edit, shape = (info) => [info] } = {}) {
@@ -78,6 +87,7 @@ fails('dist/index.d.ts missing', AUTH, without('dist/index.d.ts'), /missing entr
 fails('dist/index.d.cts missing', AUTH, without('dist/index.d.cts'), /missing entry point: dist\/index\.d\.cts/)
 fails('whole dist/ missing', AUTH, without('dist/'), /missing entry point: dist\/index\.js/)
 fails('cli: bin target missing', 'ingenium-cli', { files: CLI_FILES.filter((f) => f !== 'bin/ingenium.mjs') }, /missing entry point: bin\/ingenium\.mjs/)
+fails('core: the client entry point missing', 'ingenium', { files: LIBRARY_FILES }, /missing entry point: dist\/client\.js/)
 fails('exports pattern that matches no file', AUTH, {
   edit: (pkg) => { pkg.exports['./x/*'] = './dist/x/*.js' },
 }, /no file matches entry point: dist\/x\/\*\.js/)

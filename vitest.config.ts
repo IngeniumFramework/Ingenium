@@ -12,6 +12,9 @@ export default defineConfig({
       'ingenium-cli': here('./packages/ingenium-cli/src/cli.ts'),
       'ingenium-redis': here('./packages/ingenium-redis/src/index.ts'),
       'ingenium-auth': here('./packages/ingenium-auth/src/index.ts'),
+      'ingenium-otel': here('./packages/ingenium-otel/src/index.ts'),
+      // Before `ingenium`: an alias also matches as a path prefix.
+      'ingenium/client': here('./packages/ingenium/src/client/index.ts'),
       ingenium: here('./packages/ingenium/src/index.ts'),
     },
   },

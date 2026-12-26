@@ -5,7 +5,9 @@
     "baseUrl": ".",
     "paths": {
       "ingenium": ["./packages/ingenium/src/index.ts"],
+      "ingenium/client": ["./packages/ingenium/src/client/index.ts"],
       "ingenium/*": ["./packages/ingenium/src/*"],
+      "ingenium-otel": ["./packages/ingenium-otel/src/index.ts"],
       "ingenium-compat": ["./packages/ingenium-compat/src/index.ts"],
       "ingenium-bun": ["./packages/ingenium-bun/src/index.ts"],
       "ingenium-cli": ["./packages/ingenium-cli/src/cli.ts"],
@@ -16,6 +18,8 @@
   "include": [
     "packages/ingenium/src/**/*",
     "packages/ingenium/test/**/*",
+    "packages/ingenium-otel/src/**/*",
+    "packages/ingenium-otel/test/**/*",
     "packages/ingenium-compat/src/**/*",
     "packages/ingenium-compat/test/**/*",
     "packages/ingenium-bun/src/**/*",
