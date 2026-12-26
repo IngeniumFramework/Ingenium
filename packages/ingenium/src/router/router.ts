@@ -145,6 +145,7 @@ export class Router {
   method(method: HttpMethod, path: string, handler: IngeniumHandler): this
   method(method: HttpMethod, path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this
   method(method: HttpMethod, path: string, ...args: [...IngeniumMiddleware[], IngeniumHandler]): this {
+    assertRoutePath(method, path)
     if (args.length === 0) {
       throw new TypeError(`Router.${method.toLowerCase()}('${path}'): handler is required`)
     }
@@ -244,6 +245,24 @@ function normalizePrefix(p: string): string {
   if (out[0] !== '/') out = '/' + out
   if (out.length > 1 && out[out.length - 1] === '/') out = out.slice(0, -1)
   return out
+}
+
+/**
+ * Express takes a RegExp or an array of paths where Ingenium takes one string.
+ * Turned into text they become a route nobody asked for (`/re/` matches the
+ * literal path `/re`), so a guard ported from Express would register and
+ * protect nothing. Registration is the only point where that is visible, hence
+ * a throw there and not a 404 later.
+ *
+ * @internal
+ */
+export function assertRoutePath(method: string, path: unknown): asserts path is string {
+  if (typeof path === 'string') return
+  const got = Array.isArray(path) ? 'an array' : Object.prototype.toString.call(path).slice(8, -1)
+  throw new TypeError(
+    `${method.toLowerCase()}(): the path must be a string, got ${got}. ` +
+      `Register each path on its own; use ':name' and '*name' segments in place of a pattern.`,
+  )
 }
 
 function normalizePath(p: string): string {

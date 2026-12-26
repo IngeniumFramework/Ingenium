@@ -22,7 +22,7 @@ import type {
   IngeniumPlugin,
   PluginTarget,
 } from './plugin/types.ts'
-import { RouteBuilder, Router, flattenRouter } from './router/router.ts'
+import { RouteBuilder, Router, assertRoutePath, flattenRouter } from './router/router.ts'
 import { ScopedApp } from './app/scope.ts'
 import { registerAfter, registerBefore } from './sinatra/filters.ts'
 import {
@@ -778,6 +778,7 @@ export class IngeniumApp implements PluginTarget {
     ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   method(method: HttpMethod, path: string, ...args: VerbArgs): this {
+    assertRoutePath(method, path)
     if (args.length === 0) {
       throw new TypeError(`IngeniumApp.${method.toLowerCase()}('${path}'): handler is required`)
     }

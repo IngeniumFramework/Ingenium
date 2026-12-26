@@ -43,7 +43,7 @@
 import type { RouteSchemaOptions, SchemaHandler } from '../router/route-schema.ts'
 import type { IngeniumApp } from '../app.ts'
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
-import { RouteBuilder, type Router } from '../router/router.ts'
+import { RouteBuilder, assertRoutePath, type Router } from '../router/router.ts'
 import type { HttpMethod, ScopedParams } from '../router/types.ts'
 import type {
   EagerDecorator,
@@ -317,6 +317,7 @@ export class ScopedApp implements PluginTarget {
     ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
   method(method: HttpMethod, path: string, ...args: unknown[]): this {
+    assertRoutePath(method, path)
     const absolute = joinScopePath(this._prefix, path)
     // Delegate to the underlying app — which already validates handler-is-
     // function and middleware-is-function (via Router), and sets dirty.

@@ -61,6 +61,8 @@ app.use('/admin', requireAdmin)
 
 `:` and `*` have a meaning only at the start of a segment. `/v:version` and `/things:batchGet` are literal paths without params.
 
+A path is one string. A `RegExp` or an array of paths, which Express accepts, throws a `TypeError` at registration: turned into text it would become a route nobody asked for, and a guard registered that way would protect nothing.
+
 | Token | Meaning | `params` value |
 |---|---|---|
 | `/static` | Literal segment. | n/a |
