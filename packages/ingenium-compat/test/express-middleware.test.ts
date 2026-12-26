@@ -137,6 +137,8 @@ describe('morgan', () => {
     // middleware has unwound, so morgan prints its "no response" placeholder.
     expect(lines[0]).toBe('GET /ok 201')
     expect(lines[1]).toBe('GET /boom -')
+    // The same goes for a request no route answers: its 404 does not exist yet.
+    expect(lines[2]).toBe('GET /missing -')
     expect(lines).toHaveLength(3)
   })
 })

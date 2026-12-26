@@ -39,16 +39,29 @@ native handlers and native middleware run at full speed.
 
 ## Supported middleware
 
-`cors`, `helmet`, `cookie-parser`, `morgan`, `express-rate-limit`,
-`compression`, `body-parser`, `express-session`, `multer`, `serve-static` and
-`passport.initialize` are verified end-to-end. `passport.authenticate` is
-partially supported (session-backed strategies need a session store).
+The [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md)
+lists 26 packages with the version tested and one of three results: works,
+works with a caveat, or not supported. Each row is backed by a test that runs
+the same middleware under Express and under the shim and compares the replies.
+
+In short: `cors`, `helmet`, `body-parser`, `cookie-parser`, `multer`,
+`express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`,
+`response-time`, `connect-timeout`, `vhost`, `passport`, `passport-local` and
+`passport-jwt` work. `express-session`, `cookie-session`, `compression`, `morgan`,
+`pino-http`, `express-validator`, `serve-static` and `http-proxy-middleware` work
+with a caveat that the table states. `method-override` and error-handling
+middleware such as `errorhandler` are not supported.
 
 ## Errors
 
 `next(err)`, a throw and a rejected promise all reach `app.onError`. A 4xx error made
 by `http-errors`, which `body-parser` and others use, arrives as an `IngeniumError`
-with the same status. The original error is in `err.cause`.
+with the same status. So does a 5xx other than 500 (the 503 of `connect-timeout`),
+with the standard reason phrase in place of its message. The original error is in
+`err.cause`.
+
+An Express error-handling middleware, `(err, req, res, next)`, cannot be wrapped:
+`expressCompat()` throws when it is given one. Use `app.onError`.
 
 ## When a request ends early
 
@@ -59,16 +72,21 @@ handler itself is not cancelled, as with `requestTimeoutMs`.
 
 ## What does not carry over
 
-Properties a middleware adds to `req` (`req.user`, `req.body`, `req.cookies`) are
-copied into `ctx.state`. Changes to `req.method`, `req.url`, `req.query` and
-`req.headers` are not: Ingenium handlers read those from `ctx`, which keeps what the
-client sent. A middleware that sanitizes by deleting keys from `req.query`, or
-`method-override`, therefore runs without an error and has no effect. Do that work
-in an Ingenium middleware. Outside production the first such change emits an
-`IngeniumCompatWarning`.
+Properties a middleware adds to `req` (`req.user`, `req.body`, `req.session`) live
+in `ctx.state`, and are shared with it: `ctx.state.session.regenerate()` and
+`ctx.state.login(user, cb)` in a handler work as `req.session.regenerate()` and
+`req.login()` do under Express. Changes to `req.method`, `req.url`, `req.query`,
+`req.params` and `req.headers` are not carried over: Ingenium handlers read those
+from `ctx`, which keeps what the client sent. A middleware that sanitizes by
+deleting keys from `req.query`, or `method-override`, therefore runs without an
+error and has no effect. Do that work in an Ingenium middleware. Outside production
+the first such change emits an `IngeniumCompatWarning`.
 
-See [`COMPATIBILITY.md`](./COMPATIBILITY.md) for the full matrix, per-middleware
-notes, the other limits, and how the shim works.
+A path given to `app.use(path, expressCompat(mw))` is not stripped from `req.url`,
+as Express would do.
+
+See [`COMPATIBILITY.md`](./COMPATIBILITY.md) for the other limits and how the shim
+works.
 
 ## Exports
 
@@ -79,7 +97,7 @@ notes, the other limits, and how the shim works.
 | `ExpressCompatOptions` | type | Options bag (see below). |
 | `createReqShim` / `IngeniumReqShim` | function / class | The `Readable` request shim wired to the context (advanced/testing use). |
 | `createResShim` / `IngeniumResShim` | function / class | The `Writable` response shim wired to the context. |
-| `syncReqStateBack` | function | Mirror `req.*` mutations back into `ctx.state`. |
+| `syncReqStateBack` | function | Move what a middleware added to `req` into `ctx.state`. |
 
 `ExpressCompatOptions` currently only carries `allowKnownBroken?: boolean`, which
 is **deprecated and ignored** — the shims are now real Node streams, so the

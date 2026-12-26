@@ -1,8 +1,8 @@
 /**
  * What happens to the parts of the request an Express middleware rewrites.
  * New properties (`req.user`, `req.body`) reach `ctx.state`. The request line,
- * the query and the headers do not reach the context, which is a documented
- * limit, and in development the first such change says so.
+ * the query, the route params and the headers do not reach the context, which
+ * is a documented limit, and in development the first such change says so.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IngeniumContext } from 'ingenium'
@@ -25,6 +25,7 @@ function makeCtx(): IngeniumContext {
   ctx.path = '/search'
   ctx.rawQuery = 'q=1&$where=x'
   ctx.headers = { 'x-user': 'attacker', accept: '*/*' }
+  ctx.params = { id: '42' }
   return ctx
 }
 
@@ -57,6 +58,7 @@ const REWRITES: [what: string, field: string, mw: ExpressMiddleware][] = [
   ['reassigns req.headers', 'req.headers', (req, _res, next) => { req.headers = {}; next() }],
   ['rewrites req.url', 'req.url', (req, _res, next) => { req.url = '/search?q=1'; next() }],
   ['overrides req.method', 'req.method', (req, _res, next) => { req.method = 'DELETE'; next() }],
+  ['converts a route param', 'req.params', (req, _res, next) => { req.params.id = Number(req.params.id); next() }],
 ]
 
 describe('a middleware that rewrites the request', () => {
@@ -66,6 +68,7 @@ describe('a middleware that rewrites the request', () => {
     expect(ctx.url).toBe('/search?q=1&$where=x')
     expect([...ctx.query.keys()]).toEqual(['q', '$where'])
     expect(ctx.headers['x-user']).toBe('attacker')
+    expect(ctx.params).toEqual({ id: '42' })
   })
 
   it.each(REWRITES)('%s: says in development that the change is lost', async (_what, field, mw) => {
@@ -102,12 +105,13 @@ describe('a middleware that rewrites the request', () => {
 
 describe('a middleware that leaves the request alone', () => {
   it.each<[string, ExpressMiddleware]>([
-    ['only reads', (req, _res, next) => { void req.query.q; void req.headers.accept; void req.url; next() }],
+    ['only reads', (req, _res, next) => { void req.query.q; void req.headers.accept; void req.url; void req.params.id; next() }],
     ['adds its own properties', (req, _res, next) => { req.user = { id: 1 }; req.body = { a: 1 }; next() }],
     ['sets response headers', (_req, res, next) => { res.setHeader('x-frame-options', 'DENY'); next() }],
     ['assigns the values back unchanged', (req, _res, next) => {
       req.query = { ...req.query }
       req.headers = { ...req.headers }
+      req.params = { ...req.params }
       req.url = String(req.url)
       next()
     }],

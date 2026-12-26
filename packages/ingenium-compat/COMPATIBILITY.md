@@ -3,35 +3,24 @@
 `ingenium-compat` lets you wrap Express-style `(req, res, next)` middleware
 with `expressCompat()` and run it inside an Ingenium middleware chain.
 
-As of this release the shims are **real Node streams** — `req` extends
-`stream.Readable`, `res` extends `stream.Writable` (and is therefore a real
-`EventEmitter`) — wired directly to the `IngeniumContext`. That makes Express
-middleware a genuine drop-in: the body-reading and response-transforming
-middleware that previously could not work now work end-to-end, verified in
-`packages/ingenium-compat/test/e2e.test.ts`.
+The shims are **real Node streams**: `req` extends `stream.Readable`, `res`
+extends `stream.Writable` (and is therefore a real `EventEmitter`), wired
+directly to the `IngeniumContext`. Body-reading and response-transforming
+middleware work end to end.
 
-## Status legend
+## Which middleware works
 
-- **Supported** — works end-to-end.
-- **Partial** — works for the common path but has at least one gap callers
-  should know about.
+See the [support table](../../docs/express-middleware-support.md). It has one
+row per package and version tested (26 packages, among them `cors`, `helmet`,
+`body-parser`, `express-session`, `compression`, `morgan`, `multer`,
+`express-rate-limit`, `serve-static`, `http-proxy-middleware` and Passport),
+and says for each whether it works, works with a caveat, or is not supported.
 
-## Matrix
-
-| Middleware            | Status      | Notes |
-|-----------------------|-------------|-------|
-| `cors`                | Supported   | Simple requests + OPTIONS preflight both verified. |
-| `helmet`              | Supported   | All default headers (X-Content-Type-Options, X-Frame-Options, CSP, HSTS, etc.) land on the response. |
-| `cookie-parser`       | Supported   | `req.cookies` is mirrored back into `ctx.state.cookies` for downstream Ingenium middleware. |
-| `morgan`              | Supported   | End-of-request tokens (`:status`, `:res[…]`, `:response-time`) work — the `res` shim emits `finish`, so `on-finished` fires. A request that ends in an error is logged with status `-`, because the final status is decided later, by `onError`. |
-| `express-rate-limit`  | Supported   | `req.ip` is populated from the context, so no custom `keyGenerator` is needed. 429 + `RateLimit-*` headers verified. |
-| `compression`         | Supported   | Patches `res.write`/`res.end` to interpose a gzip stream. The wrapper detects the patch and replays the downstream response through `res`, so the body is actually gzipped and `Content-Encoding: gzip` is set. Streams and server-sent events are passed on as they are written. |
-| `body-parser`         | Supported   | Reads the real request stream (`req.on('data')`/`req.on('end')`). `req.body` is mirrored into `ctx.state.body`. Malformed JSON is a 400 and a body over the limit a 413; the original error is in `err.cause`. (You can still prefer `await ctx.body.json()` — it's native and slightly cheaper.) |
-| `passport.initialize` | Supported   | Runs and propagates `req._passport` to `ctx.state`. |
-| `passport.authenticate` | Partial   | The response surface it needs (`res.redirect`, header/cookie writes) now exists. Strategies that also require a persisted session need a session store (`express-session` via compat, or Ingenium-native `sessionMiddleware`). Test your specific strategy. |
-| `express-session`     | Supported   | Writes `Set-Cookie` via `on-headers` and saves on `res.end`; both fire through the real Writable shim. Verified that `connect.sid` is set. |
-| `multer`              | Supported   | `req.pipe(busboy)` works against the real Readable. `req.file`/`req.files` are mirrored into `ctx.state`. (Native alternative: `await ctx.body.multipart()`.) |
-| `serve-static`        | Supported   | Files are streamed. (Native alternative: `ingenium.static()`.) |
+The table is not kept by hand against this file. Every row is backed by a test
+in [`test/differential/`](./test/differential) that mounts the same middleware
+on a real Express app and on Ingenium through the shim, sends both the same
+requests and compares the replies. `test/support-table.test.ts` fails when the
+table names a version that is not installed or a test that no longer exists.
 
 ## How it works
 
@@ -52,33 +41,61 @@ middleware that previously could not work now work end-to-end, verified in
      middleware **patched `res.write`/`res.end`** (the compression /
      express-session pattern), the downstream response is replayed through
      `res` so the patch takes effect; otherwise the downstream response is left
-     untouched (fast path) and a synthetic `finish` is emitted for observers
-     like `morgan`.
+     untouched (fast path). If something is listening for the end of the
+     response (`morgan`, `pino-http`), `res` is ended for it as a real stream
+     ends, with the status, the headers and the `Content-Length` of the
+     response that native code wrote.
    - If it called **`next(err)`** or threw, the wrapper rejects so the error
      reaches the global `onError` boundary.
-3. Mirrors `req.*` mutations (`req.user`, `req.body`, `req.cookies`,
-   `req._passport`, …) back into `ctx.state` before the downstream chain reads
-   them. The request line, the query and the headers are not mirrored; see
-   [Limits](#limits).
+3. Moves what the middleware added to `req` (`req.user`, `req.body`,
+   `req.cookies`, `req._passport`, …) into `ctx.state` before the downstream
+   chain reads it. From then on `req.user` and `ctx.state.user` are the same
+   slot: `req` has an accessor that reads and writes `ctx.state`. That is what
+   lets `express-session` assign a regenerated session to the `req` it kept
+   from the start of the request, and have every later middleware and the
+   handler see it. The request line, the query, the route params and the
+   headers are not shared; see [Limits](#limits).
+4. If the handler **threw**, lets the middleware finish before the error is
+   passed on: a transformer gets its `res.end()` (without a body), a middleware
+   that hooks the header commit gets its commit. `express-session` saves the
+   session and sets its cookie; `response-time` adds its header. Meanwhile
+   `res.statusCode` is the status the error is answered with by default.
 
 ## Limits
 
 - **Endless responses.** A response that the middleware writes itself is collected and
   sent when it ends, or streamed from 1 MiB on. An Express middleware that sends its
   own small, never-ending event stream does not work. Use `ingenium.sse()`.
-- **`res.flushHeaders()`** does not exist.
+- **`res.flushHeaders()`** does not exist. Neither do `res.cookie`, `res.locals`,
+  `res.render`, `res.sendFile`, `res.format`, `req.get`, `req.accepts` or `req.is`:
+  the shim has the part of Express's surface that published middleware uses, not
+  all of it.
+- **Replies the error boundary writes.** An error reply, and the 404 or 405 for a
+  request no route answers, are written after every middleware has returned. A
+  wrapped `compression` does not compress them, and a wrapped logger is told the
+  connection closed and prints no status.
+- **`res.type()`** knows the shorthands `html`, `text`, `txt`, `css`, `js`, `json` and
+  `xml`. Any other extension (`res.type('png')`) gives `application/octet-stream`,
+  where Express looks it up in a MIME table. Pass the full type.
+- **Mount paths.** `app.use('/assets', expressCompat(mw))` does not strip `/assets`
+  from `req.url`, and `req.baseUrl` is always empty. `serve-static` mounted this
+  way finds nothing; strip the prefix in a wrapper, or use `ingenium.static()`.
+- **Error-handling middleware**, `(err, req, res, next)`, is refused when it is
+  wrapped. Use `app.onError`.
 - **After the request.** Once a request has ended, its `req` and `res` are
   disconnected, and what the middleware or the handler does with them is dropped.
 - **State keys** that share a name with something on the request, such as `ip`,
-  `headers` or `query`, are not copied onto `req`.
-- **Rewriting the request.** `req.method`, `req.url`, `req.query` and `req.headers` are
-  copies. A middleware that changes them changes only its own `req`: Ingenium handlers
+  `headers`, `query` or `params`, do not appear on `req`.
+- **`session.destroy()`** of `express-session` deletes `req.session`. `ctx.state.session`
+  keeps the destroyed object until the request is over. It is not stored again.
+- **Rewriting the request.** `req.method`, `req.url`, `req.query`, `req.params` and
+  `req.headers` are copies. A middleware that changes them changes only its own `req`: Ingenium handlers
   still read what the client sent from `ctx`, and so does every later `expressCompat()`
   call, which builds a new `req`. This breaks middleware whose whole job is the
   rewrite, for example a sanitizer that deletes keys from `req.query`
   (`express-mongo-sanitize`, `hpp`), `method-override`, or a URL rewriter. They run
   without an error and protect nothing. Do the rewrite or the check in an Ingenium
-  middleware instead. Outside production, the first such change to each of the four
+  middleware instead. Outside production, the first such change to each of the five
   emits an `IngeniumCompatWarning`.
 
   `req.body` is not affected in the same way. It is `ctx.state.body`, so a middleware
@@ -111,9 +128,8 @@ fresh:
 ## Running the suite
 
 ```
-npm test -- packages/ingenium-compat/test/e2e.test.ts
+npx vitest run packages/ingenium-compat
 ```
 
-The suite boots a fresh `IngeniumApp` on `app.listen(0)` per describe block,
-issues real HTTP requests, and tears down with
-`server.close({ gracefulTimeoutMs: 100 })`.
+Every test boots its servers on port 0 and sends real HTTP requests. The tests
+in `test/differential/` boot two: Express and Ingenium.

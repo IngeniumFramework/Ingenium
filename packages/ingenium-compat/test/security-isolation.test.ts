@@ -160,6 +160,92 @@ describe('state mirroring', () => {
     expect('user' in ctx.state).toBe(false)
   })
 
+  it('state is shared with req, not copied: a later assignment is seen everywhere', async () => {
+    // What express-session does on `session.regenerate()`: it assigns to the
+    // `req` it was given at the start, from a callback that runs much later.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let first: any
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let second: any
+    const ctx = new IngeniumContext()
+    await expressCompat((req, _res, next) => {
+      first = req
+      req.session = { id: 'old' }
+      next()
+    })(ctx, async () => {
+      await expressCompat((req, _res, next) => {
+        second = req
+        first.session = { id: 'new' }
+        next()
+      })(ctx, async () => {
+        expect(ctx.state['session']).toEqual({ id: 'new' })
+        ctx.state['session'] = { id: 'native' }
+      })
+    })
+    expect(second.session).toEqual({ id: 'native' })
+    expect(first.session).toEqual({ id: 'native' })
+    expect(Object.keys(first)).toContain('session')
+  })
+
+  it('an accessor that a middleware defines on req is reachable through ctx.state', async () => {
+    // cookie-session defines `req.session` with a setter, and `= null` logs out.
+    let stored: unknown = { n: 1 }
+    const ctx = new IngeniumContext()
+    await expressCompat((req, _res, next) => {
+      Object.defineProperty(req, 'session', {
+        configurable: true,
+        enumerable: true,
+        get: () => stored,
+        set: (value) => (stored = value),
+      })
+      next()
+    })(ctx, async () => {
+      expect(ctx.state['session']).toEqual({ n: 1 })
+      ctx.state['session'] = null
+    })
+    expect(stored).toBeNull()
+  })
+
+  it('state is also there on an object that stands in for req', async () => {
+    const ctx = new IngeniumContext()
+    ctx.state['user'] = 'alice'
+    const seen: unknown[] = []
+    await expressCompat((req, _res, next) => {
+      const child = Object.create(req)
+      const proxy = new Proxy(req, {})
+      seen.push(child.user, proxy.user)
+      proxy.role = 'admin'
+      next()
+    })(ctx, async () => {})
+    expect(seen).toEqual(['alice', 'alice'])
+    expect(ctx.state['role']).toBe('admin')
+  })
+
+  it('a property that a middleware locked on req is copied, not linked', async () => {
+    const ctx = new IngeniumContext()
+    await expressCompat((req, _res, next) => {
+      Object.defineProperty(req, 'id', { value: 'r-1', enumerable: true })
+      next()
+    })(ctx, async () => {})
+    expect(ctx.state['id']).toBe('r-1')
+  })
+
+  it('a stale req neither reads nor writes the state of the next request', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let req: any
+    const ctx = new IngeniumContext()
+    ctx.state['user'] = 'alice'
+    void expressCompat((r) => {
+      req = r // never answers
+    })(ctx, async () => {})
+    ctx.reset()
+    ctx.state['user'] = 'bob'
+    expect(req.user).toBe('alice')
+    req.user = 'mallory'
+    req.isAdmin = true
+    expect(ctx.state).toEqual({ user: 'bob' })
+  })
+
   it('does not leave the shims or patched methods in ctx.state', async () => {
     const ctx = await run({}, (req, _res, next) => {
       const on = req.on
