@@ -21,6 +21,7 @@ If something in these pages disagrees with the actual source, the source wins â€
 | [schema.md](./schema.md) | Standard Schema v1 integration, `isStandardSchema`, detection order |
 | [route-schemas.md](./route-schemas.md) | `params`, `query`, `body` and `response` route options, `ctx.valid`, response filtering |
 | [client.md](./client.md) | `defineRoute`, `app.implement`, `createClient` from `ingenium/client` |
+| [observability.md](./observability.md) | `requestId`, `accessLog`, `observeRequests` |
 
 Coming from an earlier version? See [Upgrading to 0.0.7](../upgrading-to-0.0.7.md), and [Upgrading to 0.0.6](../upgrading-to-0.0.6.md) if you come from 0.0.5 or earlier.
 
@@ -46,3 +47,6 @@ separate packages and are documented alongside their source:
   [transports.md](./transports.md).
 - **Express compat shim** is summarized in [compat.md](./compat.md) and lives in
   [`ingenium-compat`](../../packages/ingenium-compat).
+- **OpenTelemetry tracing** (`tracing()`, experimental) lives in
+  [`ingenium-otel`](../../packages/ingenium-otel); see also
+  [observability.md](./observability.md).

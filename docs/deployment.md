@@ -228,44 +228,30 @@ For Kubernetes set `terminationGracePeriodSeconds: 30` (or larger than your `gra
 
 ## Observability
 
-Ingenium doesn't ship a logger; bring your own. The plugin pattern below gives you per-request structured logs with request IDs.
+`requestId()` gives every request an ID, and `accessLog()` writes one structured record per request: method, route pattern, status, duration, bytes, request ID and how the request ended (`ok`, `error`, `timeout`, `aborted`). It logs once in every ending, including timeouts and streams.
 
 ```ts
 import pino from 'pino'
-import { ingenium, type IngeniumContext, type IngeniumPlugin } from 'ingenium'
-import { randomUUID } from 'node:crypto'
+import { ingenium, requestId, accessLog } from 'ingenium'
 
-const logger = pino({ level: process.env.LOG_LEVEL ?? 'info' })
+const app = ingenium({ requestTimeoutMs: 10_000 })
 
-const observability: IngeniumPlugin = (app) => {
-  app.decorateRequest('reqId', () => randomUUID())
-  app.decorateRequest('log', (ctx) =>
-    logger.child({ reqId: (ctx as IngeniumContext & { reqId: string }).reqId })
-  )
-
-  app.hooks.onRequest((ctx) => {
-    const start = Date.now()
-    ;(ctx.state as { _start: number })._start = start
-  })
-
-  app.hooks.onResponse((ctx) => {
-    const log = (ctx as IngeniumContext & { log: pino.Logger }).log
-    const ms = Date.now() - (ctx.state as { _start: number })._start
-    log.info({
-      method: ctx.method, path: ctx.path, status: ctx._statusCode, ms,
-    }, 'request')
-  })
-
-  app.hooks.onError((err, ctx) => {
-    const log = (ctx as IngeniumContext & { log: pino.Logger }).log
-    log.error({ err, method: ctx.method, path: ctx.path }, 'unhandled')
-  })
-}
-
-await app.register(observability)
+// Behind a proxy that sets the header, keep its ID: needs `trustProxy`.
+app.use(requestId({ acceptInbound: 'trusted-proxy' }))
+await app.register(accessLog({ logger: pino({ level: process.env.LOG_LEVEL ?? 'info' }) }))
 ```
 
-OpenTelemetry: there isn't a first-party instrumentation yet. The plugin lifecycle (`onRequest`, `onResponse`, `onError`) gives you the hook points to wire OTel manually; a dedicated package does not exist yet.
+Without a `logger`, records are JSON lines on stdout. Query strings, headers and client addresses are left out unless you ask for them, and bodies are never logged. Options and the record shape are in [docs/api/observability.md](./api/observability.md).
+
+OpenTelemetry: [`ingenium-otel`](../packages/ingenium-otel) starts one SERVER span per request and runs the request inside it, so spans from your database client nest under it. It is experimental.
+
+```ts
+import { tracing } from 'ingenium-otel'
+
+await app.register(tracing())
+```
+
+For metrics or error reporting, `observeRequests(app, observer)` is the seam both are built on.
 
 ---
 

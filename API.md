@@ -36,6 +36,14 @@ import {
   IngeniumResponseValidationError,
 } from 'ingenium'
 
+// Observability
+import {
+  requestId, accessLog, observeRequests,
+  type RequestIdOptions,
+  type AccessLogOptions, type AccessLogRecord, type AccessLogger,
+  type RequestObserver, type RequestSummary, type RequestOutcome,
+} from 'ingenium'
+
 // Typed client (browser-safe entry point)
 import {
   createClient, defineRoute, IngeniumClientError,
@@ -114,7 +122,8 @@ Also exported, for libraries that build on the framework: `IngeniumContextPool`,
 the style of Sinatra (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
 `use`, `before`, `after`, `onError`, `listen`, `defaultApp`).
 
-JWT and API-key authentication live in `ingenium-auth`.
+JWT and API-key authentication live in `ingenium-auth`. OpenTelemetry tracing
+lives in `ingenium-otel` (experimental).
 
 ## App
 

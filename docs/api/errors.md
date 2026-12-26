@@ -183,6 +183,8 @@ These are emitted in production too:
 | Warning name | Condition | Once per process? |
 |---|---|---|
 | `IngeniumTimeoutWarning` | `onError` hooks and `app.onError` took longer than `requestTimeoutMs`. The request was answered without them. | No, once per request. |
+| `IngeniumObserverWarning` | A request observer threw: the logger or `skip` of [`accessLog`](./observability.md), or an `observeRequests` callback. The request goes on unobserved. | Once per observer. |
+| `IngeniumRequestIdWarning` | `requestId({ generate })` returned a value that cannot be sent as a header. A UUID is used instead. | Once per middleware. |
 | `IngeniumRateLimitWarning` | Two `rateLimit()` instances use one store object and the same [name](./middleware.md#several-limiters), so they share counters. | Once per extra limiter. |
 | `IngeniumJwksUnpinnedWarning` | (`ingenium-auth`) A JWKS request went through a replaced global `fetch` or a proxy, so it is not tied to the address that was checked. | Yes |
 

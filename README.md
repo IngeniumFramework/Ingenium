@@ -120,6 +120,7 @@ npm install ingenium-auth            # JWT and API-key middleware
 npm install ingenium-compat          # run Express middleware
 npm install ingenium-redis redis     # shared stores for more than one instance
 npm install ingenium-bun             # Bun.serve transport
+npm install ingenium-otel @opentelemetry/api   # OpenTelemetry tracing (experimental)
 npm install ws                       # WebSocket support (optional peer dependency)
 
 npx ingenium-cli new my-api          # scaffold a project
@@ -239,6 +240,7 @@ flowchart LR
     compat["ingenium-compat<br/>runs Express middleware"]
     redis["ingenium-redis<br/>session, idempotency,<br/>rate-limit and queue stores"]
     bun["ingenium-bun<br/>BunAdapter"]
+    otel["ingenium-otel<br/>OpenTelemetry tracing"]
   end
 
   cli["ingenium-cli<br/>project scaffolder"] -. "generates" .-> app
@@ -247,6 +249,7 @@ flowchart LR
   compat -- "middleware" --> core
   redis -- "store interfaces" --> core
   bun -- "Transport interface" --> core
+  otel -- "request observer" --> core
 
   core["ingenium<br/>router, context pool, middleware,<br/>plugins, jobs, cron, OpenAPI"]
   core --> transport{{"Transport"}}
@@ -1356,7 +1359,8 @@ A plain object or array body is sent as JSON; strings and buffers are sent as th
 | [`ingenium-compat`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-compat) | `expressCompat` for Express middleware |
 | [`ingenium-redis`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-redis) | Redis stores for sessions, idempotency, rate limits and queues |
 | [`ingenium-bun`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-bun) | `BunAdapter` for `Bun.serve` |
-| [`ingenium-cli`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-cli) | `ingenium new` |
+| [`ingenium-otel`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-otel) | `tracing()`: one OpenTelemetry span per request (experimental) |
+| [`ingenium-cli`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-cli) | `ingenium new` and `ingenium migrate` |
 
 The full API is in [API.md](https://github.com/IngeniumFramework/Ingenium/blob/main/API.md) and [docs/api](https://github.com/IngeniumFramework/Ingenium/tree/main/docs/api).
 
@@ -1406,6 +1410,7 @@ Ingenium/
 │   ├── ingenium-bun/           Bun.serve transport
 │   ├── ingenium-cli/           project scaffolder
 │   ├── ingenium-compat/        Express middleware shim
+│   ├── ingenium-otel/          OpenTelemetry tracing (experimental)
 │   └── ingenium-redis/         Redis stores
 ├── apps/notes-api/             reference application
 ├── examples/                   learn, basic, migrate-from-express, with-plugin, with-bun
