@@ -1,11 +1,13 @@
 # ingenium-cli
 
-`ingenium`: the project scaffolder for [Ingenium](../ingenium). Zero runtime dependencies.
+`ingenium`: the project scaffolder and Express migration tool for [Ingenium](../ingenium). Zero runtime dependencies.
 
 ## Requirements
 
 - **Node.js >= 20**
 - **Bun >= 1.1** as well, to run a project created with `--bun`
+- The **`typescript`** package, 4.5 or later, in the project you run `ingenium migrate`
+  on (it is used as the parser, for JavaScript too)
 
 ## Install
 
@@ -19,6 +21,7 @@ npx ingenium-cli new my-api
 
 ```text
 ingenium new <name> [--bun | --minimal] [--force]
+ingenium migrate [dir] [--write] [--typescript=<path>]
 ingenium routes
 ingenium --version
 ingenium --help
@@ -76,6 +79,44 @@ The generated project includes:
 
 The generated server listens on port 3000, or on `$PORT` when it is set.
 
+### `ingenium migrate [dir]`
+
+Moves an Express 4 or 5 app onto Ingenium. `dir` defaults to the current directory.
+
+```bash
+ingenium migrate            # report and unified diff, nothing is written
+ingenium migrate --write    # apply the changes
+```
+
+The command works in two stages:
+
+1. **A mechanical rewrite.** `express()` becomes `ingenium()`, routers become Ingenium
+   routers, and every `(req, res, next)` handler and middleware is left as it is and
+   wrapped, so that it keeps running behind the
+   [compat shim](../ingenium-compat). Only code whose behaviour the rewrite keeps is
+   touched. The rest is left exactly as it was and listed.
+2. **A report.** What still has to be converted by hand to native handlers, with
+   `file:line` and the section of the
+   [migration guide](../../docs/migration-guide.md#automated-migration-ingenium-migrate)
+   that shows how; what could not be converted; and where the migrated app answers
+   differently from Express.
+
+| Flag                  | Effect                                                  |
+| --------------------- | ------------------------------------------------------- |
+| _(none)_              | Dry run: print the report and the diff.                 |
+| `--write`             | Rewrite the files, add `express-bridge.{cjs,mjs,ts}`, add `ingenium` and `ingenium-compat` to `package.json`. Nothing is installed. |
+| `--typescript=<path>` | TypeScript package to parse with, if the project has none. |
+
+A second run changes nothing and prints what is left, so the report is also the to-do
+list of the migration. Exit codes: `0` nothing left that needs a manual change, `1` the
+command failed, `2` bad arguments, `3` the report lists code that needs a manual change.
+
+The command only reads and writes below `dir`. It skips `node_modules`, build output
+and dot folders, never follows a symbolic link, and stops with exit code `1` if `dir`
+itself is reached through one. It loads the `typescript` package of the project to
+parse it, so run it on a project whose dependencies you trust. Details:
+[`docs/api/cli.md`](../../docs/api/cli.md#ingenium-migrate-dir).
+
 ### `ingenium routes`
 
 Placeholder. Will print the project's route table once the route introspection API lands.
@@ -100,3 +141,9 @@ The package ships compiled JavaScript because Node does not strip types for
 files under `node_modules`. The tests therefore pack the CLI, install the
 tarball and run the installed command, then type-check and start the generated
 projects. Set `BUN_BIN` (or have `bun` on `PATH`) to include the Bun template.
+
+`ingenium migrate` is tested against real Express. Each app under
+`test/fixtures/migrate/` is started twice, as written on Express and as migrated on
+Ingenium, and both get the requests in its `requests.json`. A response may differ only
+where the request names entries of the report that the command printed for that app,
+and only in the fields those entries are about (`test/migrate-harness.ts`).

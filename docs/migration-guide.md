@@ -4,6 +4,149 @@ Ingenium (`ingenium`) is a small, typed HTTP framework with an Express-shaped AP
 
 ---
 
+## Automated migration: `ingenium migrate`
+
+`ingenium-cli` does the mechanical half of the move. Run it in the folder of an
+Express 4 or 5 app:
+
+```sh
+npx ingenium-cli migrate            # prints a report and a diff, writes nothing
+npx ingenium-cli migrate --write    # applies the diff
+```
+
+It needs the `typescript` package to parse the project (plain JavaScript too) and takes
+the one the project has installed. See [`docs/api/cli.md`](api/cli.md#ingenium-migrate-dir)
+for the flags and exit codes.
+
+The command works in two stages.
+
+**Stage 1 is a rewrite that keeps your handlers as they are.** The app and its routers
+are created by Ingenium, and every Express handler and middleware keeps running behind
+the compat shim described [below](#express-style-middleware-via-the-compat-shim):
+
+| Express | After `ingenium migrate --write` |
+| --- | --- |
+| `const app = express()` | `const app = ingenium()` |
+| `express.Router()`, `Router()` | `ingenium.Router()` |
+| `app.use(cors())`, `app.use(express.json())` | `app.use(expressCompat(cors()))`, `app.use(expressCompat(express.json()))`. With Express 5: `app.use(expressBridge.handler(express.json()))`, because its body parser reads nothing behind a bare `expressCompat()`. |
+| `app.use(fn)` | `app.use(expressBridge.handler(fn))` |
+| `app.use('/assets', express.static(dir))` | `app.use('/assets', expressBridge.mount('/assets', express.static(dir)))` |
+| `app.get('/users/:id', auth, show)` | `app.get('/users/:id', expressBridge.handler(auth), expressBridge.handler(show))` |
+| `app.use('/api', router)` | unchanged |
+| `app.use(router)` | `app.use('/', router)` |
+| `app.use(fn)` after the routes (a 404 handler, a static folder) | `expressBridge.fallback(app, fn)` |
+| `app.use((err, req, res, next) => ...)` | `expressBridge.onError(app, (err, req, res, next) => ...)` |
+| `app.listen(port, () => ...)` | `app.listen(port).then(() => ...)` |
+| `app.disable('x-powered-by')`, `app.disable('etag')` | removed: Ingenium sends neither header |
+
+`expressBridge` is a file the command adds to your project, `express-bridge.cjs`,
+`.mjs` or `.ts`, next to the files that use it. `expressCompat` is made for middleware;
+the bridge adds what a route handler needs on top: `req.params`, `req.get()`,
+`res.cookie()`, the mount path that Express removes from `req.url`, and the Express
+rules for what runs when no route answered and when something failed. It is ordinary
+code that you can read and review. Delete it when nothing imports it any more.
+
+`express` stays in `package.json`, because `express.json()` and `express.static()` are
+still in use. `ingenium` and `ingenium-compat` are added. Nothing is installed: run your
+package manager afterwards.
+
+**Stage 2 is the report**, which is also what you get from running the command again
+later. It has four parts:
+
+1. *Needs a manual change.* Code the command could not convert without changing what
+   it does. It is left exactly as it was, which means it fails until you port it. The
+   exit code is `3` while this list is not empty.
+2. *Converted, but answers differently from Express.* See the
+   [list below](#what-ingenium-migrate-does-not-preserve).
+3. *Converted without being checked.* Middleware that is not in the
+   [compat matrix](../packages/ingenium-compat/COMPATIBILITY.md#matrix), and handlers
+   the command could not read (they come out of a function call, or `req` is passed on
+   to other code).
+4. *Stage 2.* Every handler and middleware that is still behind the shim, with the
+   section of this guide that shows its native form. Port them one at a time: replace
+   `expressBridge.handler((req, res) => ...)` by `(ctx) => ...` and nothing else has to
+   change. The list gets shorter with every run.
+
+The rest of this guide is the reference for stage 2.
+
+### What `ingenium migrate` leaves for you
+
+Each of these is reported with its file and line and is not rewritten.
+
+| Code | What it found |
+| --- | --- |
+| `REQ_UNSUPPORTED_MEMBER`, `RES_UNSUPPORTED_MEMBER` | A handler uses something the shim does not have: `res.render`, `res.sendFile`, `res.format`, `res.locals`, `req.accepts`, `req.is`, `req.app`, a property that middleware put on `res`. |
+| `RES_TYPE_LOOKUP` | `res.type('png')`. The shim knows `json`, `html`, `text` and `txt`; write the full type. |
+| `RES_COOKIE_SIGNED`, `RES_REDIRECT_BACK` | `res.cookie(..., { signed: true })`, `res.redirect('back')`. |
+| `REQ_REWRITE`, `REQUEST_REWRITE_MIDDLEWARE` | Code that changes `req.method`, `req.url`, `req.query` or `req.headers`, and middleware that exists to do so (`method-override`, `hpp`, `express-mongo-sanitize`). Behind the shim these are copies. |
+| `ROUTER_REQ_URL`, `ROUTER_MOUNTED_MIDDLEWARE` | `req.url`, `req.path` or `req.baseUrl` inside a router, and `express.static()` inside a router. Express removes the mount path of the router; Ingenium does not. |
+| `NEXT_ROUTE` | `next('route')` and `next('router')`. |
+| `ENDLESS_RESPONSE` | A handler that keeps an event stream open with `res.write()`. Use `ingenium.sse()`. |
+| `ROUTE_PATH`, `USE_PATH` | A path that is not a plain string with `:name` params: a regular expression, an array, `*`, `:id?`, `:id(\d+)`. Express 4, Express 5 and Ingenium each write these differently. |
+| `ROUTE_ALL`, `ROUTE_METHOD` | `app.all()`, `app.del()`. |
+| `DUPLICATE_ROUTE` | The same method and path twice. Express answers with the first, Ingenium with the last. |
+| `PARAM_NAME_CONFLICT` | `/users/:id` next to `/users/:userId/orders`. Ingenium keeps one param name per position and refuses to start. |
+| `MIDDLEWARE_AFTER_ROUTES` | `app.use(fn)` between routes. Express runs it for the routes below it only; Ingenium runs `app.use()` middleware for every route. |
+| `ERROR_MIDDLEWARE_POSITION`, `ERROR_MIDDLEWARE_PATH`, `ROUTER_ERROR_MIDDLEWARE`, `ROUTE_ERROR_HANDLER` | Error middleware anywhere but at the end of the app. |
+| `APP_SETTING`, `APP_MEMBER` | `app.set()`, `app.enable()`, `app.get('setting')`, `app.locals`, `app.param()`, `app.engine()`. |
+| `APP_ESCAPES` | The app is handed to other code: `http.createServer(app)`, `supertest(app)`, `routes(app)`. An Ingenium app is not a `(req, res)` function. |
+| `UNKNOWN_RECEIVER`, `CROSS_FILE_REGISTRATION` | Routes registered on an app that arrives as a parameter, a class field, or from another file. |
+| `LISTEN_RESULT_USED`, `LISTEN_ARGS`, `LISTEN_CALLBACK` | `const server = app.listen(...)`. Express returns an `http.Server` at once; Ingenium returns a promise of `{ port, host, close }` and calls no callback. See [Graceful shutdown](#graceful-shutdown). |
+| `CREATION`, `MOUNT_UNCONVERTED` | `express.Router({ strict: true })` or `{ caseSensitive: true }`, `express()` with arguments, a file that already uses the name `ingenium`, `expressCompat` or `expressBridge`. The router stays an Express router and is not mounted. |
+| `USE_SHAPE`, `ROUTE_SHAPE` | A call the command cannot split or read, such as `app.use(a, b)` inside a larger expression. |
+| `SYNTAX_ERROR` | A file that does not parse. It is skipped as a whole. |
+| `LEFT_UNCONVERTED` | On a later run: Express code that is still registered on an Ingenium app. |
+
+### What `ingenium migrate` does not preserve
+
+A converted app answers the same as before, with the exceptions below. The command
+prints each one that applies to your app. Those tied to a line are listed with it; the
+others apply to the app as a whole.
+
+| Code | Express | After the migration |
+| --- | --- | --- |
+| `X_POWERED_BY` | Sends `X-Powered-By: Express`. | No such header. |
+| `ETAG` | `res.send()` and `res.json()` add an `ETag` and answer `If-None-Match` with 304. | No `ETag`; such a request gets the full 200. |
+| `HEADER_CASE` | Header names as written: `X-Request-Id`. | Lower case: `x-request-id`. |
+| `ROUTING_CASE` | `/Users` reaches a route registered as `/users`. | Route paths are case-sensitive. Paths of `app.use()` are not. |
+| `ROUTING_SLASHES` | `//users` is a 404. | Empty segments are ignored: `//users` reaches `/users`. |
+| `ROUTE_ORDER`, `ROUTE_PRECEDENCE` | The first route registered that matches wins: `/things/latest` after `/things/:id` is never reached. | The most specific path wins: `/things/latest` answers. |
+| `ROUTE_NEXT` | A route's last handler that calls `next()` passes the request to later routes. | It goes to what is registered after the routes, or to the 404. |
+| `MOUNT_OVERLAP` | Middleware of a router runs for the requests that reach the router. | It runs for every request below the mount path, also those answered by routes registered earlier. |
+| `MERGE_PARAMS` | A router sees the params of its mount path only with `mergeParams`. | It always sees them. |
+| `DEFAULT_404`, `METHOD_NOT_ALLOWED` | An HTML "Cannot GET /x" page; also for a path that exists with another method. `OPTIONS` gets a 200 with the allowed methods. | JSON `{ error, code }`; 405 with `Allow` for another method. Not if your app has its own 404 handler: that still answers. |
+| `DEFAULT_ERROR` | An HTML error page for an error nobody handles. | JSON `{ error, code }`. |
+| `ASYNC_ERRORS` | Express 4 leaves the request hanging when an `async` handler rejects. | The error reaches your error middleware. |
+| `QUERY_PARSER` | Express 4 parses `?a[b]=1` to `{ a: { b: '1' } }`. | `{ 'a[b]': '1' }`. Repeated keys still give an array. |
+| `PARAM_DECODE` | `/users/%zz` is a 400. | The handler gets `%zz`. |
+| `BODY_LIMIT` | No limit beyond the body parser's. | Bodies over 2 MiB are refused with a 413 unless you pass `ingenium({ maxRequestBytes })`. |
+| `REDIRECT_BODY` | `res.redirect()` sends a short "Redirecting to" body. | Empty body. Status and `Location` are the same. |
+| `CONTENT_TYPE_CHARSET` | `res.type('text/plain')` and `res.set('Content-Type', 'text/plain')` send `text/plain; charset=utf-8`. | The value as written. Add the charset. |
+| `SEND_BUFFER` | `res.send(buffer)` defaults to `application/octet-stream`. | No `Content-Type` unless you set one. |
+| `SENDSTATUS_CONTENT_TYPE` | `res.sendStatus(204)` has no `Content-Type`. | `text/plain; charset=utf-8`. |
+| `EMPTY_RESPONSE_HEADERS` | A 204 keeps a `Content-Length: 0` that code set. | No `Content-Length` on a 204. |
+| `CLEAR_COOKIE_OPTIONS` | Express 4 applies `maxAge` and `expires` given to `res.clearCookie()`. | Ignored, as in Express 5. |
+| `RESPONSE_BUFFERED`, `RESPONSE_FRAMING` | `res.write()` sends each piece as it is written, chunked. So does a compressed response. | The pieces are collected and sent with `Content-Length` when the response ends, or streamed once they pass 1 MiB. |
+| `COMPRESSION_THRESHOLD` | `compression` leaves responses under 1 kB alone. | They are compressed too. |
+| `RESPONSE_TRANSFORMERS` | `compression` and `express-session` see every response. | Not Ingenium's own 404, 405 and 500, and not what error middleware writes for an error raised inside `app.use()` middleware. |
+
+### What `ingenium migrate` cannot see
+
+- An app or router is followed by the name it is assigned to, with the scope rules of
+  the language, and through relative imports. An app that is passed to a function
+  (`routes(app)`), kept on `this`, or built by a factory is reported, not converted.
+- A handler is read where it is defined in the same file or in a file it is imported
+  from by a relative path. A handler that is the result of a call is wrapped unread and
+  listed under "converted without being checked".
+- Only files below the folder you name are read. Links are not followed. `node_modules`,
+  `dist`, `build`, `out`, `coverage` and folders that start with a dot are skipped, as are
+  files without a `.js`, `.cjs`, `.mjs`, `.ts`, `.cts` or `.mts` extension (`bin/www`).
+- Two routes that overlap across files are not compared (`ROUTE_ORDER`).
+- TypeScript types are not checked. `app.listen(process.env.PORT || 3000)` runs, and
+  fails `tsc`, because Ingenium's `listen` takes a number.
+
+---
+
 ## Hello world
 
 ```ts
