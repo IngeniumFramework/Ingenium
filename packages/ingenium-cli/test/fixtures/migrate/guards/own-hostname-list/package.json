@@ -1,0 +1,8 @@
+{
+  "name": "guard-own-hostname-list",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}

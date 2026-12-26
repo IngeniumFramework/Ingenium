@@ -1,0 +1,14 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "PATH_DECISION"
+  ],
+  "untouched": [
+    "  rateLimit({"
+  ],
+  "requests": [
+    {
+      "path": "/health"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "expect": "identical",
+  "env": {
+    "REQUIRE_AUTH": "0"
+  },
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}

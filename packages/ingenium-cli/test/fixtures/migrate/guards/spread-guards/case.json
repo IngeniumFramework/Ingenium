@@ -1,0 +1,29 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "HANDLER_LIST"
+  ],
+  "untouched": [
+    "app.delete('/users/:id', ...adminOnly, (req, res) => {"
+  ],
+  "requests": [
+    {
+      "method": "DELETE",
+      "path": "/users/7",
+      "headers": {
+        "authorization": "Bearer user"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/users/7"
+    },
+    {
+      "method": "DELETE",
+      "path": "/users/7",
+      "headers": {
+        "authorization": "Bearer admin"
+      }
+    }
+  ]
+}

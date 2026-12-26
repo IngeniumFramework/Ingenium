@@ -1,0 +1,20 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/api/secrets"
+    },
+    {
+      "path": "/api/secrets",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health"
+    }
+  ]
+}

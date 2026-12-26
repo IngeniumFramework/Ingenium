@@ -1,0 +1,40 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "MIDDLEWARE_AFTER_ROUTES"
+  ],
+  "untouched": [
+    "api.use(requireAuth)"
+  ],
+  "requests": [
+    {
+      "path": "/api/admin/users"
+    },
+    {
+      "path": "/api/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/api/status"
+    }
+  ],
+  "probes": [
+    {
+      "path": "//api/admin/users"
+    },
+    {
+      "path": "/api//admin/users"
+    },
+    {
+      "path": "/api/admin//users"
+    },
+    {
+      "path": "/API/ADMIN/users"
+    },
+    {
+      "path": "/api/admin/users/"
+    }
+  ]
+}

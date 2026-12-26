@@ -1,0 +1,8 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/x"
+    }
+  ]
+}

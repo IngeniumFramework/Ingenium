@@ -1,0 +1,17 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}

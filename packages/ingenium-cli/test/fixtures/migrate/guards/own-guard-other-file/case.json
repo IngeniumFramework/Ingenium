@@ -1,0 +1,40 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "untouched": [
+    "installAuth(app)"
+  ],
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "//admin/users"
+    },
+    {
+      "path": "/admin//users"
+    },
+    {
+      "path": "/admin/users/"
+    },
+    {
+      "path": "/ADMIN/users"
+    },
+    {
+      "path": "/%61dmin/users"
+    },
+    {
+      "path": "/admin/users?x=1"
+    }
+  ]
+}

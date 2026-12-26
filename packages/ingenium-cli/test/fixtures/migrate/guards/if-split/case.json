@@ -1,0 +1,11 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/hello?dump=1"
+    },
+    {
+      "path": "/hello"
+    }
+  ]
+}

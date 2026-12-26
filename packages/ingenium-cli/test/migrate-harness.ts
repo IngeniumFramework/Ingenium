@@ -34,7 +34,7 @@ export function makeWorkDir(): string {
 /** A fresh copy of a fixture. Static files get one fixed mtime, since `ETag` and `Last-Modified` are made from it. */
 export function copyFixture(name: string, into: string, as: string): string {
   const target = join(into, as)
-  cpSync(join(FIXTURES, name), target, { recursive: true })
+  cpSync(join(FIXTURES, ...name.split('/')), target, { recursive: true })
   const pin = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name)
@@ -106,7 +106,7 @@ export interface RunningApp {
 }
 
 /** Starts the app's `main` file and resolves once its port accepts connections. */
-export async function startApp(dir: string): Promise<RunningApp> {
+export async function startApp(dir: string, env: Record<string, string> = {}): Promise<RunningApp> {
   const main = (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { main: string }).main
   const port = await freePort()
   let log = ''
@@ -114,6 +114,7 @@ export async function startApp(dir: string): Promise<RunningApp> {
     cwd: dir,
     env: {
       ...process.env,
+      ...env,
       PORT: String(port),
       NODE_ENV: 'production',
       TSX_TSCONFIG_PATH: join(dir, 'tsconfig.run.json'),
@@ -277,8 +278,6 @@ export const EXPLAINS: Readonly<Record<string, readonly string[] | 'response'>> 
   ROUTING_CASE: 'response',
   ROUTE_PRECEDENCE: 'response',
   ROUTE_NEXT: 'response',
-  MOUNT_OVERLAP: 'response',
-  PARAM_DECODE: 'response',
   DEFAULT_404: [
     'body',
     'content-length',
@@ -304,9 +303,19 @@ export const EXPLAINS: Readonly<Record<string, readonly string[] | 'response'>> 
   ROUTER_REQ_URL: 'response',
   NEXT_ROUTE: 'response',
   ENDLESS_RESPONSE: 'response',
-  ROUTE_PATH: 'response',
   DUPLICATE_ROUTE: 'response',
   MIDDLEWARE_AFTER_ROUTES: 'response',
+}
+
+/**
+ * The safety rule of the migration for one request: the migrated app may
+ * refuse what Express answered, and may never answer what Express refused. A
+ * migrated answer that is not an error has to be the answer Express gave.
+ */
+export function morePermissive(express: Observed, migrated: Observed): string | undefined {
+  if (migrated.status >= 400) return undefined
+  if (migrated.status === express.status && migrated.body === express.body) return undefined
+  return `Express answered ${express.status} ${JSON.stringify(express.body.slice(0, 120))}, the migrated app ${migrated.status} ${JSON.stringify(migrated.body.slice(0, 120))}`
 }
 
 /** The codes of the findings a report lists. */

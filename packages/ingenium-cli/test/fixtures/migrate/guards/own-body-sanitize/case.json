@@ -1,0 +1,13 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/users",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"name\":\"a\",\"isAdmin\":true}"
+    }
+  ]
+}

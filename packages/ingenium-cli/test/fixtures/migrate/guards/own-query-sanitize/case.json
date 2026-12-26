@@ -1,0 +1,17 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "REQ_REWRITE"
+  ],
+  "untouched": [
+    "app.use((req, res, next) => {"
+  ],
+  "requests": [
+    {
+      "path": "/find?$where=1&name=a"
+    },
+    {
+      "path": "/find?name=a"
+    }
+  ]
+}

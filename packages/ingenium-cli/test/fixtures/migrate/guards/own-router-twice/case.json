@@ -1,0 +1,55 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/internal/users"
+    },
+    {
+      "path": "/internal/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "//admin/users"
+    },
+    {
+      "path": "/admin//users"
+    },
+    {
+      "path": "/admin/users/"
+    },
+    {
+      "path": "/ADMIN/users"
+    },
+    {
+      "path": "/%61dmin/users"
+    },
+    {
+      "path": "/admin/users?x=1"
+    },
+    {
+      "method": "HEAD",
+      "path": "/admin/users"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users"
+    },
+    {
+      "method": "OPTIONS",
+      "path": "/admin/users"
+    }
+  ]
+}

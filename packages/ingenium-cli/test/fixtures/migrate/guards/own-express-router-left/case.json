@@ -1,0 +1,54 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health"
+    }
+  ],
+  "probes": [
+    {
+      "path": "//admin/users"
+    },
+    {
+      "path": "/admin//users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/admin/nothing",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/ADMIN/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ]
+}
