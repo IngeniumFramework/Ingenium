@@ -1,0 +1,8 @@
+{
+  "name": "fixture-broken-file",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}

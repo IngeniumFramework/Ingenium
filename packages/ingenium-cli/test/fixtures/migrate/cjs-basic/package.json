@@ -1,0 +1,10 @@
+{
+  "name": "fixture-cjs-basic",
+  "private": true,
+  "main": "server.js",
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.0",
+    "on-finished": "^2.4.1"
+  }
+}

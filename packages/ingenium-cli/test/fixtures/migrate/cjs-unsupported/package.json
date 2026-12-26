@@ -1,0 +1,9 @@
+{
+  "name": "fixture-cjs-unsupported",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^5.1.0",
+    "method-override": "^3.0.0"
+  }
+}

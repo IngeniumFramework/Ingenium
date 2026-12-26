@@ -1,0 +1,16 @@
+[
+  { "path": "/ok" },
+  { "path": "/negotiate", "headers": { "accept": "application/json" }, "differs": ["RES_UNSUPPORTED_MEMBER"] },
+  { "path": "/wants", "headers": { "accept": "application/json" }, "differs": ["REQ_UNSUPPORTED_MEMBER"] },
+  { "path": "/image", "differs": ["RES_TYPE_LOOKUP"] },
+  { "path": "/sign", "differs": ["RES_COOKIE_SIGNED"] },
+  { "path": "/back", "headers": { "referer": "/ok" }, "differs": ["RES_REDIRECT_BACK"] },
+  { "path": "/method", "differs": ["REQ_REWRITE"] },
+  { "path": "/numbers/42", "differs": ["ROUTE_PATH"] },
+  { "path": "/pages/about", "differs": ["ROUTE_PATH"] },
+  { "path": "/skip", "differs": ["NEXT_ROUTE"] },
+  { "path": "/twice", "differs": ["DUPLICATE_ROUTE"] },
+  { "path": "/reports" },
+  { "path": "/reports/where", "differs": ["ROUTER_REQ_URL"] },
+  { "path": "/missing", "differs": ["DEFAULT_404"] }
+]
