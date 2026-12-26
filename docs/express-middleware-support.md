@@ -19,6 +19,44 @@ cannot drift from the code without a test failing.
   fails when a version in this table is not the installed one, or when a test
   named here no longer exists.
 
+## Security: a guard that reads the path
+
+**Mount a wrapped guard on a prefix. Do not let it decide by reading
+`req.path`, `req.url` or `req.originalUrl`.**
+
+Ingenium's router serves `//admin/secret` (and other spellings with empty
+segments) as the route `/admin/secret`. A wrapped middleware sees the path as
+the client sent it: the shim does not normalise it. So this guard, which is
+safe under Express, is not safe here:
+
+```ts
+// Refuses /admin/secret. Lets //admin/secret through to the same handler.
+app.use(expressCompat((req, res, next) => {
+  if (req.path.startsWith('/admin') && !req.user) return res.sendStatus(401)
+  next()
+}))
+```
+
+Under Express the request for `//admin/secret` passes the guard too, and then
+finds no route (404). Under Ingenium it finds the route.
+
+Let the framework do the matching instead. It compares a prefix with the
+request in every spelling: empty segments, percent-escapes, dot segments and
+letter case.
+
+```ts
+app.use('/admin', expressCompat((req, res, next) => {
+  if (!req.user) return res.sendStatus(401)
+  next()
+}))
+```
+
+The same applies to a list of protected or of public paths that a middleware
+compares with `req.path`. Both halves are pinned by
+[`security-path-guard.test.ts`](../packages/ingenium-compat/test/security-path-guard.test.ts):
+three path-reading guards are bypassed, and the prefix-mounted guard holds for
+the same requests.
+
 ## Status
 
 - **Works**: no difference from Express was found.
@@ -101,6 +139,31 @@ change emits an `IngeniumCompatWarning`.
 Everything else a middleware puts on `req` (`req.body`, `req.user`,
 `req.session`, ...) lives in `ctx.state`, and is shared: an assignment on either
 side is seen on the other, at once.
+
+### A response schema applies to `res.json()`
+
+On a route with a `response` schema, a wrapped Express handler that answers
+with `res.json()` or `res.send(object)` is held to the schema exactly as
+`ctx.json()` is: undeclared fields are dropped, and a body that does not match
+is a 500 `RESPONSE_VALIDATION_FAILED` with nothing of it sent. As with native
+code, this covers the route's handler, not a middleware in front of it that
+answers by itself.
+
+### `req.query` holds at most 1,000 parameters
+
+`req.query` is parsed when a middleware first reads it, once per request. A
+query with more than 1,000 parameters fails the request with a 400 at that
+point. Express (`qs`) would hand the middleware the first 1,000 and drop the
+rest silently, but the handler behind it reads all of them from `ctx.query`,
+and a guard must not be shown fewer parameters than the handler.
+
+### `next()` after the response was ended
+
+A middleware that ends the response and then still calls `next()`, typically
+`res.status(401).json(...)` without a `return`, has its own answer sent, and
+the rest of the chain does not run. Under Express the next handler runs and
+fails to send a second response. Outside production the first such call emits
+an `IngeniumCompatWarning`.
 
 ### A mount path is not stripped
 

@@ -1,7 +1,7 @@
 import { PassThrough, Writable, type Readable } from 'node:stream'
 import { OutgoingMessage, STATUS_CODES } from 'node:http'
 import { Buffer } from 'node:buffer'
-import type { IngeniumContext } from 'ingenium'
+import { IngeniumHeaderInjectionError, type IngeniumContext } from 'ingenium'
 import { currentDownstream, isOrphaned, type Downstream } from './orphan.ts'
 import { createShimSocket, type ShimSocket } from './req-shim.ts'
 
@@ -44,6 +44,9 @@ function withCharset(contentType: string): string {
  * carry as it is, and a `%` that does not start an escape.
  */
 const UNSAFE_IN_URL = /(?:[^\x21\x23-\x3B\x3D\x3F-\x5F\x61-\x7A\x7C\x7E]|%(?![0-9A-Fa-f]{2}))+/g
+
+/** What ends a header line, or a C string: never legitimate in a header value. */
+const LINE_BREAK = /[\r\n\0]/
 
 const HTML_ESCAPES: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 
@@ -308,6 +311,28 @@ export class IngeniumResShim extends Writable {
   // set a default content-type and delegate to the (possibly patched) `end`.
 
   json(body: unknown): this {
+    const state = stateOf(this)
+    const ctx = state.ctx
+    // A route with a response schema: the body has to pass through `ctx.json()`,
+    // which drops what the schema does not declare and refuses what does not
+    // match. Serialized here instead, a wrapped handler sent the whole object,
+    // `passwordHash` and all. (The target is checked first: on a recycled
+    // context the filter would be another request's.)
+    if (targetOf(this) === ctx && ctx._responseFilter !== null && !state.headersOnly && state.reportedStatus === null) {
+      let data: string
+      try {
+        ctx.json(body, this.statusCode)
+        data = ctx._body.kind === 'string' ? ctx._body.data : ''
+      } catch (err) {
+        // Not thrown where someone listens: `res.json()` is often called from a
+        // callback, where nothing would catch it. The wrapper turns the
+        // 'error' into the same 500 that `ctx.json()` gives a native handler.
+        if (this.listenerCount('error') === 0) throw err
+        this.destroy(err as Error)
+        return this
+      }
+      return this.send(data)
+    }
     if (!this.hasHeader('content-type')) {
       this.setHeader('content-type', 'application/json; charset=utf-8')
     }
@@ -346,9 +371,14 @@ export class IngeniumResShim extends Writable {
    */
   redirect(statusOrUrl: number | string, url?: string): this {
     const [status, raw] = typeof statusOrUrl === 'number' ? [statusOrUrl, url ?? ''] : [302, statusOrUrl]
-    this.setHeader('location', raw) // CR/LF guard, before escaping can hide it
-    // Node refuses to send what is not escaped. (The Buffer round trip
-    // replaces lone surrogates, which make encodeURI throw.)
+    // Checked on the raw value, because the escaping below would hide a line
+    // break: the target of a redirect is the header most often built from user
+    // input. Only the escaped target goes to `setHeader`, which refuses every
+    // character Node cannot send, and a raw URL may well hold some.
+    if (LINE_BREAK.test(raw)) {
+      throw new IngeniumHeaderInjectionError('Header value contains CR/LF (possible header injection): location')
+    }
+    // (The Buffer round trip replaces lone surrogates, which make encodeURI throw.)
     const target = raw.replace(UNSAFE_IN_URL, (s) => encodeURI(Buffer.from(s).toString()))
     this.setHeader('location', target)
     this.statusCode = status
@@ -451,15 +481,21 @@ const RES_STATE = new WeakMap<IngeniumResShim, ResState>()
 function acceptNodeSetHeader(): boolean {
   const kOutHeaders = Object.getOwnPropertySymbols(new OutgoingMessage()).find((s) => s.description === 'kOutHeaders')
   if (!kOutHeaders) return false
-  Object.defineProperties(IngeniumResShim.prototype, {
+  const proto = IngeniumResShim.prototype as unknown as Record<PropertyKey, unknown>
+  Object.defineProperties(proto, {
     [kOutHeaders]: {
       configurable: true,
       get(this: IngeniumResShim) {
         // Node stores `headers[lowercased] = [name, value]`. Only code that goes
         // around the shim gets here, so ordinary requests never pay for the Proxy.
-        return new Proxy(Object.create(null) as Record<string, [string, HeaderValue]>, {
-          set: (_bag, _key, entry: [string, HeaderValue]) => {
-            this.setHeader(entry[0], entry[1])
+        return new Proxy(Object.create(null) as Record<string, unknown>, {
+          set: (_bag, key, entry: unknown) => {
+            // Anything else is not the storage this was written for. Throwing
+            // loses one header; guessing would send a value as a header name.
+            if (!Array.isArray(entry) || entry.length !== 2 || String(entry[0]).toLowerCase() !== key) {
+              throw new TypeError('ingenium-compat: unexpected header storage in http.OutgoingMessage')
+            }
+            this.setHeader(entry[0] as string, entry[1] as HeaderValue)
             return true
           },
         })
@@ -467,16 +503,25 @@ function acceptNodeSetHeader(): boolean {
     },
     _isLenientHeaderValidation: { configurable: true, writable: true, value: () => false },
   })
-  let received: unknown
+  let received: unknown[] = []
   const probe = Object.create(IngeniumResShim.prototype, {
-    setHeader: { value: (name: string) => (received = name) },
+    setHeader: { value: (...args: unknown[]) => (received = args) },
   }) as OutgoingMessage
+  const sent = ['a=1', 'b=2']
+  let works = false
   try {
-    OutgoingMessage.prototype.setHeader.call(probe, 'X-Probe', ['1'])
+    OutgoingMessage.prototype.setHeader.call(probe, 'Set-Cookie', sent)
+    works = received.length === 2 && received[0] === 'Set-Cookie' && received[1] === sent
   } catch {
-    return false
+    // `works` stays false.
   }
-  return received === 'X-Probe'
+  if (!works) {
+    // Leave nothing behind. A half-working hook is worse than none: it turned
+    // cookie values into header names, and the whole response into a 500.
+    delete proto[kOutHeaders]
+    delete proto['_isLenientHeaderValidation']
+  }
+  return works
 }
 
 if (!acceptNodeSetHeader()) {

@@ -63,6 +63,16 @@ table names a version that is not installed or a test that no longer exists.
 
 ## Limits
 
+- **Paths are not normalised for the middleware.** `req.path` and `req.url` are what
+  the client sent, while the router serves `//admin/secret` as `/admin/secret`. A
+  guard that decides by reading the path can be walked around. Mount it on a prefix,
+  `app.use('/admin', expressCompat(guard))`, which the framework matches in every
+  spelling. See the security note in the
+  [support table](../../docs/express-middleware-support.md#security-a-guard-that-reads-the-path).
+- **`req.query`** is parsed on first use and holds at most 1,000 parameters; a query
+  with more fails the request with a 400 when a middleware reads it.
+- **`next()` after `res.end()`.** The middleware's own response is sent and the rest
+  of the chain does not run.
 - **Endless responses.** A response that the middleware writes itself is collected and
   sent when it ends, or streamed from 1 MiB on. An Express middleware that sends its
   own small, never-ending event stream does not work. Use `ingenium.sse()`.

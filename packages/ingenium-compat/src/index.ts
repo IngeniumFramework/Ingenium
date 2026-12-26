@@ -42,6 +42,30 @@ export interface ExpressCompatOptions {
   allowKnownBroken?: boolean
 }
 
+/**
+ * Read once at module load, so a production build sees `if (false)` in front of
+ * the diagnostic below and drops it.
+ */
+const IS_DEV = process.env.NODE_ENV !== 'production'
+let warnedNextAfterEnd = false
+
+/** Development only, once per process: the middleware has a bug that Express hides. */
+function warnAboutNextAfterEnd(): void {
+  if (warnedNextAfterEnd) return
+  warnedNextAfterEnd = true
+  try {
+    process.emitWarning(
+      'ingenium-compat: an Express middleware called next() after it had ended the response ' +
+        '(for example `res.status(401).json(...)` without a `return`). Its response is the one that is sent, ' +
+        'and the rest of the chain is not run. Under Express the next handler would run and fail to answer. ' +
+        'Add the missing `return`. (Reported once, and not in production.)',
+      { type: 'IngeniumCompatWarning' },
+    )
+  } catch {
+    /* worker contexts may throw on emitWarning */
+  }
+}
+
 // The unpatched Writable methods. If a wrapped middleware reassigns either on
 // the instance (the compression / express-session pattern), it is a
 // response-transformer and the downstream response must be replayed THROUGH
@@ -219,6 +243,15 @@ export function expressCompat(
         // one by now. Running the chain would act on the wrong request.
         if (settled || isOver()) {
           ok()
+          return
+        }
+        // The middleware has ended the response and calls `next()` all the same:
+        // a guard with `res.status(401).json(...)` and no `return`. Under Express
+        // the client gets the 401, because the handler cannot send a second
+        // response. Here the handler writes to the context, and its body went
+        // out in place of the 401. 'finish' (registered above) settles.
+        if (res.writableEnded) {
+          if (IS_DEV) warnAboutNextAfterEnd()
           return
         }
         // Mirror req.* mutations (req.body from body-parser, req.session, …)

@@ -107,6 +107,43 @@ describe('Express response helpers', () => {
     expect((await pair.same('/go', { method: 'HEAD' })).body.length).toBe(0)
   })
 
+  it('a header value that Node cannot send is refused where the middleware sets it, as under Express', async () => {
+    const caught: Record<string, string[]> = { express: [], ingenium: [] }
+    let side = 'express'
+    const pair = await bootPair(() => {
+      const mine = caught[side]!
+      side = 'ingenium'
+      const attempt = (res: any, value: string): void => {
+        try {
+          res.setHeader('x-name', value)
+          mine.push('set')
+        } catch {
+          mine.push('threw')
+        }
+        res.end('done')
+      }
+      return {
+        use: [
+          answering({
+            'beyond-latin1': (res) => attempt(res, '日本'),
+            control: (res) => attempt(res, 'a\u0001b'),
+            latin1: (res) => attempt(res, 'caf\u00e9'),
+            uncaught: (res) => res.setHeader('x-name', '日本'),
+          }),
+        ],
+      }
+    })
+    await pair.same('/beyond-latin1')
+    await pair.same('/control')
+    // Latin-1 is accepted by both. How the bytes go out is the transport's
+    // business (Node writes them as UTF-8 when the first chunk is a string).
+    await pair.send('/latin1')
+    expect(caught.ingenium).toEqual(['threw', 'threw', 'set'])
+    expect(caught.ingenium).toEqual(caught.express)
+    // Not caught by the middleware: a 500 from either framework.
+    expect((await pair.same('/uncaught', { compareBody: false })).status).toBe(500)
+  })
+
   it('caveat: res.type() knows a few extensions only, where Express knows them all', async () => {
     const pair = await bootPair(() => ({
       use: [answering({ png: (res) => res.type('png').end('x'), js: (res) => res.type('js').end('x') })],

@@ -24,6 +24,26 @@ const IS_DEV = process.env.NODE_ENV !== 'production'
  */
 const STATE = Symbol('ingenium-compat.state')
 
+/** The query string of the request, kept unparsed until someone reads `req.query`. */
+const RAW_QUERY = Symbol('ingenium-compat.rawQuery')
+/** This shim's own `req.query`, once it was read or assigned. */
+const QUERY = Symbol('ingenium-compat.query')
+/**
+ * The parsed query of a request, shared by every shim of that request, or
+ * `null` when it has too many parameters. Keyed by the request's state object,
+ * which every shim of the request already holds and which is not reused.
+ */
+const PARSED_QUERIES = new WeakMap<object, Query | null>()
+
+/**
+ * The most parameters `req.query` will hold. The same number as the core's
+ * `MAX_QUERY_PARAMS` (it is not exported) and as the `parameterLimit` of `qs`,
+ * which parses the query under Express.
+ */
+const MAX_QUERY_PARAMS = 1000
+
+type Query = Record<string, string | string[]>
+
 /**
  * A real `stream.Readable` that presents an Express/`IncomingMessage`-style
  * request surface over a `IngeniumContext`.
@@ -64,8 +84,9 @@ export class IngeniumReqShim extends Readable {
   originalUrl: string
   baseUrl = ''
   path: string
-  // Express middleware reads `req.query` as a parsed object, not URLSearchParams.
-  query: Record<string, string | string[]>
+  /** See `RAW_QUERY` and `QUERY`. */
+  [RAW_QUERY]: string;
+  [QUERY]: Query | undefined
   /**
    * Route parameters, for middleware in front of a route (`param('id')` of
    * `express-validator`, an ownership check). A copy, like `query`: the
@@ -96,7 +117,8 @@ export class IngeniumReqShim extends Readable {
     this.url = ctx.url
     this.originalUrl = ctx.url
     this.path = ctx.path
-    this.query = parseQuery(ctx.rawQuery)
+    this[RAW_QUERY] = ctx.rawQuery
+    this[QUERY] = undefined
     this.params = { ...ctx.params }
     // ctx.headers is already lowercased per Node convention.
     this.headers = { ...ctx.headers } as IncomingHttpHeaders
@@ -130,6 +152,39 @@ export class IngeniumReqShim extends Readable {
 
     this[STATE] = state
     REQ_INTERNAL.set(this, { ctx, epoch: ctx._epoch, release: null, wired: false, src: null, baseline, linked })
+  }
+
+  /**
+   * The query as an object, which is how Express middleware reads it.
+   *
+   * Parsed on first use, and once per request however many wrappers there
+   * are. WHY: it used to be parsed in the constructor of every shim, with one
+   * `getAll()` per distinct key, which is quadratic. One request with a 16 KB
+   * query of 4,000 keys held the event loop for 40 ms per wrapped middleware,
+   * whether or not any of them looked at the query.
+   *
+   * Each shim gets a copy of the parsed object, so that what one middleware
+   * does to its `req.query` stays its own (see `warnAboutLostRewrites`).
+   *
+   * A query with more than `MAX_QUERY_PARAMS` parameters fails the request
+   * with a 400. Express would hand the middleware the first thousand, but the
+   * handler behind it reads all of them from `ctx.query`, and a guard that
+   * looks for a forbidden parameter must not be shown fewer than the handler.
+   */
+  get query(): Query {
+    const own = this[QUERY]
+    if (own !== undefined) return own
+    const parsed = parsedQueryOf(this)
+    if (parsed !== null) return (this[QUERY] = copyQuery(parsed))
+    const err = new IngeniumBadRequestError(`Too many query parameters (limit ${MAX_QUERY_PARAMS})`)
+    // Not thrown where there is a listener: the caller may be a callback of the
+    // middleware, where nothing would catch it. `expressCompat` listens.
+    if (this.listenerCount('error') === 0) throw err
+    this.destroy(err)
+    return (this[QUERY] = Object.create(null) as Query)
+  }
+  set query(value: Query) {
+    this[QUERY] = value
   }
 
   /** Node's older name for `socket`. `http-proxy` and `cookies` still read it. */
@@ -307,13 +362,40 @@ export function releaseReqShim(req: IngeniumReqShim): void {
   src.resume()
 }
 
-function parseQuery(rawQuery: string): Record<string, string | string[]> {
-  const out: Record<string, string | string[]> = Object.create(null) as Record<string, string | string[]>
+/**
+ * One pass over the parameters. `null` once there are more than the limit: the
+ * walk stops there, so the work is bounded by the limit and not by the request.
+ */
+function parseQuery(rawQuery: string): Query | null {
+  const out = Object.create(null) as Query
   if (!rawQuery) return out
-  const params = new URLSearchParams(rawQuery)
-  for (const key of new Set(params.keys())) {
-    const all = params.getAll(key)
-    out[key] = all.length > 1 ? all : (all[0] ?? '')
+  let count = 0
+  for (const [key, value] of new URLSearchParams(rawQuery)) {
+    if (++count > MAX_QUERY_PARAMS) return null
+    const existing = out[key]
+    if (existing === undefined) out[key] = value
+    else if (Array.isArray(existing)) existing.push(value)
+    else out[key] = [existing, value]
+  }
+  return out
+}
+
+/** The request's parsed query, parsed at most once for all of its shims. */
+function parsedQueryOf(req: IngeniumReqShim): Query | null {
+  const state = req[STATE]
+  let parsed = PARSED_QUERIES.get(state)
+  if (parsed === undefined) {
+    parsed = parseQuery(req[RAW_QUERY])
+    PARSED_QUERIES.set(state, parsed)
+  }
+  return parsed
+}
+
+function copyQuery(parsed: Query): Query {
+  const out = Object.create(null) as Query
+  for (const key in parsed) {
+    const value = parsed[key]!
+    out[key] = typeof value === 'string' ? value : value.slice()
   }
   return out
 }
@@ -434,7 +516,7 @@ function warnAboutLostRewrites(req: IngeniumReqShim, ctx: IngeniumContext): void
     const changed =
       field === 'method' ? req.method !== ctx.method
       : field === 'url' ? req.url !== ctx.url
-      : field === 'query' ? !sameValues(req.query, parseQuery(ctx.rawQuery))
+      : field === 'query' ? queryChanged(req)
       : field === 'params' ? !sameValues(req.params, ctx.params)
       : !sameValues(req.headers, ctx.headers)
     if (!changed) continue
@@ -452,6 +534,14 @@ function warnAboutLostRewrites(req: IngeniumReqShim, ctx: IngeniumContext): void
       /* worker contexts may throw on emitWarning */
     }
   }
+}
+
+/** A `req.query` that was never read or assigned cannot have been changed. */
+function queryChanged(req: IngeniumReqShim): boolean {
+  const own = req[QUERY]
+  if (own === undefined) return false
+  const parsed = parsedQueryOf(req)
+  return parsed !== null && !sameValues(own, parsed)
 }
 
 /** Do two header or query bags hold the same strings and string lists? */

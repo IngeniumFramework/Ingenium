@@ -267,6 +267,8 @@ describe('header injection', () => {
     ['vary', (r: any) => r.vary('a\r\nb: c')],
     ['type', (r: any) => r.type('text/html\r\nb: c')],
     ['redirect', (r: any) => r.redirect('/x\r\nset-cookie: x=1')],
+    ['redirect with a NUL', (r: any) => r.redirect('/x\0y')],
+    ['redirect with a line break after other text to escape', (r: any) => r.redirect(302, '/日本 x\nset-cookie: x=1')],
     ['writeHead object', (r: any) => r.writeHead(200, { 'x-a': 'a\r\nb' })],
     ['writeHead flat array', (r: any) => r.writeHead(200, ['x-a', 'a\r\nb'])],
   ])('res.%s rejects CR/LF', async (_n, act) => {

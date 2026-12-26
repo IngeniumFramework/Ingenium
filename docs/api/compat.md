@@ -37,6 +37,18 @@ app.use(expressCompat(helmet()))
 app.use(expressCompat(cookieParser()))
 ```
 
+## Security: mount guards on a prefix
+
+A wrapped middleware sees `req.path`, `req.url` and `req.originalUrl` as the client sent them. The router is more forgiving: it serves `//admin/secret` as the route `/admin/secret`. A wrapped guard that decides by reading the path, such as `if (req.path.startsWith('/admin'))`, therefore refuses `/admin/secret` and lets `//admin/secret` through to the same handler.
+
+Mount the guard on the prefix, which the framework matches in every spelling (empty segments, percent-escapes, dot segments, letter case):
+
+```ts
+app.use('/admin', expressCompat(requireLogin))
+```
+
+See [Security: a guard that reads the path](../express-middleware-support.md#security-a-guard-that-reads-the-path) for the details and the test that pins both halves.
+
 ## Behavior
 
 The shim wraps a `(req, res, next)` middleware so it can run inside an Ingenium middleware chain. The `req`/`res` passed to the middleware are **real Node streams** (`req` extends `stream.Readable`, `res` extends `stream.Writable`/`EventEmitter`) wired to the `IngeniumContext`:
@@ -50,6 +62,9 @@ The shim wraps a `(req, res, next)` middleware so it can run inside an Ingenium 
   - If the handler throws, the middleware still gets to finish before the error goes on: `express-session` saves the session and sets its cookie, `response-time` adds its header.
 - What a middleware adds to `req` (`req.user`, `req.body`, `req.session`, …) lives in `ctx.state` and is shared with it, in both directions. `ctx.state.session.regenerate(cb)` and Passport's `ctx.state.login(user, cb)` work in a handler.
 - `req.params` is a copy of `ctx.params`, for middleware in front of a route.
+- `req.query` is parsed when a middleware first reads it, once per request. More than 1,000 parameters fail the request with a 400 at that point.
+- On a route with a `response` schema, `res.json()` and `res.send(object)` of a wrapped handler go through the schema exactly as `ctx.json()` does.
+- A middleware that ends the response and then still calls `next()` has its own answer sent; the rest of the chain does not run. In development you get an `IngeniumCompatWarning`.
 - Changes to `req.method`, `req.url`, `req.query`, `req.params` and `req.headers` are **not** carried over. Middleware that works by rewriting them, such as `method-override`, `hpp` or `express-mongo-sanitize`, has no effect on Ingenium handlers. In development you get an `IngeniumCompatWarning`.
 - A path given to `app.use(path, expressCompat(mw))` is **not** stripped from `req.url`.
 - An error reply, and the 404 for a request no route answers, are written after every middleware has returned. A wrapped `compression` does not compress them, and a wrapped logger records no status for them.
