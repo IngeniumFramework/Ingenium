@@ -28,6 +28,12 @@ an escaped slash or a backslash, such as `app.get('/admin%2Fx', ...)` or
 `app.get('/admin\\x', ...)`. 0.0.8 closes that. If you have such a route, check
 what it served in the meantime.
 
+Also check for middleware that decides from `ctx.path` with a string
+comparison, such as `ctx.path.startsWith('/admin')`. A request for
+`//admin/x` gets past it and still reaches the route `/admin/x`. This is not
+new, and 0.0.8 does not change it. Mount such a guard on a prefix instead:
+`app.use('/admin', guard)`.
+
 One related case is known and not fixed: a middleware prefix that itself
 contains an escaped slash followed by a constrained param. Do not write
 prefixes with escaped slashes.

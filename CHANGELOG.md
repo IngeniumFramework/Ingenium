@@ -79,6 +79,7 @@ has the details.
 
 ### Known limits
 
+- **A middleware that decides from `ctx.path` by hand can be bypassed with a doubled slash.** `//admin/x` reaches the route `/admin/x`, while `ctx.path.startsWith('/admin')` is false for it. This is not new in 0.0.8. Guards mounted on a prefix (`app.use('/admin', guard)`, scopes, mounted routers) are not affected. See [Guard by prefix](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/routing.md#guard-by-prefix-not-by-reading-the-path).
 - No middleware sees the final status of a request that no route answers: the 404 or 405 is decided after the middleware chain returns. `accessLog()` and `observeRequests()` see it; plain middleware and wrapped Express loggers do not.
 - `ingenium migrate` writes a helper file, `express-bridge`, into the project for what the shim does not do itself. It is not updated by `npm update`.
 - The typed client's error results are `unknown`, and its result types rest on trusting the server unless `validateResponse` is on.
