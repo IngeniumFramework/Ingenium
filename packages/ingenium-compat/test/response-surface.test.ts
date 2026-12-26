@@ -110,3 +110,31 @@ describe('response helpers behave like Express', () => {
     expect(ran).toBe(true)
   })
 })
+
+describe('req.hostname when the request names no host', () => {
+  /** What a wrapped middleware reads as `req.hostname`, for these request headers. */
+  async function hostnameFor(headers: Record<string, string>): Promise<unknown> {
+    const ctx = new IngeniumContext()
+    ctx.method = 'GET'
+    ctx.url = '/'
+    ctx.path = '/'
+    ctx.headers = headers
+    let seen: unknown = 'never read'
+    await expressCompat((req, _res, next) => {
+      seen = req.hostname
+      next()
+    })(ctx, async () => {})
+    return seen
+  }
+
+  it('is undefined, as under Express, and not the localhost that ctx.hostname falls back to', async () => {
+    // HTTP/1.0 allows a request with no Host header. A check such as
+    // `req.hostname === 'localhost'` must not start passing for it.
+    expect(await hostnameFor({})).toBeUndefined()
+  })
+
+  it('is still localhost when the client says so', async () => {
+    expect(await hostnameFor({ host: 'localhost:3000' })).toBe('localhost')
+    expect(await hostnameFor({ host: '[::1]:3000' })).toBe('[::1]')
+  })
+})

@@ -636,7 +636,7 @@ export function analyzeHandler(
     )
   }
 
-  /** `req.hostname === 'example.com'`: equal in both forms, since neither form of an IPv6 host is a plain name. */
+  /** `req.hostname === 'example.com'`: a well-formed Host header gives the same name under both. */
   const comparesWithPlainName = (decision: TS.Node, access: TS.Node): boolean => {
     if (!ts.isBinaryExpression(decision)) return false
     const equality =
@@ -659,7 +659,7 @@ export function analyzeHandler(
       'blocker',
       'HOSTNAME_DECISION',
       at,
-      'This code decides something from req.hostname in a way the tool cannot follow. For a Host header that is an IPv6 address Express gives [::1], with the brackets, and the shim gives ::1. A comparison with one plain name (req.hostname === "example.com") is not affected and is converted; a list, a pattern or a function may be. Port this check to ctx and compare both forms.',
+      'This code decides something from req.hostname in a way the tool cannot follow. Express and the shim give the same name for an ordinary Host header, and [::1], with the brackets, for an IPv6 address. They differ for a malformed header: an IPv6 address without brackets, or a name with two colons, is cut at a different colon, so a name on a list can match under one and not the other. A comparison with one plain name (req.hostname === "example.com") is converted; a list, a pattern or a function is left to you. Port this check to ctx and decide what those requests should get.',
       DOCS.gotchas,
     )
   }
@@ -702,7 +702,7 @@ export function analyzeHandler(
           'difference',
           'REQ_HOSTNAME_FORM',
           access,
-          'req.hostname: for a Host header that is an IPv6 address Express gives [::1], with the brackets; the shim gives ::1.',
+          'req.hostname: a malformed Host header (an IPv6 address without brackets, or a name with two colons) is cut at a different colon than under Express. A well-formed one gives the same name.',
           DOCS.differences,
         )
       }

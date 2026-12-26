@@ -109,7 +109,7 @@ export class IngeniumReqShim extends Readable {
   ips: string[]
   protocol: string
   secure: boolean
-  hostname: string
+  hostname: string | undefined
 
   constructor(ctx: IngeniumContext) {
     super()
@@ -132,7 +132,14 @@ export class IngeniumReqShim extends Readable {
     this.ips = [...ctx.ips]
     this.protocol = ctx.protocol
     this.secure = ctx.secure
-    this.hostname = ctx.hostname
+    // Two places where ctx.hostname is not what Express reports, and code that
+    // compares req.hostname with names written for Express would decide
+    // otherwise: Express leaves the brackets on an IPv6 literal (`[::1]`), and
+    // gives undefined, not `localhost`, when the request names no host at all
+    // (HTTP/1.0 allows that).
+    const host = ctx.hostname
+    if (host === 'localhost' && ctx.headers['host'] === undefined) this.hostname = undefined
+    else this.hostname = host.includes(':') && host[0] !== '[' ? `[${host}]` : host
     // Linked by `expressCompat`. Declared here so it counts as scaffolding.
     this.res = undefined
 

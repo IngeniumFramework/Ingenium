@@ -156,3 +156,23 @@ describe('Express response helpers', () => {
     expect(js.ingenium.headers['content-type']).toBe('text/javascript; charset=utf-8')
   })
 })
+
+describe('req.hostname', () => {
+  it('keeps the brackets on an IPv6 literal, with and without a port, as Express does', async () => {
+    const pair = await bootPair(() => ({
+      use: [(req: any, res: any) => res.json({ hostname: req.hostname })],
+    }))
+    const seen: Record<string, unknown> = {}
+    for (const host of ['[::1]:3000', '[::1]', '[2001:db8::7]:8443', 'example.com:8080', 'example.com']) {
+      seen[host] = JSON.parse(String((await pair.same('/', { headers: { host } })).body)).hostname
+    }
+    // An allowlist written for Express compares with the bracketed spelling.
+    expect(seen).toEqual({
+      '[::1]:3000': '[::1]',
+      '[::1]': '[::1]',
+      '[2001:db8::7]:8443': '[2001:db8::7]',
+      'example.com:8080': 'example.com',
+      'example.com': 'example.com',
+    })
+  })
+})
