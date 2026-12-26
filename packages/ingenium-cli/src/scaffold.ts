@@ -83,7 +83,7 @@ export function validateProjectName(name: string): string | undefined {
   return undefined
 }
 
-function errorCode(err: unknown): string | undefined {
+export function errorCode(err: unknown): string | undefined {
   return (err as NodeJS.ErrnoException | undefined)?.code
 }
 
@@ -105,7 +105,7 @@ function substitute(contents: string, options: ScaffoldOptions): string {
     .replace(/\$\{INGENIUM_VERSION\}/g, () => options.ingeniumVersion)
 }
 
-const LINK_REFUSED = 'refusing to write through a symbolic link'
+export const LINK_REFUSED = 'refusing to write through a symbolic link'
 
 /**
  * Refuses a symbolic link at the target or at any folder between `root` and
@@ -113,7 +113,7 @@ const LINK_REFUSED = 'refusing to write through a symbolic link'
  * it leads. A dangling link is refused like any other. Stops at the first name
  * that does not exist, since nothing below it can exist either.
  */
-async function assertNoLinkOnTheWay(root: string, target: string): Promise<void> {
+export async function assertNoLinkOnTheWay(root: string, target: string): Promise<void> {
   const rel = relative(root, target)
   if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`target is not inside ${root}: ${target}`)
@@ -138,7 +138,7 @@ async function assertNoLinkOnTheWay(root: string, target: string): Promise<void>
  * came from a cloned repo. Writing through one would overwrite a file outside
  * the project, so refuse instead of following it.
  */
-async function assertInsideTarget(target: string, file: string): Promise<void> {
+export async function assertInsideTarget(target: string, file: string): Promise<void> {
   const rel = relative(await realpath(target), await realpath(dirname(file)))
   // `relative()` answers with an absolute path across Windows drives.
   let escapes = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
