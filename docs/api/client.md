@@ -66,7 +66,7 @@ app.implement(getUser, { auth: ['admin'], tags: ['users'] }, handler)
 
 | Option | Type | Notes |
 |---|---|---|
-| `baseUrl` | `string` | Required. Origin and optional prefix. Trailing slashes are removed. A path alone works in a browser. |
+| `baseUrl` | `string` | Required. Origin and optional prefix. Trailing slashes are removed. A path alone works in a browser. A query string or fragment throws. |
 | `fetch` | `(url, init) => Promise<Response>` | Defaults to the global `fetch`. |
 | `headers` | object, or a function returning one (may be async) | Sent with every request. The function runs per request. |
 | `init` | `RequestInit` without `method`, `headers`, `body`, `signal` | For `credentials`, `mode`, `cache`. |
@@ -100,6 +100,7 @@ type Result =
 
 ### How requests are built
 
+- The pattern is split into segments the way the server's router splits it, constraints included.
 - Path params are percent-encoded. A value of `.` or `..`, or an empty value, throws a `TypeError`: a URL parser would remove the segment and the request would reach another route.
 - A wildcard param (`*path`) keeps its slashes. Each piece is encoded and checked the same way.
 - In `query`, an array repeats the key and `undefined` or `null` is left out.

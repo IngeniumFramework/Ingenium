@@ -34,6 +34,9 @@ list cannot leave.
 - A single validator covers every 2xx status.
 - A map (`{ 201: User, 404: Problem }`) is checked per status, exact code
   first, then the class (`2XX`).
+- `default` in a map stands for every status without an entry of its own. A
+  map that holds a validator and any key that is not a status or `default`
+  throws at registration: read as a plain schema, one typo turned the check off.
 - A 2xx status that the map does not list is an error. `ctx.json(row, 201)` on
   a route that only declares 200 would otherwise leave unchecked.
 - Other statuses that are not listed pass. Error bodies are written by hand
@@ -42,7 +45,10 @@ list cannot leave.
   `error.issues` for `onError` hooks and are not sent to the client.
 - `filterResponse: false` keeps the schema for types and documentation only.
 
-The filter covers a returned value, `ctx.json()` and `ctx.jsonWithEtag()`. It
+The filter covers a returned value, `ctx.json()`, `ctx.jsonWithEtag()` and a
+JSON body given to `ctx.halt()`. A status that changes after the body was
+written is compared with the one the body was judged under when the handler
+is done. It
 is on the context only while the handler runs, and steps aside once the request
 has timed out, so the error boundary, `onError` hooks and `after` filters are
 never held to a route's schema. `ctx.send()`, `ctx.text()` and streams are not

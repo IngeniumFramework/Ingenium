@@ -54,13 +54,15 @@ A validator in `response` is run on the JSON the handler sends. The **output** o
 | `response` value | Checked |
 |---|---|
 | a validator | every 2xx response |
-| `{ 200: A, 404: B }` | each listed status against its entry, exact code first, then the class (`2XX`) |
+| `{ 200: A, 404: B }` | each listed status against its entry, exact code first, then the class (`2XX`), then `default` |
 | a plain JSON Schema, or a map of them | nothing. Documentation only |
 
-- **Unlisted 2xx in a map:** an error. Add the status or the body leaves unchecked.
+- **Map keys:** status codes (`200`), classes (`'2XX'`) and `default`, which stands for every status without an entry of its own. A map that holds a validator and any other key throws a `TypeError` at registration, so a typo cannot switch the check off.
+- **Unlisted 2xx in a map without `default`:** an error. Add the status or the body leaves unchecked.
 - **Unlisted other statuses:** pass. Error bodies have shapes that routes do not declare.
 - **A mismatch:** 500 with code `RESPONSE_VALIDATION_FAILED` and the fixed message `Response did not match the route schema`. The details are on `error.issues` for `onError` hooks and are not sent to the client.
-- **What is checked:** a returned object or array, `ctx.json()`, `ctx.jsonWithEtag()`.
+- **What is checked:** a returned object or array, `ctx.json()`, `ctx.jsonWithEtag()` (and `respondJsonWithEtag()`), and `ctx.halt(status, object)`.
+- **A status set after the body:** `ctx.json(row, 400); ctx.status(200)` is a 500. The body was judged under the status it was written with, and may not leave under one that needs a check it did not get.
 - **What is not:** `ctx.send()`, `ctx.text()`, `ctx.html()`, streams, and anything written by `app.onError`, `onError` hooks, `after` filters or the default error boundary.
 - **Asynchronous validators:** work for a returned value. `ctx.json()` cannot wait for one and answers 500; return the value instead.
 - **Cost:** one validation per response. This is a safety check, not a faster serialiser. `filterResponse: false` keeps the schema for types and documentation and sends the value as it is.

@@ -2,6 +2,7 @@ import type { Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import { IngeniumBadRequestError, IngeniumPayloadTooLargeError, IngeniumValidationError } from '../errors.ts'
 import type { ParseSchema, SafeParseSchema } from '../schema/validator-types.ts'
+import { isThenable } from '../schema/validate.ts'
 import {
   assertByteLimit,
   bodyTooLarge,
@@ -293,7 +294,7 @@ export class IngeniumBody {
       // 1. Standard Schema v1 — most modern, takes precedence.
       if (isStandardSchema(schema)) {
         const maybe = schema['~standard'].validate(parsed)
-        const result = maybe instanceof Promise ? await maybe : maybe
+        const result = isThenable(maybe) ? await maybe : maybe
         if (result.issues) {
           const fields: Record<string, string> = {}
           for (const issue of result.issues) {
@@ -317,7 +318,9 @@ export class IngeniumBody {
       }
       // 3. Plain parse.
       try {
-        return (schema as ParseSchema<T>).parse(parsed)
+        // Awaited here: an `async parse()` that rejects is a validation failure
+        // like one that throws, not an unexplained 500.
+        return await (schema as ParseSchema<T>).parse(parsed)
       } catch (err) {
         throw new IngeniumValidationError({ _: (err as Error).message ?? 'validation failed' })
       }

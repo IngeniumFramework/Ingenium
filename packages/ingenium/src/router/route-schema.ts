@@ -1,7 +1,8 @@
 import type { IngeniumContext, ResponseFilter } from '../context/context.ts'
-import { IngeniumResponseValidationError, IngeniumValidationError } from '../errors.ts'
+import { IngeniumHaltError, IngeniumResponseValidationError, IngeniumValidationError } from '../errors.ts'
 import { reflectsAsJson } from '../response/reflect.ts'
 import {
+  isThenable,
   isValidator,
   runValidator,
   type AnyValidator,
@@ -86,34 +87,45 @@ function isStatusKey(k: string): boolean {
  * not listed throws: `ctx.json(row, 201)` on a route that only declares 200
  * would otherwise leave unchecked, which is the leak the schema is there to
  * prevent. Other statuses that are not listed pass, because error bodies are
- * written by hand and by the framework in shapes no route declares.
+ * written by hand and by the framework in shapes no route declares. The
+ * OpenAPI key `default` stands for every status without an entry of its own.
+ *
+ * A map that holds a validator must consist of status keys and `default`
+ * only, and throws otherwise. It used to be taken for a plain JSON Schema as
+ * soon as one key was not a status: a typo, or `default`, switched the whole
+ * filter off without a word while the handler was still typed against it.
  */
-function compileResponse(response: unknown): CompiledRouteSchema['select'] {
+function compileResponse(method: HttpMethod, path: string, response: unknown): CompiledRouteSchema['select'] {
   if (isValidator(response)) {
     return (status) => (status >= 200 && status < 300 ? response : undefined)
   }
   if (response === null || typeof response !== 'object') return null
   const keys = Object.keys(response)
-  if (keys.length === 0 || !keys.every(isStatusKey)) return null
+  const map = response as Record<string, unknown>
+  if (!keys.some((key) => isValidator(map[key]))) return null
 
   // `null` marks a status that is declared for documentation only.
   const byStatus = new Map<string, AnyValidator | null>()
-  let enforced = false
+  let fallback: AnyValidator | null | undefined
   for (const key of keys) {
-    const entry = (response as Record<string, unknown>)[key]
-    if (isValidator(entry)) {
+    const entry = isValidator(map[key]) ? map[key] : null
+    if (key === 'default') {
+      fallback = entry
+    } else if (isStatusKey(key)) {
       byStatus.set(key.toUpperCase(), entry)
-      enforced = true
     } else {
-      byStatus.set(key.toUpperCase(), null)
+      throw new TypeError(
+        `${where(method, path, 'response')}: '${key}' is not a status code. ` +
+          `A response map takes keys such as 200, '2XX' and 'default'.`,
+      )
     }
   }
-  if (!enforced) return null
 
   return (status) => {
     const exact = String(status)
     let found = byStatus.get(exact)
     if (found === undefined) found = byStatus.get(`${exact[0]}XX`)
+    if (found === undefined) found = fallback
     if (found === undefined) {
       if (status >= 200 && status < 300) {
         throw new IngeniumResponseValidationError(
@@ -148,7 +160,7 @@ export function compileRouteSchema(
   if (schema.filterResponse !== undefined && typeof schema.filterResponse !== 'boolean') {
     throw new TypeError(`${where(method, path, 'filterResponse')}: expected a boolean`)
   }
-  const select = schema.filterResponse === false ? null : compileResponse(schema.response)
+  const select = schema.filterResponse === false ? null : compileResponse(method, path, schema.response)
   const params = schema.params as AnyValidator | undefined
   const query = schema.query as AnyValidator | undefined
   const body = schema.body as AnyValidator | undefined
@@ -187,11 +199,13 @@ export function withRouteSchema(
           // After a timeout the handler is still running, so this is still
           // installed, and the writer is the error boundary with its 503.
           if (ctx._timedOut) return value
+          // Remembered, so that a status set after this call is noticed.
+          ctx._judgedStatus = status
           const schema = select(status)
           if (schema === undefined) return value
           const outcome = runValidator(schema, value)
-          if (outcome instanceof Promise) {
-            outcome.catch(() => {})
+          if (isThenable(outcome)) {
+            outcome.then(undefined, () => {})
             throw new IngeniumResponseValidationError({
               _: 'the response validator is asynchronous: return the value from the handler instead of calling ctx.json()',
             })
@@ -210,7 +224,7 @@ export function withRouteSchema(
       let validBody: unknown
       if (params !== undefined) {
         const pending = runValidator(params, ctx.params)
-        const outcome = pending instanceof Promise ? await pending : pending
+        const outcome = isThenable(pending) ? await pending : pending
         if (!outcome.ok) throw new IngeniumValidationError(outcome.fields)
         validParams = outcome.value
       }
@@ -226,15 +240,42 @@ export function withRouteSchema(
     let result: unknown
     try {
       result = await handler(ctx)
+    } catch (err) {
+      // `ctx.halt(200, row)` is the handler answering, by another door. The
+      // error boundary would send the body as it is.
+      if (err instanceof IngeniumHaltError && err.bodyShape === 'json' && ctx._epoch === epoch) {
+        const schema = select(err.statusCode)
+        if (schema !== undefined) {
+          const pending = runValidator(schema, err.body)
+          const body = checked(isThenable(pending) ? await pending : pending)
+          throw new IngeniumHaltError(err.statusCode, body as Record<string, unknown>)
+        }
+      }
+      throw err
     } finally {
       // Before the error boundary or an `after` filter writes.
       ctx._responseFilter = null
     }
-    if (ctx._epoch !== epoch || ctx._written || !reflectsAsJson(ctx, result)) return result
+    if (ctx._epoch !== epoch) return result
+    if (ctx._written) {
+      // `ctx.json(row, 400); ctx.status(200)`: the body was judged as an error
+      // body, which no schema covers, and would now leave as a success.
+      const judged = ctx._judgedStatus
+      if (judged !== 0 && judged !== ctx._statusCode) {
+        const needed = select(ctx._statusCode)
+        if (needed !== undefined && needed !== select(judged)) {
+          throw new IngeniumResponseValidationError({
+            _: `the status changed from ${judged} to ${ctx._statusCode} after the body was written`,
+          })
+        }
+      }
+      return result
+    }
+    if (!reflectsAsJson(ctx, result)) return result
 
     const schema = select(ctx._statusCode)
     if (schema === undefined) return result
     const pending = runValidator(schema, result)
-    return checked(pending instanceof Promise ? await pending : pending)
+    return checked(isThenable(pending) ? await pending : pending)
   }
 }

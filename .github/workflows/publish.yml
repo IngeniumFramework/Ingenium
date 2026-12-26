@@ -164,21 +164,37 @@ jobs:
             exit 1
           fi
           DIST_TAG="${BASH_REMATCH[5]:-latest}"
-          NEW=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
+          # Each part gets six digits, so the three compare as one number.
+          for part in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"; do
+            if (( ${#part} > 6 )); then
+              echo "::error::Version part $part is too long to compare."
+              exit 1
+            fi
+          done
+          NEW=$(( 10#${BASH_REMATCH[1]} * 1000000000000 + 10#${BASH_REMATCH[2]} * 1000000 + 10#${BASH_REMATCH[3]} ))
           [[ "$NAME" =~ ^ingenium(-[a-z]+)?$ ]]
           if [[ "$DIST_TAG" == latest ]]; then
             # `latest` is what a bare `npm install` resolves. Publishing an
             # older X.Y.Z here would move it backwards for every new install.
-            # Empty for a package that has never been published.
-            CURRENT="$(npm view "$NAME" dist-tags.latest 2>/dev/null || true)"
-            if [[ "$CURRENT" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-              OLD=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
+            #
+            # Only a clear "no such package" counts as never published. Any
+            # other failure of the lookup stops the release: read as "never
+            # published", a registry hiccup would have let an old version through.
+            if CURRENT="$(npm view "$NAME" dist-tags.latest 2> "$RUNNER_TEMP/view.err")"; then
+              if ! [[ "$CURRENT" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                echo "::error::Cannot read the current latest version of $NAME: '$CURRENT'"
+                exit 1
+              fi
+              OLD=$(( 10#${BASH_REMATCH[1]} * 1000000000000 + 10#${BASH_REMATCH[2]} * 1000000 + 10#${BASH_REMATCH[3]} ))
               if (( NEW <= OLD )); then
                 echo "::error::$VERSION is not newer than the current latest, $CURRENT."
                 exit 1
               fi
-            elif [[ -n "$CURRENT" ]]; then
-              echo "::error::Cannot read the current latest version: $CURRENT"
+            elif grep -q 'E404' "$RUNNER_TEMP/view.err"; then
+              echo "$NAME has never been published."
+            else
+              echo "::error::Could not look up the current latest version of $NAME."
+              cat "$RUNNER_TEMP/view.err"
               exit 1
             fi
           fi

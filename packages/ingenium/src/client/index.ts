@@ -223,6 +223,12 @@ export function createClient<const C extends Readonly<Record<string, AnyContract
   options: ClientOptions,
 ): Client<C> {
   if (typeof options?.baseUrl !== 'string') throw new TypeError('createClient: baseUrl is required')
+  // The path and query of each call are appended to it. After a '?' or '#'
+  // they would land in the base URL's query or fragment, and every call would
+  // go to the base path.
+  if (/[?#]/.test(options.baseUrl)) {
+    throw new TypeError('createClient: baseUrl must not contain a query string or a fragment')
+  }
   const base = options.baseUrl.replace(/\/+$/, '')
   const doFetch =
     options.fetch ??

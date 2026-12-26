@@ -253,6 +253,13 @@ const BUILTIN_ROUTE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'security',
 ])
 
+/**
+ * @internal Set on the options that `app.implement()` builds. A contract's
+ * schema keys are never handed to a declarator of the same name: the client
+ * is typed from the contract, so its `body` schema has to be the one that runs.
+ */
+const FROM_CONTRACT: unique symbol = Symbol('ingenium.fromContract')
+
 /** Schema keys that a declarator of the same name takes over. `response` was always built in. */
 const INPUT_SCHEMA_KEYS: ReadonlySet<string> = new Set(['params', 'query', 'body', 'filterResponse'])
 
@@ -793,8 +800,9 @@ export class IngeniumApp implements PluginTarget {
       let hasBuiltins = false
       let hasUser = false
       let hasSchema = false
+      const fromContract = (opts as { [FROM_CONTRACT]?: boolean })[FROM_CONTRACT] === true
       for (const key of Object.keys(opts)) {
-        if (INPUT_SCHEMA_KEYS.has(key) && !this._declarators.has(key)) {
+        if (INPUT_SCHEMA_KEYS.has(key) && (fromContract || !this._declarators.has(key))) {
           schema[key] = opts[key]
           hasSchema = true
           // Documented as well as enforced, except the switch itself.
@@ -881,7 +889,7 @@ export class IngeniumApp implements PluginTarget {
     ) {
       throw new TypeError('IngeniumApp.implement(): the first argument must be a contract from defineRoute()')
     }
-    let opts: RouteOptions = contract.schema
+    let opts: RouteOptions = { ...contract.schema }
     let tail = args
     if (isPlainOptionsObject(args[0])) {
       const extra = args[0] as RouteOptions
@@ -895,6 +903,7 @@ export class IngeniumApp implements PluginTarget {
       opts = { ...contract.schema, ...extra }
       tail = args.slice(1)
     }
+    ;(opts as { [FROM_CONTRACT]?: boolean })[FROM_CONTRACT] = true
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)(
       contract.method,
       contract.path,
@@ -2086,7 +2095,12 @@ function normalizeResponse(value: unknown): Record<string, Response> {
   }
   const obj = value as Record<string, unknown>
   const keys = Object.keys(obj)
-  const allStatus = keys.length > 0 && keys.every(isStatusKey)
+  // `default` is OpenAPI's key for every other status. It is also a JSON
+  // Schema keyword, so alone it only makes a map when it holds a validator.
+  const allStatus =
+    keys.length > 0 &&
+    keys.every((k) => isStatusKey(k) || k === 'default') &&
+    (keys.some(isStatusKey) || isValidator(obj.default))
 
   if (allStatus) {
     const out: Record<string, Response> = {}

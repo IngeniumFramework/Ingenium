@@ -60,6 +60,20 @@ prefixes with escaped slashes.
 - **Check your middleware in the [support table](./express-middleware-support.md).**
   It lists the versions tested and the caveats for each package.
 
+## Header values
+
+`ctx.set()` now throws for a value that Node cannot put in a header: a control
+character, or a character outside Latin-1.
+
+```ts
+// before: the handler finished, then the client got a bare 500
+ctx.set('x-user-name', user.name)               // 'Zoë ✓'
+// after: throws here. Encode what may hold such characters:
+ctx.set('x-user-name', encodeURIComponent(user.name))
+```
+
+Nothing changes for values that were sent successfully before.
+
 ## Types
 
 - **`ctx.params` on a path with a literal tail.** On `/orgs/:org/users`,
