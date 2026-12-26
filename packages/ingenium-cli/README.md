@@ -104,7 +104,7 @@ The command works in two stages:
 | Flag                  | Effect                                                  |
 | --------------------- | ------------------------------------------------------- |
 | _(none)_              | Dry run: print the report and the diff.                 |
-| `--write`             | Rewrite the files, add `express-bridge.{cjs,mjs,ts}`, add `ingenium` and `ingenium-compat` to `package.json`. Nothing is installed. |
+| `--write`             | Rewrite the files, add `express-bridge.{cjs,mjs,ts}` if the app needs it, add `ingenium` and `ingenium-compat` to `package.json`. Nothing is installed. |
 | `--typescript=<path>` | TypeScript package to parse with, if the project has none. |
 
 A second run changes nothing and prints what is left, so the report is also the to-do

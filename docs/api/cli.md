@@ -61,7 +61,7 @@ every file it would change, and touches nothing.
 
 | Flag | Effect |
 |---|---|
-| `--write` | Apply the changes: rewrite the source files, add the `express-bridge` module, add `ingenium` and `ingenium-compat` to `dependencies` in `package.json`. |
+| `--write` | Apply the changes: rewrite the source files, add the `express-bridge` module if the app needs it, add `ingenium` and `ingenium-compat` to `dependencies` in `package.json`. |
 | `--typescript=<path>` | The TypeScript package to parse with: a path to `node_modules/typescript`. Only needed when the project has none. |
 
 Running it a second time changes nothing. It prints the same report without the parts

@@ -28,10 +28,10 @@ the compat shim described [below](#express-style-middleware-via-the-compat-shim)
 | --- | --- |
 | `const app = express()` | `const app = ingenium()` |
 | `express.Router()`, `Router()` | `ingenium.Router()` |
-| `app.use(cors())`, `app.use(express.json())` | `app.use(expressCompat(cors()))`, `app.use(expressCompat(express.json()))`. With Express 5: `app.use(expressBridge.handler(express.json()))`, because its body parser reads nothing behind a bare `expressCompat()`. |
-| `app.use(fn)` | `app.use(expressBridge.handler(fn))` |
+| `app.use(cors())`, `app.use(express.json())` | `app.use(expressCompat(cors()))`, `app.use(expressCompat(express.json()))` |
+| `app.use(fn)` | `app.use(expressCompat(fn))`, or `app.use(expressBridge.handler(fn))` when `fn` uses `req.get()` or `res.cookie()` |
 | `app.use('/assets', express.static(dir))` | `app.use('/assets', expressBridge.mount('/assets', express.static(dir)))` |
-| `app.get('/users/:id', auth, show)` | `app.get('/users/:id', expressBridge.handler(auth), expressBridge.handler(show))` |
+| `app.get('/users/:id', auth, show)` | `app.get('/users/:id', expressCompat(auth), expressBridge.handler(show))` |
 | `app.use('/api', router)` | unchanged |
 | `app.use(router)` | `app.use('/', router)` |
 | `app.use(fn)` after the routes (a 404 handler, a static folder) | `expressBridge.fallback(app, fn)` |
@@ -39,12 +39,25 @@ the compat shim described [below](#express-style-middleware-via-the-compat-shim)
 | `app.listen(port, () => ...)` | `app.listen(port).then(() => ...)` |
 | `app.disable('x-powered-by')`, `app.disable('etag')` | removed: Ingenium sends neither header |
 
-`expressBridge` is a file the command adds to your project, `express-bridge.cjs`,
-`.mjs` or `.ts`, next to the files that use it. `expressCompat` is made for middleware;
-the bridge adds what a route handler needs on top: `req.params`, `req.get()`,
-`res.cookie()`, the mount path that Express removes from `req.url`, and the Express
-rules for what runs when no route answered and when something failed. It is ordinary
-code that you can read and review. Delete it when nothing imports it any more.
+`expressCompat` comes from `ingenium-compat` and wraps one middleware. `expressBridge`
+is a file the command adds to your project, `express-bridge.cjs`, `.mjs` or `.ts`, next
+to the files that use it. It holds the five things an Express app relies on that
+`expressCompat` does not do:
+
+- `handler()`: the last function of a route. `expressCompat` returns a middleware, which
+  Ingenium does not accept as a route handler and which would call a `next` that a
+  handler is not given. If the function calls `next()`, the request ends where it would
+  in Express: at whatever is registered after the routes, or at the 404.
+- `req.get()`, `req.header()`, `res.cookie()`, `res.clearCookie()` and `res.contentType()`,
+  for the functions that use them.
+- `mount()`: the mount path that Express removes from `req.url` before it calls
+  `app.use('/assets', fn)`.
+- `fallback()`: middleware registered after the routes. Ingenium runs `app.use()`
+  middleware before the route, so this is run when no route answered instead.
+- `onError()`: error middleware, which `expressCompat` refuses.
+
+It is ordinary code that you can read and review. Delete it when nothing imports it any
+more.
 
 `express` stays in `package.json`, because `express.json()` and `express.static()` are
 still in use. `ingenium` and `ingenium-compat` are added. Nothing is installed: run your
@@ -59,7 +72,7 @@ later. It has four parts:
 2. *Converted, but answers differently from Express.* See the
    [list below](#what-ingenium-migrate-does-not-preserve).
 3. *Converted without being checked.* Middleware that is not in the
-   [compat matrix](../packages/ingenium-compat/COMPATIBILITY.md#matrix), and handlers
+   [support table](express-middleware-support.md#the-table), and handlers
    the command could not read (they come out of a function call, or `req` is passed on
    to other code).
 4. *Stage 2.* Every handler and middleware that is still behind the shim, with the
@@ -76,9 +89,10 @@ Each of these is reported with its file and line and is not rewritten.
 | Code | What it found |
 | --- | --- |
 | `REQ_UNSUPPORTED_MEMBER`, `RES_UNSUPPORTED_MEMBER` | A handler uses something the shim does not have: `res.render`, `res.sendFile`, `res.format`, `res.locals`, `req.accepts`, `req.is`, `req.app`, a property that middleware put on `res`. |
-| `RES_TYPE_LOOKUP` | `res.type('png')`. The shim knows `json`, `html`, `text` and `txt`; write the full type. |
-| `RES_COOKIE_SIGNED`, `RES_REDIRECT_BACK` | `res.cookie(..., { signed: true })`, `res.redirect('back')`. |
-| `REQ_REWRITE`, `REQUEST_REWRITE_MIDDLEWARE` | Code that changes `req.method`, `req.url`, `req.query` or `req.headers`, and middleware that exists to do so (`method-override`, `hpp`, `express-mongo-sanitize`). Behind the shim these are copies. |
+| `RES_TYPE_LOOKUP` | `res.type('png')`. The shim carries no MIME table: it knows `html`, `text`, `txt`, `css`, `json` and `xml`, and `js` as `text/javascript`, which is what Express 5 answers (Express 4 answers `application/javascript`). Write the full type. |
+| `RES_COOKIE_SIGNED`, `RES_REDIRECT_BACK` | `res.cookie(..., { signed: true })`, and in Express 4 `res.redirect('back')`. |
+| `REQ_REWRITE` | Code that changes `req.method`, `req.url`, `req.query` or `req.headers`. Behind the shim these are copies. |
+| `UNSUPPORTED_MIDDLEWARE` | Middleware that the [support table](express-middleware-support.md#the-table) lists as not supported: `method-override`, `hpp` and `express-mongo-sanitize`, which exist to rewrite the request, and `errorhandler`, which is error middleware. |
 | `ROUTER_REQ_URL`, `ROUTER_MOUNTED_MIDDLEWARE` | `req.url`, `req.path` or `req.baseUrl` inside a router, and `express.static()` inside a router. Express removes the mount path of the router; Ingenium does not. |
 | `NEXT_ROUTE` | `next('route')` and `next('router')`. |
 | `ENDLESS_RESPONSE` | A handler that keeps an event stream open with `res.write()`. Use `ingenium.sse()`. |
@@ -120,15 +134,16 @@ others apply to the app as a whole.
 | `QUERY_PARSER` | Express 4 parses `?a[b]=1` to `{ a: { b: '1' } }`. | `{ 'a[b]': '1' }`. Repeated keys still give an array. |
 | `PARAM_DECODE` | `/users/%zz` is a 400. | The handler gets `%zz`. |
 | `BODY_LIMIT` | No limit beyond the body parser's. | Bodies over 2 MiB are refused with a 413 unless you pass `ingenium({ maxRequestBytes })`. |
-| `REDIRECT_BODY` | `res.redirect()` sends a short "Redirecting to" body. | Empty body. Status and `Location` are the same. |
-| `CONTENT_TYPE_CHARSET` | `res.type('text/plain')` and `res.set('Content-Type', 'text/plain')` send `text/plain; charset=utf-8`. | The value as written. Add the charset. |
-| `SEND_BUFFER` | `res.send(buffer)` defaults to `application/octet-stream`. | No `Content-Type` unless you set one. |
-| `SENDSTATUS_CONTENT_TYPE` | `res.sendStatus(204)` has no `Content-Type`. | `text/plain; charset=utf-8`. |
-| `EMPTY_RESPONSE_HEADERS` | A 204 keeps a `Content-Length: 0` that code set. | No `Content-Length` on a 204. |
+| `REDIRECT_HEAD` | A `HEAD` request to a route that redirects gets the `Content-Length` of the page a `GET` would get. | No `Content-Length`. |
+| `REDIRECT_BODY` | Express 5 sends a whole HTML page with a redirect, to a client that accepts HTML. | The one paragraph that Express 4 sends. Status and `Location` are the same. |
+| `CONTENT_TYPE_CHARSET` | With `res.send()` of a string, a charset in the `Content-Type` is replaced by `utf-8`. A type that is not in lower case gets no charset from `res.set()`. `res.writeHead()` sends a type as written. | The charset you wrote is kept; a text type gets `; charset=utf-8` in all three cases. |
+| `REQ_IPS` | `req.ips` is empty unless `trust proxy` is set. | It holds the address of the client. |
+| `EMPTY_RESPONSE_HEADERS` | A 204 keeps a `Content-Length: 0` that code set (`cors` does, on preflight answers). | No `Content-Length` on a 204. |
 | `CLEAR_COOKIE_OPTIONS` | Express 4 applies `maxAge` and `expires` given to `res.clearCookie()`. | Ignored, as in Express 5. |
-| `RESPONSE_BUFFERED`, `RESPONSE_FRAMING` | `res.write()` sends each piece as it is written, chunked. So does a compressed response. | The pieces are collected and sent with `Content-Length` when the response ends, or streamed once they pass 1 MiB. |
-| `COMPRESSION_THRESHOLD` | `compression` leaves responses under 1 kB alone. | They are compressed too. |
-| `RESPONSE_TRANSFORMERS` | `compression` and `express-session` see every response. | Not Ingenium's own 404, 405 and 500, and not what error middleware writes for an error raised inside `app.use()` middleware. |
+| `RESPONSE_BUFFERED`, `RESPONSE_FRAMING` | `res.write()` and `res.writeHead()` send each piece as it is written, chunked. So does a compressed response. | The pieces are collected and sent with `Content-Length` when the response ends, or streamed once they pass 1 MiB. |
+| `ERROR_HEADERS` | Error middleware finds the status and headers that the failed code had set, and they go out with its answer. | For Ingenium's own 404, 405 and 500, and for an error raised inside `app.use()` middleware, the status, `Content-*`, `ETag`, `Last-Modified`, `Cache-Control`, `Accept-Ranges` and `Location` of the abandoned response are dropped first. An error raised by a route and answered by your error middleware is not affected. |
+| `ERROR_BOUNDARY_REPLIES` | `compression` sees every response. | Not Ingenium's own 404, 405 and 500, and not what error middleware writes for an error raised inside `app.use()` middleware: those are not compressed and carry no `Vary: Accept-Encoding`. |
+| `MIDDLEWARE_CAVEAT` | | The package works behind the shim with the caveat that its row in the [support table](express-middleware-support.md#the-table) names. The report quotes it. |
 
 ### What `ingenium migrate` cannot see
 
