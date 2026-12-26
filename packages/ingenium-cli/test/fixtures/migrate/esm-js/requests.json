@@ -26,7 +26,7 @@
   { "path": "/shop/orders", "headers": { "cookie": "user=ada" } },
   { "path": "/shop/orders/o1", "headers": { "cookie": "user=ada" } },
   { "path": "/shop/orders/o2", "headers": { "cookie": "user=ada" } },
-  { "method": "POST", "path": "/shop/orders/o1/cancel", "headers": { "cookie": "user=ada" }, "differs": ["DEFAULT_ERROR", "RESPONSE_TRANSFORMERS"] },
+  { "method": "POST", "path": "/shop/orders/o1/cancel", "headers": { "cookie": "user=ada" }, "differs": ["DEFAULT_ERROR", "ERROR_BOUNDARY_REPLIES"] },
   { "path": "/shop/orders/o1/lines/3", "headers": { "cookie": "user=ada" } },
   { "path": "/shop/nothing", "headers": { "cookie": "user=ada" } },
   { "path": "/shop/nothing" },
@@ -36,6 +36,6 @@
   { "method": "HEAD", "path": "/app.js" },
   { "path": "/app.js", "headers": { "if-modified-since": "Wed, 01 Jan 2025 00:00:00 GMT" } },
   { "path": "/missing.png" },
-  { "path": "/missing.png", "headers": { "accept-encoding": "gzip" }, "differs": ["COMPRESSION_THRESHOLD"] },
-  { "path": "/health", "headers": { "accept-encoding": "gzip" }, "differs": ["COMPRESSION_THRESHOLD"] }
+  { "path": "/missing.png", "headers": { "accept-encoding": "gzip" } },
+  { "path": "/health", "headers": { "accept-encoding": "gzip" } }
 ]

@@ -286,7 +286,7 @@ describe('migrate: what it cannot convert', () => {
     for (const code of [
       'APP_SETTING',
       'APP_MEMBER',
-      'REQUEST_REWRITE_MIDDLEWARE',
+      'UNSUPPORTED_MIDDLEWARE',
       'ERROR_MIDDLEWARE_POSITION',
       'ROUTE_ALL',
       'ROUTE_PATH',
@@ -420,8 +420,16 @@ describe('migrate: what it cannot convert', () => {
 })
 
 describe('migrate: Express 4 and 5', () => {
-  const app =
-    "const express = require('express')\nconst app = express()\napp.use(express.json())\napp.post('/', (req, res) => res.json(req.query))\napp.listen(3000)\n"
+  const app = [
+    "const express = require('express')",
+    'const app = express()',
+    'app.use(express.json())',
+    "app.post('/', (req, res) => res.json(req.query))",
+    "app.get('/go', (req, res) => res.redirect('/'))",
+    "app.get('/code', (req, res) => res.type('js').send('1'))",
+    'app.listen(3000)',
+    '',
+  ].join('\n')
   const projectFor = (range: string | undefined): string => {
     const dir = join(work, `version-${++serial}`)
     mkdirSync(dir)
@@ -431,25 +439,200 @@ describe('migrate: Express 4 and 5', () => {
     return dir
   }
 
-  it('wraps the body parser as the compat docs show for Express 4', async () => {
-    const dir = projectFor('^4.21.0')
-    const { output } = await runMigrate(dir, true)
-    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('app.use(expressCompat(express.json()))')
-    expect(reportedCodes(output)).toContain('QUERY_PARSER')
-  })
-
-  it.each([['^5.1.0'], [undefined]])(
-    'sends the body parser through the bridge for Express %s',
+  it.each([['^4.21.0'], ['^5.1.0'], [undefined]])(
+    'wraps the body parser as the compat docs show, whatever the Express (%s)',
     async (range) => {
-      // body-parser 2 reads no body behind a bare expressCompat(); see the bridge.
       const dir = projectFor(range)
-      const { output } = await runMigrate(dir, true)
-      expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain(
-        'app.use(expressBridge.handler(express.json()))',
-      )
-      expect(reportedCodes(output).has('QUERY_PARSER')).toBe(range === undefined)
+      await runMigrate(dir, true)
+      expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('app.use(expressCompat(express.json()))')
     },
   )
+
+  it('reports for Express 4 what only Express 4 does differently', async () => {
+    const codes = reportedCodes((await runMigrate(projectFor('^4.21.0'), true)).output)
+    expect(codes).toContain('QUERY_PARSER')
+    // Express 4 answers res.type('js') with application/javascript, the shim with text/javascript.
+    expect(codes).toContain('RES_TYPE_LOOKUP')
+    // The redirect page of the shim is the one Express 4 sends.
+    expect(codes).not.toContain('REDIRECT_BODY')
+    expect(codes).toContain('REDIRECT_HEAD')
+  })
+
+  it('reports for Express 5 what only Express 5 does differently', async () => {
+    const codes = reportedCodes((await runMigrate(projectFor('^5.1.0'), true)).output)
+    expect(codes).not.toContain('QUERY_PARSER')
+    expect(codes).not.toContain('RES_TYPE_LOOKUP')
+    expect(codes).toContain('REDIRECT_BODY')
+  })
+
+  it('assumes the worse of both when the version is unknown', async () => {
+    const codes = reportedCodes((await runMigrate(projectFor(undefined), true)).output)
+    for (const code of ['QUERY_PARSER', 'RES_TYPE_LOOKUP', 'REDIRECT_BODY'])
+      expect(codes, code).toContain(code)
+  })
+})
+
+describe('migrate: what the report no longer says, and what it still does', () => {
+  const report = async (lines: string[], dependencies: Record<string, string> = {}): Promise<Set<string>> => {
+    const dir = join(work, `codes-${++serial}`)
+    mkdirSync(dir)
+    writeFileSync(
+      join(dir, 'app.js'),
+      ["const express = require('express')", 'const app = express()', ...lines, 'app.listen(3000)', ''].join(
+        '\n',
+      ),
+    )
+    writeFileSync(
+      join(dir, 'package.json'),
+      JSON.stringify({ dependencies: { express: '^4.21.0', ...dependencies } }),
+    )
+    return reportedCodes((await runMigrate(dir, false)).output)
+  }
+
+  it('has nothing to say about response helpers that now answer as Express does', async () => {
+    const codes = await report([
+      "app.get('/a', (req, res) => res.redirect(301, '/b'))",
+      "app.get('/b', (req, res) => res.type('text/plain').send('b'))",
+      "app.get('/c', (req, res) => { res.set('Content-Type', 'text/csv'); res.send('c') })",
+      "app.get('/d', (req, res) => res.header({ 'Content-Type': 'application/json' }).end('{}'))",
+      "app.get('/e', (req, res) => res.send(Buffer.from('e')))",
+      "app.get('/f', (req, res) => res.sendStatus(204))",
+      "app.get('/g', (req, res) => res.type('css').send('g'))",
+      "app.get('/h', (req, res) => res.type('xml').send('<h/>'))",
+      "app.get('/i', (req, res) => res.set('Content-Type', req.query.type).send('i'))",
+      "app.use(require('compression')())",
+    ])
+    for (const gone of [
+      'CONTENT_TYPE_CHARSET',
+      'SEND_BUFFER',
+      'SENDSTATUS_CONTENT_TYPE',
+      'COMPRESSION_THRESHOLD',
+      'RESPONSE_TRANSFORMERS',
+      'RES_TYPE_LOOKUP',
+      'EMPTY_RESPONSE_HEADERS',
+    ]) {
+      expect(codes, gone).not.toContain(gone)
+    }
+  })
+
+  it.each([
+    ["app.get('/a', (req, res) => res.type('png').send('a'))", 'RES_TYPE_LOOKUP'],
+    ["app.get('/a', (req, res) => res.type(kind).send('a'))", 'RES_TYPE_LOOKUP'],
+    [
+      "app.get('/a', (req, res) => res.set('Content-Type', 'text/html; charset=latin1').send('a'))",
+      'CONTENT_TYPE_CHARSET',
+    ],
+    ["app.get('/a', (req, res) => res.set('Content-Type', 'TEXT/PLAIN').end('a'))", 'CONTENT_TYPE_CHARSET'],
+    [
+      "app.get('/a', (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('a') })",
+      'CONTENT_TYPE_CHARSET',
+    ],
+    ["app.get('/a', (req, res) => { res.writeHead(200); res.end('a') })", 'RESPONSE_BUFFERED'],
+    ["app.get('/a', (req, res) => res.json(req.ips))", 'REQ_IPS'],
+    [
+      "app.get('/a', (req, res) => res.status(204).set('Content-Length', '0').end())",
+      'EMPTY_RESPONSE_HEADERS',
+    ],
+    ["app.use(require('cors')())", 'EMPTY_RESPONSE_HEADERS'],
+    ["app.use(require('compression')())", 'ERROR_BOUNDARY_REPLIES'],
+    ["app.use(require('compression')())", 'RESPONSE_FRAMING'],
+    ["app.use(require('express-session')({ secret: 's' }))", 'MIDDLEWARE_CAVEAT'],
+    ["app.use(require('morgan')('dev'))", 'MIDDLEWARE_CAVEAT'],
+    ["app.use(require('errorhandler')())", 'UNSUPPORTED_MIDDLEWARE'],
+    ["app.use(require('hpp')())", 'UNSUPPORTED_MIDDLEWARE'],
+    ["app.use(require('some-unknown-middleware')())", 'UNVERIFIED_MIDDLEWARE'],
+    ["app.get('/a', (req, res) => res.redirect('back'))", 'RES_REDIRECT_BACK'],
+    ["app.get('/a', (req, res) => res.status(200).render('page'))", 'RES_UNSUPPORTED_MEMBER'],
+    ["app.get('/a', (req, res) => res.status(200).type('png').send('a'))", 'RES_TYPE_LOOKUP'],
+    ["app.get('/a', (req, res) => res.set('X-A', '1').status(404).sendFile('/x'))", 'RES_UNSUPPORTED_MEMBER'],
+  ])('still reports %s as %s', async (line, code) => {
+    expect(await report([line])).toContain(code)
+  })
+
+  it.each([
+    ["app.use(require('passport').initialize())"],
+    ["app.use(require('helmet')())"],
+    ["app.use(require('express-rate-limit')({ limit: 5 }))"],
+    ["app.use(require('response-time')())"],
+  ])('has no remark on %s, which the support table lists without a caveat', async (line) => {
+    const codes = await report([line])
+    for (const code of [
+      'MIDDLEWARE_CAVEAT',
+      'UNVERIFIED_MIDDLEWARE',
+      'UNSUPPORTED_MIDDLEWARE',
+      'PASSPORT_PARTIAL',
+    ]) {
+      expect(codes, code).not.toContain(code)
+    }
+  })
+})
+
+describe('migrate: when the bridge is used', () => {
+  const single = (lines: string[]): string => {
+    const dir = join(work, `wrap-${++serial}`)
+    mkdirSync(dir)
+    writeFileSync(
+      join(dir, 'app.js'),
+      ["const express = require('express')", 'const app = express()', ...lines, 'app.listen(3000)', ''].join(
+        '\n',
+      ),
+    )
+    writeFileSync(join(dir, 'package.json'), '{"dependencies":{"express":"^4.21.0"}}\n')
+    return dir
+  }
+
+  it('adds no bridge to an app whose middleware needs nothing but expressCompat()', async () => {
+    const dir = single([
+      'app.use(express.json())',
+      "app.use((req, res, next) => { res.setHeader('X-Seen', req.params.id || 'none'); next() })",
+    ])
+    const { output } = await runMigrate(dir, true)
+    const source = readFileSync(join(dir, 'app.js'), 'utf8')
+    expect(source).toContain('app.use(expressCompat(express.json()))')
+    expect(source).toContain("app.use(expressCompat((req, res, next) => { res.setHeader('X-Seen'")
+    expect(source).not.toContain('expressBridge')
+    expect(readdirSync(dir).sort()).toEqual(['app.js', 'package.json'])
+    expect(output).not.toContain('express-bridge')
+  })
+
+  it.each([
+    ["app.use((req, res, next) => { req.agent = req.get('user-agent'); next() })", 'req.get()'],
+    ["app.use((req, res, next) => { res.cookie('seen', '1'); next() })", 'res.cookie()'],
+    ["app.use((req, res, next) => { res.clearCookie('seen'); next() })", 'res.clearCookie()'],
+    ['app.use((req, res, next) => { audit(req); next() })', 'req handed to other code'],
+    ["app.use('/files', express.static('files'))", 'a mount path to strip'],
+  ])('uses it for middleware with %s (%s)', async (line) => {
+    const dir = single([line])
+    await runMigrate(dir, true)
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toMatch(/expressBridge\.(handler|mount)\(/)
+    expect(readdirSync(dir)).toContain('express-bridge.cjs')
+  })
+
+  it('uses it for the last function of every route, and expressCompat() for the ones before it', async () => {
+    // expressCompat() returns a middleware: Ingenium's types do not take one
+    // as a route handler, and it would call a next() that a handler is not given.
+    const dir = single([
+      'const auth = (req, res, next) => next()',
+      "app.get('/a', auth, express.json(), (req, res) => res.send('a'))",
+      "app.get('/b', (req, res, next) => next())",
+    ])
+    await runMigrate(dir, true)
+    const source = readFileSync(join(dir, 'app.js'), 'utf8')
+    expect(source).toContain(
+      "app.get('/a', expressCompat(auth), expressCompat(express.json()), expressBridge.handler((req, res) => res.send('a')))",
+    )
+    expect(source).toContain("app.get('/b', expressBridge.handler((req, res, next) => next()))")
+  })
+
+  it('no longer carries what the shim provides itself', () => {
+    for (const flavor of ['cjs', 'esm', 'ts'] as const) {
+      const source = bridgeSource(flavor)
+      expect(source).not.toContain("'params'")
+      expect(source).not.toContain('socket.readable')
+      expect(source).not.toContain('_written')
+      expect(source).toContain('ctx.written')
+    }
+  })
 })
 
 describe('migrate: package.json', () => {
@@ -753,9 +936,18 @@ describe('migrate: the report points at documentation that exists', () => {
     for (const pattern of patterns) for (const match of sources.matchAll(pattern)) codes.add(match[1]!)
     expect(codes.size).toBeGreaterThan(60)
     // The stage 2 entries and the "look at these" notes explain themselves in the report.
-    const selfExplaining = /^(PORT_|UNVERIFIED_|.*_ESCAPES$|DYNAMIC_MEMBER$|PASSPORT_PARTIAL$|NO_MANIFEST$)/
+    const selfExplaining = /^(PORT_|UNVERIFIED_|.*_ESCAPES$|DYNAMIC_MEMBER$|NO_MANIFEST$)/
     const missing = [...codes].filter((code) => !selfExplaining.test(code) && !guide.includes(`\`${code}\``))
     expect(missing).toEqual([])
+
+    // And the other way round: the guide explains no code the command stopped printing.
+    const section = guide.slice(
+      guide.indexOf('### What `ingenium migrate` leaves for you'),
+      guide.indexOf('### What `ingenium migrate` cannot see'),
+    )
+    const documented = [...section.matchAll(/`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|ETAG)`/g)].map((m) => m[1]!)
+    expect(documented.length).toBeGreaterThan(50)
+    expect(documented.filter((code) => !codes.has(code))).toEqual([])
   })
 })
 

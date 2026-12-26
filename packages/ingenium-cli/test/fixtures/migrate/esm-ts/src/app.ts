@@ -28,6 +28,27 @@ app.get('/csv', (_req: Request, res: Response) => {
   res.send('a,b\n1,2\n')
 })
 
+app.get('/styles', (_req: Request, res: Response) => {
+  res.type('css').send('body { margin: 0 }')
+})
+
+app.get('/feed', (_req: Request, res: Response) => {
+  res.type('xml').send('<feed/>')
+})
+
+app.get('/legacy', (_req: Request, res: Response) => {
+  res.set('Content-Type', 'text/plain; charset=latin1').send('caf\u00e9')
+})
+
+app.get('/raw', (_req: Request, res: Response) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' })
+  res.end('raw')
+})
+
+app.get('/proxies', (req: Request, res: Response) => {
+  res.json({ ips: req.ips })
+})
+
 app.get('/bytes', (_req: Request, res: Response) => {
   res.send(Buffer.from([1, 2, 3]))
 })
