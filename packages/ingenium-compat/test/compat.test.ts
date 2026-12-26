@@ -263,6 +263,22 @@ describe('expressCompat — res is a real Writable/EventEmitter', () => {
     expect(ctx._body).toEqual({ kind: 'stream', data: started })
   })
 
+  it('header listeners still run when the handler throws (response-time, cookie-session)', async () => {
+    const mw = expressCompat((_req, res, next) => {
+      const writeHead = res.writeHead
+      res.writeHead = function (this: unknown, ...args: unknown[]) {
+        res.setHeader('x-response-time', '1ms')
+        return writeHead.apply(this, args)
+      }
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    const boom = new Error('boom')
+    await expect(mw(ctx, () => Promise.reject(boom))).rejects.toBe(boom)
+    expect(ctx.getHeader('x-response-time')).toBe('1ms')
+    expect(ctx._written).toBe(false)
+  })
+
   it('an observer of a natively written response sees it end like a real one', async () => {
     // pino-http decides between "completed" and "aborted" by res.writableEnded,
     // and morgan prints res.getHeader('content-length').

@@ -217,19 +217,30 @@ export function expressCompat(
           // would cut off a response the middleware is still streaming.
           .then(afterDownstream, (err: unknown) => {
             if (settled) return
-            const isTransformer = res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END
-            if (!isTransformer || res.writableEnded || isOver()) {
+            if (isOver() || res.writableEnded) {
               fail(err)
               return
             }
-            // Let express-session save and set its cookie first; 'finish'
-            // (registered above) then rejects with the error.
-            thrown = { err }
+            // Under Express the error page goes out through this `res`, so the
+            // middleware still gets to finish: express-session saves and sets
+            // its cookie, response-time adds its header. Give it that, then
+            // pass the error on.
             try {
-              endWithHeadersOnly(res)
+              if (res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END) {
+                // 'finish' (registered above) rejects with the error.
+                thrown = { err }
+                endWithHeadersOnly(res)
+                return
+              }
+              if (!res.headersSent && res.writeHead !== IngeniumResShim.prototype.writeHead) {
+                res.writeHead(res.statusCode)
+                // The listeners ran; nothing was sent. A logger prints no status.
+                res.headersSent = false
+              }
             } catch {
-              fail(err)
+              // The original error is the one to report.
             }
+            fail(err)
           })
           .catch(fail)
       }
