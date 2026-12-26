@@ -406,15 +406,22 @@ async function writeChange(
       })
       return
     }
-    if ((await readText(abs)) !== change.before) {
-      throw new Error(
-        `${change.rel} changed while the command was running; nothing was written to it. Run again.`,
-      )
+    // One handle for the check and the write: the text that is compared is the
+    // text that is replaced, with no moment in between for another file to
+    // take the name. Opened read-write and truncated through the handle,
+    // because Windows answers EINVAL to `O_WRONLY | O_TRUNC` as a numeric flag.
+    const handle = await open(abs, constants.O_RDWR | NO_FOLLOW)
+    try {
+      if ((await handle.readFile('utf8')) !== change.before) {
+        throw new Error(
+          `${change.rel} changed while the command was running; nothing was written to it. Run again.`,
+        )
+      }
+      await handle.truncate(0)
+      await handle.write(change.after, 0, 'utf8')
+    } finally {
+      await handle.close()
     }
-    await writeFile(abs, change.after, {
-      encoding: 'utf8',
-      flag: constants.O_WRONLY | constants.O_TRUNC | NO_FOLLOW,
-    })
   } catch (err) {
     if (errorCode(err) === 'ELOOP' || errorCode(err) === 'EMLINK') throw new Error(`${LINK_REFUSED}: ${abs}`)
     if (errorCode(err) === 'EEXIST')
