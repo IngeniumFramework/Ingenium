@@ -101,6 +101,16 @@ The command works in two stages:
    that shows how; what could not be converted; and where the migrated app answers
    differently from Express.
 
+**The rule it keeps:** the migrated app may be stricter than the original, and is never
+more permissive unless the report lists the code under "Needs a manual change" and the
+command exits with `3`. Express runs middleware in the order it was registered; Ingenium
+runs `app.use()` middleware first and picks the route by its path. Wherever the command
+cannot show that a guard still runs before everything it ran before, it leaves the code
+untouched. Untouched Express code fails on Ingenium instead of letting a request
+through, so exit code `3` means the app is not ready to deploy. An app that is built in
+a factory function, passed to other code, or registered on from several files is not
+converted at all: the command says why and the move is a manual one.
+
 | Flag                  | Effect                                                  |
 | --------------------- | ------------------------------------------------------- |
 | _(none)_              | Dry run: print the report and the diff.                 |
@@ -112,9 +122,12 @@ list of the migration. Exit codes: `0` nothing left that needs a manual change, 
 command failed, `2` bad arguments, `3` the report lists code that needs a manual change.
 
 The command only reads and writes below `dir`. It skips `node_modules`, build output
-and dot folders, never follows a symbolic link, and stops with exit code `1` if `dir`
-itself is reached through one. It loads the `typescript` package of the project to
-parse it, so run it on a project whose dependencies you trust. Details:
+and dot folders, does not follow symbolic links in the tree, and stops with exit code
+`1` if `dir` itself is reached through one. One thing is executed, also in a dry run:
+the `typescript` package, which Node resolves from `dir` (its `node_modules`, linked or
+not, then those of the folders above it). Run the command on a project whose
+dependencies you trust, or pass `--typescript` with a compiler of your own. Details,
+including what happens when the project changes while the command runs:
 [`docs/api/cli.md`](../../docs/api/cli.md#ingenium-migrate-dir).
 
 ### `ingenium routes`
@@ -147,3 +160,11 @@ projects. Set `BUN_BIN` (or have `bun` on `PATH`) to include the Bun template.
 Ingenium, and both get the requests in its `requests.json`. A response may differ only
 where the request names entries of the report that the command printed for that app,
 and only in the fields those entries are about (`test/migrate-harness.ts`).
+
+`test/fixtures/migrate/guards/` holds one small app per way of registering a guard,
+with requests the guard has to stop, also under other spellings of the path
+(`test/migrate-guards.test.ts`). Each must end in one of two ways: the migrated app
+gives the same answers, or the command exits with `3`, names the code and leaves it
+untouched. In both, a request that Express refused must not get an answer from the
+migrated app that is not an error. When you find a shape that breaks this, add it
+there first.
