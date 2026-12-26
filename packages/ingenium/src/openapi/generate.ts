@@ -87,7 +87,7 @@ export function generateOpenApi(
     if (desc?.hidden) continue
 
     const op: Operation = {
-      parameters: extractPathParams(route.path),
+      parameters: withSchemaParameters(extractPathParams(route.path), desc, convert),
       responses: { default: { description: 'Default response' } },
     }
 
@@ -248,6 +248,53 @@ function matchTag(path: string, tagsByPrefix: [string, string][]): string | unde
     if (pathStartsWith(path, p)) return tag
   }
   return undefined
+}
+
+/** The `properties` of an object schema, or `null` when the validator did not convert to one. */
+function objectProperties(
+  schema: unknown,
+  convert: SchemaConverter | undefined,
+): { properties: Record<string, unknown>; required: readonly unknown[] } | null {
+  if (schema === undefined) return null
+  const json = toJsonSchema(schema, 'input', convert) as { properties?: unknown; required?: unknown } | null
+  if (json === null || typeof json !== 'object') return null
+  const properties = json.properties
+  if (properties === null || typeof properties !== 'object') return null
+  return {
+    properties: properties as Record<string, unknown>,
+    required: Array.isArray(json.required) ? json.required : [],
+  }
+}
+
+/**
+ * Parameters that follow from a route's `params` and `query` schemas. They go
+ * in before the descriptor's own `parameters` are merged, so an explicit
+ * entry still refines a generated one. A validator that cannot be converted
+ * adds nothing: a wrong parameter list is worse than a short one.
+ */
+function withSchemaParameters(
+  pathParams: Parameter[],
+  desc: RouteDescriptor | undefined,
+  convert: SchemaConverter | undefined,
+): Parameter[] {
+  if (!desc || (desc.querySchema === undefined && desc.paramsSchema === undefined)) return pathParams
+  const out = pathParams.map((p) => ({ ...p }))
+  const params = objectProperties(desc.paramsSchema, convert)
+  if (params) {
+    for (const p of out) {
+      const schema = params.properties[p.name]
+      if (schema !== null && typeof schema === 'object') p.schema = schema as Schema
+    }
+  }
+  const query = objectProperties(desc.querySchema, convert)
+  if (query) {
+    for (const [name, schema] of Object.entries(query.properties)) {
+      const param: Parameter = { name, in: 'query', required: query.required.includes(name) }
+      if (schema !== null && typeof schema === 'object') param.schema = schema as Schema
+      out.push(param)
+    }
+  }
+  return out
 }
 
 function convertRequestBody(rb: RequestBody, convert: SchemaConverter | undefined): RequestBody {

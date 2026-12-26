@@ -48,6 +48,7 @@ export function toJsonSchema(
     toJSONSchema?: unknown
     toJsonSchema?: unknown
     safeParse?: unknown
+    parse?: unknown
   }
   const standard = candidate['~standard']
 
@@ -70,6 +71,9 @@ export function toJsonSchema(
   if (
     isStandardSchema(schema) ||
     typeof candidate.safeParse === 'function' ||
+    // A bare `{ parse }` validator is legal in the route options. Taken for a
+    // JSON Schema, a class instance would put its own fields in the document.
+    typeof candidate.parse === 'function' ||
     typeof schema === 'function'
   ) {
     const vendor = typeof standard?.vendor === 'string' && standard.vendor ? standard.vendor : 'unknown'

@@ -1,0 +1,82 @@
+name: Fuzz
+
+# The same property tests as the `fuzz` job in ci.yml, with more time. A pull
+# request gets two and a half minutes on one seed; this adds a quarter of an
+# hour per night on a new one, on the oldest and the newest supported Node,
+# whose HTTP parsers differ in what they let through.
+
+on:
+  schedule:
+    # Nightly at 04:30 UTC, before the benchmarks (06:00) and the audit (07:00).
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "First seed, to replay a run. Empty picks a fresh one."
+        required: false
+        default: ""
+      seconds:
+        description: "Time budget of each test file, in seconds."
+        required: false
+        default: "900"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # One leg failing says nothing about the other: they use different seeds.
+      fail-fast: false
+      matrix:
+        node: ["20", "24"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      # Inputs arrive through the environment and are checked before use, so
+      # that nothing typed into the dispatch form ends up as shell.
+      - name: Pick a seed and a budget
+        id: plan
+        env:
+          REQUESTED_SEED: ${{ inputs.seed }}
+          REQUESTED_SECONDS: ${{ inputs.seconds }}
+        run: |
+          seed="$REQUESTED_SEED"
+          if [ -z "$seed" ]; then
+            seed=$(node -e "console.log(require('node:crypto').randomInt(2 ** 31))")
+          fi
+          seconds="${REQUESTED_SECONDS:-900}"
+          for value in "$seed" "$seconds"; do
+            case "$value" in
+              ''|*[!0-9]*)
+                echo "::error::seed and seconds must be non-negative integers, got '$value'"
+                exit 1
+                ;;
+            esac
+          done
+          echo "::notice title=Fuzz seed::$seed for $seconds seconds"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+
+      # FUZZ_SECONDS is the budget of one test file. The three fuzz files run
+      # side by side, so this is also about how long the step takes.
+      - name: Fuzz
+        env:
+          FUZZ_SEED: ${{ steps.plan.outputs.seed }}
+          FUZZ_SECONDS: ${{ steps.plan.outputs.seconds }}
+        run: npx --no-install vitest run packages/ingenium/test/fuzz --maxWorkers=3 --reporter=verbose

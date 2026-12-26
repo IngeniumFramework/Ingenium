@@ -50,6 +50,10 @@ app.get('/users', (ctx) => {
 
 Route params written at trie-match time. Values are URL-decoded, so an unconstrained param may contain `/`, `..` or any other character. Check it before you use it in a file path. Defaults to a frozen sentinel `EMPTY_PARAMS` so `ctx.params.foo` is safe even on routes with no params. When `Params` is supplied (via `IngeniumHandler<P>` or by typing the handler signature), TypeScript narrows it.
 
+### `valid: ValidatedInput`
+
+What the route's `params`, `query` and `body` schemas produced: `ctx.valid.params`, `ctx.valid.query`, `ctx.valid.body`. Typed from the schemas in handlers registered with them. A slot without a schema is `undefined`; on a route without schemas all three are, and the object is frozen. See [route-schemas.md](./route-schemas.md).
+
 ### `headers: IncomingHttpHeaders`
 
 Lowercased request headers, per Node's `node:http` convention. Values are `string | string[] | undefined`. Defaults to `{}`.
@@ -140,7 +144,7 @@ ctx.status(201).set('x-trace-id', 'abc')
 
 ### `set(name: string, value: string | string[]): this`
 
-Set a response header. Header names are stored lowercased internally for case-insensitive lookup. A name or value with a line break throws `IngeniumHeaderInjectionError` (500).
+Set a response header. Header names are stored lowercased internally for case-insensitive lookup. A name or value with a line break throws `IngeniumHeaderInjectionError` (500). So does a value with any other character Node cannot send in a header: a control character, or one outside Latin-1.
 
 ### `setHeader(name: string, value: string | string[]): this`
 
@@ -151,6 +155,10 @@ Alias for `set`. Matches Express's `res.setHeader`.
 Read back a previously-set response header. Lookup is case-insensitive.
 
 ---
+
+### `written: boolean` (getter)
+
+`true` once a response writer (`json`, `text`, `html`, `send`, `redirect`, `stream`) has been called for this request, by the handler or by the framework when it sends a returned value. It stays `false` when a handler returns nothing (the 204 has no writer call) and when no route matched. Use it in middleware that should act only if nothing has answered yet.
 
 ## Response writers
 

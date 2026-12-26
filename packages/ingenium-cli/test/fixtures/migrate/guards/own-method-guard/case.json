@@ -1,0 +1,56 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/things"
+    },
+    {
+      "method": "POST",
+      "path": "/things"
+    },
+    {
+      "method": "POST",
+      "path": "/things",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/things/3"
+    },
+    {
+      "method": "DELETE",
+      "path": "/things/3",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "method": "HEAD",
+      "path": "/things"
+    },
+    {
+      "method": "POST",
+      "path": "//things"
+    },
+    {
+      "method": "POST",
+      "path": "/things/"
+    },
+    {
+      "method": "POST",
+      "path": "/THINGS"
+    },
+    {
+      "method": "PUT",
+      "path": "/things"
+    },
+    {
+      "method": "OPTIONS",
+      "path": "/things"
+    }
+  ]
+}

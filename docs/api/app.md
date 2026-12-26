@@ -157,22 +157,18 @@ app.get('/admin', {
 }, listAdmins)
 ```
 
-**Schema-conversion caveat.** Inline `response` and `requestBody` accept only raw OpenAPI Schema objects today. Passing a Standard Schema validator or a Zod schema throws `TypeError` at registration time. [`app.describe()`](#openapi) can take some of them.
+**Validators in the options.** `params`, `query`, `body` and `response` take validators, which are run per request and converted for the document; see [route-schemas.md](./route-schemas.md). `requestBody` takes a validator or a raw OpenAPI Schema and is documentation only. Until 0.0.8 a validator in `response` or `requestBody` threw at registration.
 
 ```ts
-// ❌ Throws at registration.
-// app.post('/users', { requestBody: zodSchema }, handler)
+app.post('/users', { body: NewUser, response: { 201: User } }, handler)
 
-// ✅ Works.
+// Documentation only, with a raw schema:
 app.post('/users', {
   requestBody: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
-}, async (ctx) => {
-  const body = await ctx.body.json(zodSchema)    // validators still run at request time
-  return body
-})
+}, handler)
 ```
 
-Validators still run via `ctx.body.json(schema)` — the inline option is purely for OpenAPI spec output.
+`ctx.body.json(schema)` inside the handler keeps working and is independent of the options.
 
 #### `app.onError(handler)`
 
@@ -362,6 +358,18 @@ app.before('/admin', (ctx) => {
 app.after((ctx) => ctx.set('x-powered-by', 'ingenium'))
 ```
 
+### Route schemas and contracts
+
+```ts
+app.get(path, { params?, query?, body?, response?, filterResponse? }, ...middleware, handler): this
+app.implement(contract, ...middleware, handler): this
+app.implement(contract, options, ...middleware, handler): this
+```
+
+Validators in a route's options are run before the handler (`params`, `query`, `body`, results on `ctx.valid`) and on the JSON it sends (`response`). The same values document the route. See [route-schemas.md](./route-schemas.md).
+
+`app.implement()` registers the handler for a contract made with `defineRoute()`, so that a client can share its types. See [client.md](./client.md).
+
 ### OpenAPI
 
 ```ts
@@ -380,7 +388,7 @@ app.describe('GET', '/users/:id', {
 app.get('/openapi.json', ingenium.openapiHandler({ info: { title: 'Users', version: '1.0.0' } }))
 ```
 
-A `schema` is a JSON Schema object. A validator also works if it can convert itself: Zod 4.2 and later, or ArkType. The types do not know this, so you need a cast. For other validators pass a converter, for example for Zod 4.0 and 4.1 and for `zod/v4` in Zod 3.25:
+A `schema` is a JSON Schema object. A validator also works if it can convert itself: Zod 4.2 and later, or ArkType. In `describe()` the types do not know this, so you need a cast; in the route options (`body`, `query`, `params`, `response`) a validator is accepted as it is. For other validators pass a converter, for example for Zod 4.0 and 4.1 and for `zod/v4` in Zod 3.25:
 
 ```ts
 import { z } from 'zod/v4'

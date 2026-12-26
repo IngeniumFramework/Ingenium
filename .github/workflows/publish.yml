@@ -1,4 +1,4 @@
-name: publish (alpha/beta)
+name: publish
 
 # Publishes one package through npm trusted publishing (OIDC). There is no npm
 # token in this repository: npm trades the job's short-lived identity token for
@@ -34,6 +34,7 @@ on:
           - ingenium-bun
           - ingenium-cli
           - ingenium-compat
+          - ingenium-otel
           - ingenium-redis
 
 permissions: {}
@@ -83,7 +84,7 @@ jobs:
           PKG: ${{ inputs.package }}
         run: |
           case "$PKG" in
-            ingenium|ingenium-auth|ingenium-bun|ingenium-cli|ingenium-compat|ingenium-redis) ;;
+            ingenium|ingenium-auth|ingenium-bun|ingenium-cli|ingenium-compat|ingenium-otel|ingenium-redis) ;;
             *) echo "::error::Unknown package."; exit 1 ;;
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,13 +94,13 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: gate - alpha/beta only
+      - name: gate - release, alpha or beta version
         env:
           PKG: ${{ inputs.package }}
         run: |
           VERSION="$(jq -r .version "packages/$PKG/package.json")"
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta)(\.[0-9]+)?$ ]]; then
-            echo "::error::Version is not -alpha/-beta. Production publishes must use a different workflow (TODO: release-prod.yml)."
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)(\.[0-9]+)?)?$ ]]; then
+            echo "::error::Version is neither X.Y.Z nor X.Y.Z-alpha/-beta."
             exit 1
           fi
       - name: install
@@ -153,15 +154,50 @@ jobs:
           cd "$RUNNER_TEMP/in"
           [[ "$TARBALL" =~ ^ingenium[0-9A-Za-z.-]*\.tgz$ ]]
           echo "$SHA256  $TARBALL" | sha256sum --check --strict -
-          # The dist-tag is the prerelease label of the version inside the
-          # tarball that was just verified, so a beta never moves `alpha`, and
-          # anything that is not -alpha/-beta stops here as well.
+          # The dist-tag follows from the version inside the tarball that was
+          # just verified: its prerelease label, so a beta never moves `alpha`,
+          # or `latest` for a plain X.Y.Z.
+          NAME="$(tar -xzOf "./$TARBALL" package/package.json | jq -r .name)"
           VERSION="$(tar -xzOf "./$TARBALL" package/package.json | jq -r .version)"
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta)(\.[0-9]+)?$ ]]; then
-            echo "::error::Version in the tarball is not -alpha/-beta."
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(alpha|beta)(\.[0-9]+)?)?$ ]]; then
+            echo "::error::Version in the tarball is neither X.Y.Z nor X.Y.Z-alpha/-beta."
             exit 1
           fi
-          DIST_TAG="${BASH_REMATCH[1]}"
+          DIST_TAG="${BASH_REMATCH[5]:-latest}"
+          # Each part gets six digits, so the three compare as one number.
+          for part in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"; do
+            if (( ${#part} > 6 )); then
+              echo "::error::Version part $part is too long to compare."
+              exit 1
+            fi
+          done
+          NEW=$(( 10#${BASH_REMATCH[1]} * 1000000000000 + 10#${BASH_REMATCH[2]} * 1000000 + 10#${BASH_REMATCH[3]} ))
+          [[ "$NAME" =~ ^ingenium(-[a-z]+)?$ ]]
+          if [[ "$DIST_TAG" == latest ]]; then
+            # `latest` is what a bare `npm install` resolves. Publishing an
+            # older X.Y.Z here would move it backwards for every new install.
+            #
+            # Only a clear "no such package" counts as never published. Any
+            # other failure of the lookup stops the release: read as "never
+            # published", a registry hiccup would have let an old version through.
+            if CURRENT="$(npm view "$NAME" dist-tags.latest 2> "$RUNNER_TEMP/view.err")"; then
+              if ! [[ "$CURRENT" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                echo "::error::Cannot read the current latest version of $NAME: '$CURRENT'"
+                exit 1
+              fi
+              OLD=$(( 10#${BASH_REMATCH[1]} * 1000000000000 + 10#${BASH_REMATCH[2]} * 1000000 + 10#${BASH_REMATCH[3]} ))
+              if (( NEW <= OLD )); then
+                echo "::error::$VERSION is not newer than the current latest, $CURRENT."
+                exit 1
+              fi
+            elif grep -q 'E404' "$RUNNER_TEMP/view.err"; then
+              echo "$NAME has never been published."
+            else
+              echo "::error::Could not look up the current latest version of $NAME."
+              cat "$RUNNER_TEMP/view.err"
+              exit 1
+            fi
+          fi
           # Trusted publishing needs npm 11.5.1 or later.
           npm --version
           npm publish "./$TARBALL" --ignore-scripts --provenance --access public --tag "$DIST_TAG"

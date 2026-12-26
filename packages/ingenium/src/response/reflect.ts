@@ -21,6 +21,22 @@ export function _resetReflectFootgunWarnings(): void {
 }
 
 /**
+ * Whether {@link reflectReturn} would send `value` as JSON. Route response
+ * schemas use it to validate a returned value before it is serialized, and
+ * must agree with the branches below: a value this accepts and reflection
+ * sends as text would be validated as one thing and sent as another.
+ */
+export function reflectsAsJson(ctx: IngeniumContext, value: unknown): boolean {
+  if (value === undefined || value === null || value === ctx) return false
+  if (typeof value === 'string') return false
+  if (typeof value === 'object') {
+    if ((value as { [Symbol.toStringTag]?: unknown })[Symbol.toStringTag] === 'Response') return false
+    if (value instanceof Uint8Array || value instanceof Readable) return false
+  }
+  return true
+}
+
+/**
  * Reflect a handler's return value to the response per the contract:
  *
  * | return type            | wire output                       |

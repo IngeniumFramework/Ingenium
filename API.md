@@ -1,11 +1,12 @@
-# Ingenium Public API Contract (v0.0.7)
+# Ingenium Public API Contract (v0.0.8)
 
 This is the locked public API for downstream code (tests, compat shim, examples, benchmarks, docs). If you find a gap in this spec while implementing, **stop and ask**, do not invent an API.
 
 ## Imports
 
-Everything below is exported from `'ingenium'`. The package has a single entry
-point; deep imports are not supported.
+Everything below is exported from `'ingenium'`, except the typed client, which
+is `'ingenium/client'` (a separate bundle without Node dependencies, for
+browsers). Other deep imports are not supported.
 
 ```ts
 // App and router
@@ -25,6 +26,30 @@ import {
   type MultipartOptions, type MultipartResult, type MultipartFile,
   isStandardSchema, type StandardSchemaV1, safeJsonStringify,
 } from 'ingenium'
+
+// Route schemas and contracts
+import {
+  defineRoute, type RouteContract,
+  type RouteSchema, type RouteSchemaOptions, type SchemaHandler, type SchemaHandlerReturn,
+  type ResponseBodyOf, type ValidOf, type ValidatedInput,
+  type AnyValidator, type InferInput, type InferOutput,
+  IngeniumResponseValidationError,
+} from 'ingenium'
+
+// Observability
+import {
+  requestId, accessLog, observeRequests,
+  type RequestIdOptions,
+  type AccessLogOptions, type AccessLogRecord, type AccessLogger,
+  type RequestObserver, type RequestSummary, type RequestOutcome,
+} from 'ingenium'
+
+// Typed client (browser-safe entry point)
+import {
+  createClient, defineRoute, IngeniumClientError,
+  type Client, type ClientOptions, type ClientInput, type ClientResult, type QueryValue,
+  type RouteContract,
+} from 'ingenium/client'
 
 // Errors
 import {
@@ -97,7 +122,8 @@ Also exported, for libraries that build on the framework: `IngeniumContextPool`,
 the style of Sinatra (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
 `use`, `before`, `after`, `onError`, `listen`, `defaultApp`).
 
-JWT and API-key authentication live in `ingenium-auth`.
+JWT and API-key authentication live in `ingenium-auth`. OpenTelemetry tracing
+lives in `ingenium-otel` (experimental).
 
 ## App
 
@@ -124,6 +150,10 @@ app.declare(name, factory)               // backs custom keys in `options`
 app.describe(method, path, meta: RouteDescriptor)
 // OpenAPI keys in `options`: response, requestBody, tags, summary, description,
 // parameters, deprecated, operationId, security
+// Schema keys in `options`: params, query, body, response (validators), filterResponse.
+//   Validated before the handler; results on ctx.valid; response JSON is checked
+//   and the validator output is sent. See docs/api/route-schemas.md.
+app.implement(contract, ...middleware, handler)   // contract from defineRoute()
 
 app.before([pattern], handler)           // runs before the handler; calls next() for you
 app.after([pattern], handler)            // runs after the handler; calls next() for you
@@ -189,6 +219,7 @@ class IngeniumContext<Params = Record<string, string>> {
   rawQuery: string            // raw query string
   query: IngeniumQuery        // URLSearchParams + parse(schema?); lazy
   params: Params
+  valid: ValidatedInput       // { params, query, body } from the route's schemas; empty without
   headers: IncomingHttpHeaders
   body: IngeniumBody
   cookies: IngeniumCookies    // get, set, clear, all; lazy
@@ -214,6 +245,7 @@ class IngeniumContext<Params = Record<string, string>> {
   set(name: string, value: string | string[]): this
   setHeader(name: string, value: string | string[]): this
   getHeader(name: string): string | string[] | undefined
+  written: boolean            // getter: a response writer has been called
 
   // Response writers (terminal)
   json(body: unknown, status?: number): void

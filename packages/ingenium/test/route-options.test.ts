@@ -151,63 +151,43 @@ describe('built-in keys + user declarators in the same options object', () => {
   })
 })
 
-describe('inline-schema rejection (Standard Schema / Zod validators)', () => {
-  it('{ response: standardSchema } throws TypeError at REGISTRATION time', () => {
+describe('inline validators (Standard Schema / Zod-style)', () => {
+  // Until 0.0.8 these threw at registration. They are now stored as they are
+  // and converted when the OpenAPI document is built; `route-schema.test.ts`
+  // covers what they do at request time.
+  const std: StandardSchemaV1 = {
+    '~standard': { version: 1, vendor: 'pretendvalibot', validate: (v) => ({ value: v }) },
+  }
+  const zodLike = { safeParse: (v: unknown) => ({ success: true as const, data: v }) }
+
+  it('{ response: validator } registers and lands in the 200 JSON slot', () => {
     const app = ingenium()
-    const std: StandardSchemaV1 = {
-      '~standard': {
-        version: 1,
-        vendor: 'pretendvalibot',
-        validate: () => ({ value: {} }),
-      },
-    }
-    expect(() => {
-      app.get('/users/:id', { response: std as never }, noop)
-    }).toThrow(/inline schema conversion isn't supported yet/)
+    expect(() => app.get('/users/:id', { response: std }, noop)).not.toThrow()
+    const d = readDescriptor(app, 'GET', '/users/:id')!
+    expect(d.responses?.['200']?.content?.['application/json']?.schema).toBe(std)
   })
 
-  it('{ requestBody: standardSchema } throws TypeError at REGISTRATION time', () => {
+  it('{ response: { 201: validator } } keeps the status key', () => {
     const app = ingenium()
-    const std: StandardSchemaV1 = {
-      '~standard': {
-        version: 1,
-        vendor: 'pretendvalibot',
-        validate: () => ({ value: {} }),
-      },
-    }
-    expect(() => {
-      app.post('/users', { requestBody: std as never }, noop)
-    }).toThrow(/inline schema conversion isn't supported yet/)
+    app.post('/users', { response: { 201: zodLike } }, noop)
+    const d = readDescriptor(app, 'POST', '/users')!
+    expect(Object.keys(d.responses ?? {})).toEqual(['201'])
+    expect(d.responses?.['201']?.content?.['application/json']?.schema).toBe(zodLike)
   })
 
-  it('{ response: zodLike } (has safeParse) throws TypeError at REGISTRATION time', () => {
+  it('{ requestBody: validator } registers as documentation', () => {
     const app = ingenium()
-    const zod = { safeParse: () => ({ success: true, data: {} }) }
-    expect(() => {
-      app.get('/users/:id', { response: zod as never }, noop)
-    }).toThrow(/inline schema conversion isn't supported yet/)
+    expect(() => app.post('/users', { requestBody: zodLike }, noop)).not.toThrow()
+    const d = readDescriptor(app, 'POST', '/users')!
+    expect(d.requestBody?.content['application/json']?.schema).toBe(zodLike)
   })
 
-  it('{ requestBody: zodLike } (has safeParse) throws TypeError at REGISTRATION time', () => {
+  it('an unconvertible validator is a visible marker in the document, not a crash', () => {
     const app = ingenium()
-    const zod = { safeParse: () => ({ success: true, data: {} }) }
-    expect(() => {
-      app.post('/users', { requestBody: zod as never }, noop)
-    }).toThrow(/inline schema conversion isn't supported yet/)
-  })
-
-  it('error type is TypeError', () => {
-    const app = ingenium()
-    const std: StandardSchemaV1 = {
-      '~standard': { version: 1, vendor: 'v', validate: () => ({ value: {} }) },
-    }
-    let caught: unknown
-    try {
-      app.get('/x', { response: std as never }, noop)
-    } catch (err) {
-      caught = err
-    }
-    expect(caught).toBeInstanceOf(TypeError)
+    app.get('/users/:id', { response: std }, noop)
+    const spec = generateOpenApi(app, { info: { title: 't', version: '1' } })
+    const schema = spec.paths['/users/{id}']?.get?.responses?.['200']?.content?.['application/json']?.schema
+    expect(schema).toEqual({ 'x-schema-source': 'pretendvalibot-untranslated' })
   })
 })
 

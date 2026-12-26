@@ -1,5 +1,6 @@
 /**
- * Ingenium — Express DX, Hono/Fastify throughput.
+ * Ingenium: a typed HTTP framework for Node.js and Bun that keeps the shape
+ * of Express.
  *
  * @packageDocumentation
  */
@@ -82,6 +83,7 @@ export {
   IngeniumBadRequestError,
   IngeniumHeaderInjectionError,
   IngeniumUnserializableError,
+  IngeniumResponseValidationError,
   IngeniumTimeoutError,
   IngeniumHaltError,
 } from './errors.ts'
@@ -106,6 +108,21 @@ export { compileTrustProxy, resolveForwarded, type TrustProxy, type ForwardedInf
 // ───── Server-Sent Events helper ───────────────────────────────────────────
 export { sse, type SseStream, type SseEvent, type SseOptions } from './sse/sse.ts'
 export { startKeepAlive } from './sse/keep-alive.ts'
+
+// ───── Observability: request IDs, access log, request observers ───────────
+export { requestId, type RequestIdOptions } from './observability/request-id.ts'
+export {
+  accessLog,
+  type AccessLogOptions,
+  type AccessLogRecord,
+  type AccessLogger,
+} from './observability/access-log.ts'
+export {
+  observeRequests,
+  type RequestObserver,
+  type RequestOutcome,
+  type RequestSummary,
+} from './observability/observe.ts'
 
 // ───── Rate-limit middleware ───────────────────────────────────────────────
 export { rateLimit } from './rate-limit/middleware.ts'
@@ -169,6 +186,19 @@ export type { GenerateOpenApiOptions } from './openapi/generate.ts'
 export type { SchemaConverter, SchemaDirection } from './openapi/convert-schema.ts'
 export { openapiHandler } from './openapi/handler.ts'
 export type { RouteDescriptor } from './openapi/describe.ts'
+
+// Route schemas and contracts
+export type {
+  RouteSchema,
+  RouteSchemaOptions,
+  SchemaHandler,
+  SchemaHandlerReturn,
+  ResponseBodyOf,
+  ValidOf,
+} from './router/route-schema.ts'
+export type { AnyValidator, InferInput, InferOutput } from './schema/validate.ts'
+export type { ValidatedInput } from './context/context.ts'
+export { defineRoute, type RouteContract } from './client/contract.ts'
 export type {
   OpenApiSpec,
   PathItem,

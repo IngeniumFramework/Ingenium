@@ -313,3 +313,158 @@ describe('ingenium new: next steps', () => {
     expect(bun.stdout).not.toContain('npm')
   })
 })
+
+// `ingenium migrate` through the installed command. What it converts is covered
+// by migrate.test.ts and migrate-differential.test.ts; this is the wiring: the
+// bundled build, the flags, the exit codes, and where TypeScript comes from.
+describe('ingenium migrate', () => {
+  const REPO_TYPESCRIPT = join(PKG_DIR, '..', '..', 'node_modules', 'typescript')
+  const APP = "const express = require('express')\nconst app = express()\napp.get('/', (req, res) => res.send('hi'))\napp.listen(3000)\n"
+  let serial = 0
+
+  function project(source = APP): string {
+    const dir = join(workDir, `migrate-${++serial}`)
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'app.js'), source)
+    writeFileSync(join(dir, 'package.json'), '{\n  "name": "p",\n  "dependencies": {\n    "express": "^4.21.0"\n  }\n}\n')
+    return dir
+  }
+
+  it('is in the help text', () => {
+    const out = runCli(['--help'])
+    expect(out.stdout).toContain('ingenium migrate [dir] [--write] [--typescript=<path>]')
+  })
+
+  it('says how to supply TypeScript when the project has none, and exits 1', () => {
+    const dir = project()
+    const out = runCli(['migrate'], dir)
+    expect(out.status).toBe(1)
+    expect(out.stdout).toBe('')
+    expect(out.stderr).toContain('the "typescript" package is needed')
+    expect(out.stderr).toContain('npm install --save-dev typescript')
+    expect(out.stderr).toContain('--typescript=/path/to/node_modules/typescript')
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(APP)
+  })
+
+  it('says that TypeScript 7 cannot be used, instead of "not found"', () => {
+    // The native compiler's package: a version, and no parser to call.
+    const fake = (root: string): string => {
+      const dir = join(root, 'node_modules', 'typescript')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        join(dir, 'package.json'),
+        JSON.stringify({ name: 'typescript', version: '7.1.2', exports: { '.': './index.js', './package.json': './package.json' } }),
+      )
+      writeFileSync(join(dir, 'index.js'), "exports.version = '7.1.2'\n")
+      return dir
+    }
+    // Found in the project itself.
+    const dir = project()
+    fake(dir)
+    const inProject = runCli(['migrate'], dir)
+    expect(inProject.status).toBe(1)
+    expect(inProject.stderr).toContain('TypeScript 7.1.2 was found')
+    expect(inProject.stderr).toContain('npm install typescript@5')
+    expect(inProject.stderr).not.toContain('was not found')
+    // Named on the command line.
+    const elsewhere = fake(mkdtempSync(join(workDir, 'ts7-')))
+    const explicit = runCli(['migrate', `--typescript=${elsewhere}`], project())
+    expect(explicit.status).toBe(1)
+    expect(explicit.stderr).toContain('TypeScript 7.1.2 was found')
+  })
+
+  it('exits 1 for a --typescript path that holds no compiler', () => {
+    const out = runCli(['migrate', `--typescript=${join(workDir, 'nowhere')}`], project())
+    expect(out.status).toBe(1)
+    expect(out.stderr).toContain('cannot load TypeScript from')
+  })
+
+  it('is a dry run by default: prints the report and a diff, writes nothing', () => {
+    const dir = project()
+    const out = runCli(['migrate', `--typescript=${REPO_TYPESCRIPT}`], dir)
+    expect(out.stderr).toBe('')
+    expect(out.status).toBe(0)
+    expect(out.stdout).toContain('(dry run, nothing is written)')
+    expect(out.stdout).toContain('--- a/app.js\n+++ b/app.js\n')
+    expect(out.stdout).toContain("+const app = ingenium()")
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(APP)
+    expect(readdirSync(dir).sort()).toEqual(['app.js', 'package.json'])
+  })
+
+  it('--write applies the changes to the named folder, and a second run finds nothing to do', () => {
+    const dir = project()
+    const name = dir.slice(workDir.length + 1)
+    const first = runCli(['migrate', name, '--write', `--typescript=${REPO_TYPESCRIPT}`], workDir)
+    expect(first.stderr).toBe('')
+    expect(first.status).toBe(0)
+    expect(first.stdout).toContain('Wrote app.js, express-bridge.cjs, package.json.')
+    expect(first.stdout).not.toContain('--- a/app.js')
+    const app = readFileSync(join(dir, 'app.js'), 'utf8')
+    expect(app).toContain('const app = ingenium()')
+    expect(app).toContain("app.get('/', expressBridge.handler((req, res) => res.send('hi')))")
+    // The dependency range follows the CLI version, like a scaffolded project.
+    const cli = JSON.parse(readFileSync(PKG_PATH, 'utf8')) as { version: string }
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { dependencies: Record<string, string> }
+    expect(manifest.dependencies['ingenium']).toBe(`~${cli.version}`)
+    expect(manifest.dependencies['ingenium-compat']).toBe(`~${cli.version}`)
+    expect(manifest.dependencies['express']).toBe('^4.21.0')
+
+    const second = runCli(['migrate', name, '--write', `--typescript=${REPO_TYPESCRIPT}`], workDir)
+    expect(second.status).toBe(0)
+    expect(second.stdout).toContain('No changes.')
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(app)
+  })
+
+  it('finds the TypeScript of the project itself', () => {
+    const dir = project()
+    mkdirSync(join(dir, 'node_modules'))
+    // A junction needs no elevated rights on Windows.
+    symlinkSync(REPO_TYPESCRIPT, join(dir, 'node_modules', 'typescript'), 'junction')
+    const out = runCli(['migrate'], dir)
+    expect(out.stderr).toBe('')
+    expect(out.status).toBe(0)
+    expect(out.stdout).toContain('parsed with TypeScript')
+  })
+
+  it('exits 3 when it had to leave code for a person', () => {
+    const dir = project(APP.replace("app.get('/'", "app.set('view engine', 'pug')\napp.get('/'"))
+    const out = runCli(['migrate', '--write', `--typescript=${REPO_TYPESCRIPT}`], dir)
+    expect(out.status).toBe(3)
+    expect(out.stdout).toContain('APP_SETTING')
+    expect(out.stdout).toContain('needs a manual change')
+    // The rest is converted, the setting is left where it was.
+    const app = readFileSync(join(dir, 'app.js'), 'utf8')
+    expect(app).toContain("app.set('view engine', 'pug')")
+    expect(app).toContain('const app = ingenium()')
+  })
+
+  it.each([
+    [['migrate', 'a', 'b'], 'unexpected argument "b"'],
+    [['migrate', '--typescript'], '--typescript needs a path'],
+    [['migrate', '--force'], '"--force" is an option of "ingenium new"'],
+    [['migrate', '--wirte'], 'unknown option "wirte"'],
+    [['new', 'mixed-up', '--write'], '"--write" is an option of "ingenium migrate"'],
+  ])('%j exits 2', (args, message) => {
+    const dir = project()
+    const out = runCli(args, dir)
+    expect(out.status).toBe(2)
+    expect(out.stderr).toContain(message)
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(APP)
+    expect(existsSync(join(dir, 'mixed-up'))).toBe(false)
+  })
+
+  it('exits 1 for a folder that does not exist', () => {
+    const out = runCli(['migrate', 'no-such-folder', `--typescript=${REPO_TYPESCRIPT}`], workDir)
+    expect(out.status).toBe(1)
+    expect(out.stderr).toContain('no such directory')
+  })
+
+  it('escapes control characters of a path in an error message', () => {
+    const out = runCli(['migrate', 'no\u001b[2Ksuch\nfolder', `--typescript=${REPO_TYPESCRIPT}`], workDir)
+    expect(out.status).toBe(1)
+    expect(out.stderr).toContain('no\\x1b[2Ksuch\\x0afolder')
+    // One line, and nothing a terminal would act on.
+    expect(out.stderr.trimEnd().split('\n')).toHaveLength(1)
+    expect(out.stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f]/)
+  })
+})

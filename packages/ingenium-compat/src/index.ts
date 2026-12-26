@@ -1,15 +1,20 @@
 import { Writable, type Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import type { IngeniumContext, IngeniumMiddleware } from 'ingenium'
-import { toIngeniumError } from './errors.ts'
-import { createReqShim, releaseReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
+import { statusOfError, toIngeniumError } from './errors.ts'
+import { createReqShim, refusalOf, releaseReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
 import { abandon, currentDownstream, isOrphaned, runDownstream, type Downstream } from './orphan.ts'
 import {
   configureResShim,
   createResShim,
   detachResShim,
+  endWithHeadersOnly,
+  finishForObservers,
+  hasObservers,
+  hintContentLength,
   isStreaming,
   keepResShimUnwritten,
+  reportStatus,
   startStreaming,
   IngeniumResShim,
 } from './res-shim.ts'
@@ -35,6 +40,30 @@ export interface ExpressCompatOptions {
    * is accepted but ignored, kept only so older call sites keep compiling.
    */
   allowKnownBroken?: boolean
+}
+
+/**
+ * Read once at module load, so a production build sees `if (false)` in front of
+ * the diagnostic below and drops it.
+ */
+const IS_DEV = process.env.NODE_ENV !== 'production'
+let warnedNextAfterEnd = false
+
+/** Development only, once per process: the middleware has a bug that Express hides. */
+function warnAboutNextAfterEnd(): void {
+  if (warnedNextAfterEnd) return
+  warnedNextAfterEnd = true
+  try {
+    process.emitWarning(
+      'ingenium-compat: an Express middleware called next() after it had ended the response ' +
+        '(for example `res.status(401).json(...)` without a `return`). Its response is the one that is sent, ' +
+        'and the rest of the chain is not run. Under Express the next handler would run and fail to answer. ' +
+        'Add the missing `return`. (Reported once, and not in production.)',
+      { type: 'IngeniumCompatWarning' },
+    )
+  } catch {
+    /* worker contexts may throw on emitWarning */
+  }
 }
 
 // The unpatched Writable methods. If a wrapped middleware reassigns either on
@@ -74,6 +103,21 @@ export function expressCompat(
   middleware: ExpressMiddleware,
   _options: ExpressCompatOptions = {},
 ): IngeniumMiddleware {
+  if (typeof middleware !== 'function') {
+    // `swaggerUi.serve` and `[validatorA, validatorB]` are arrays: at request
+    // time the failure would name a line inside this file, not the caller's.
+    const got = Array.isArray(middleware) ? 'an array' : typeof middleware
+    throw new TypeError(`expressCompat() takes one middleware function, got ${got}. Wrap each middleware separately.`)
+  }
+  if (middleware.length > 3) {
+    // Express's own rule for telling the two kinds apart. Called as
+    // `(req, res, next)`, an error handler takes `req` for the error and
+    // answers every request with a 500.
+    throw new TypeError(
+      'expressCompat() got an Express error-handling middleware (err, req, res, next). ' +
+        'These are not supported: handle errors with app.onError((err, ctx) => ...) instead.',
+    )
+  }
   return async (ctx: IngeniumContext, next: () => Promise<void>): Promise<void> => {
     const epoch = ctx._epoch
     const enclosing = currentDownstream()
@@ -82,7 +126,8 @@ export function expressCompat(
     /** The request ended without this wrapper; the context is not ours to touch. */
     const isOver = (): boolean => ctx._epoch !== epoch || isOrphaned(enclosing)
     const req: IngeniumReqShim = createReqShim(ctx)
-    const res: IngeniumResShim = createResShim(ctx)
+    // One connection for both, as under Node, so a `'close'` reaches listeners on either.
+    const res: IngeniumResShim = createResShim(ctx, req.socket)
     // Cross-link like Express does (some middleware read res.req / req.res).
     res.req = req
     req.res = res
@@ -118,10 +163,25 @@ export function expressCompat(
         reject(toIngeniumError(err))
       }
 
+      /** What the downstream chain threw, while a transformer finishes up. */
+      let thrown: { err: unknown } | undefined
+      const finished = (): void => {
+        if (thrown) fail(thrown.err)
+        else ok()
+      }
+      /**
+       * A middleware may destroy `res` instead of ending it, and a destroyed
+       * stream never emits 'finish'. Once the downstream chain is done, its
+       * 'close' has to settle the request as well, or it would never be answered.
+       */
+      const orClosed = (): void => {
+        res.once('close', finished)
+      }
+
       // Resolve once the response is fully written, either by the middleware
       // itself or by the downstream replay below. Fires after `_final`. A
       // response too large to collect resolves as soon as it starts streaming.
-      res.once('finish', ok)
+      res.once('finish', finished)
       configureResShim(res, ok)
       // `on`, not `once`: an error event without a listener kills the process.
       res.on('error', fail)
@@ -129,7 +189,9 @@ export function expressCompat(
 
       const afterDownstream = (): void => {
         if (settled) return
-        if (isOver()) {
+        // `destroyed`: the middleware gave up on `res` and went on. Nothing
+        // can be replayed through it; what native code wrote stands.
+        if (isOver() || res.destroyed) {
           ok()
           return
         }
@@ -137,6 +199,7 @@ export function expressCompat(
         if (isTransformer && !res.writableEnded) {
           // Replay the context response through `res` so the middleware's
           // patched write/end (gzip, session save-on-end, …) runs.
+          orClosed()
           replayResponseThroughRes(ctx, res)
           // 'finish' (registered above) resolves once `_final` lands.
           return
@@ -147,11 +210,27 @@ export function expressCompat(
         if (!res.headersSent && res.writeHead !== IngeniumResShim.prototype.writeHead) {
           res.writeHead(res.statusCode)
         }
-        // Signal a synthetic 'finish' so observers (morgan/on-finished) fire,
-        // without round-tripping the body through `res`.
-        res.headersSent = true
-        if (!res.writableEnded) res.emit('finish')
-        ok()
+        if (res.writableEnded || !hasObservers(res)) {
+          res.headersSent = true
+          ok()
+          return
+        }
+        if (!ctx._written && ctx._statusCode === 200) {
+          // Nothing has answered yet: no route matched, and the 404 or 405 is
+          // written once every middleware has returned. A logger must not
+          // record a 200 that is never sent, so it gets what it gets for a
+          // failed request: a closed connection and no status. (`writeHead`
+          // above ran the header listeners; it did not send anything.)
+          res.headersSent = false
+          ok()
+          res.socket.emit('close')
+          res.destroy()
+          return
+        }
+        // 'finish' (registered above) resolves, without round-tripping the
+        // body through `res`.
+        orClosed()
+        finishForObservers(res)
       }
 
       const onNext = (err?: unknown): void => {
@@ -160,10 +239,27 @@ export function expressCompat(
           fail(err)
           return
         }
+        // The shim refused the request while the middleware read it (a query
+        // over the parameter limit, which the middleware saw as empty). The
+        // handler must not run on a request a guard could not inspect.
+        const refused = refusalOf(req)
+        if (refused !== undefined) {
+          fail(refused)
+          return
+        }
         // The request is already answered, or its context belongs to another
         // one by now. Running the chain would act on the wrong request.
         if (settled || isOver()) {
           ok()
+          return
+        }
+        // The middleware has ended the response and calls `next()` all the same:
+        // a guard with `res.status(401).json(...)` and no `return`. Under Express
+        // the client gets the 401, because the handler cannot send a second
+        // response. Here the handler writes to the context, and its body went
+        // out in place of the 401. 'finish' (registered above) settles.
+        if (res.writableEnded) {
+          if (IS_DEV) warnAboutNextAfterEnd()
           return
         }
         // Mirror req.* mutations (req.body from body-parser, req.session, …)
@@ -175,7 +271,35 @@ export function expressCompat(
           // Once settled, a rejection is the orphan's own. Passing it to `fail`
           // would cut off a response the middleware is still streaming.
           .then(afterDownstream, (err: unknown) => {
-            if (!settled) fail(err)
+            if (settled) return
+            if (isOver() || res.writableEnded || res.destroyed) {
+              fail(err)
+              return
+            }
+            // Under Express the error page goes out through this `res`, so the
+            // middleware still gets to finish: express-session saves and sets
+            // its cookie, response-time adds its header. Give it that, then
+            // pass the error on. What it reads as the status is the one the
+            // error will be answered with, not the 200 of a response that is
+            // never sent.
+            try {
+              reportStatus(res, statusOfError(err))
+              if (res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END) {
+                // 'finish' (registered above) rejects with the error.
+                thrown = { err }
+                orClosed()
+                endWithHeadersOnly(res)
+                return
+              }
+              if (!res.headersSent && res.writeHead !== IngeniumResShim.prototype.writeHead) {
+                res.writeHead(res.statusCode)
+                // The listeners ran; nothing was sent. A logger prints no status.
+                res.headersSent = false
+              }
+            } catch {
+              // The original error is the one to report.
+            }
+            fail(err)
           })
           .catch(fail)
       }
@@ -205,21 +329,17 @@ function replayResponseThroughRes(ctx: IngeniumContext, res: IngeniumResShim): v
     replayStream(ctx, body.data, res)
     return
   }
+  const data = body.kind === 'string' ? Buffer.from(body.data) : body.kind === 'buffer' ? body.data : null
+  if (data && ctx._statusCode !== 204 && ctx._statusCode !== 304) hintContentLength(res, data.length)
   if (!res.headersSent) res.writeHead(ctx._statusCode)
-  switch (body.kind) {
-    case 'none':
-      // Session middleware still needs its save-on-end, but an unmatched route
-      // must stay a 404.
-      if (!ctx._written) keepResShimUnwritten(res)
-      res.end()
-      break
-    case 'string':
-      res.end(Buffer.from(body.data))
-      break
-    case 'buffer':
-      res.end(body.data)
-      break
+  if (data) {
+    res.end(data)
+    return
   }
+  // Session middleware still needs its save-on-end, but an unmatched route
+  // must stay a 404.
+  if (!ctx._written) keepResShimUnwritten(res)
+  res.end()
 }
 
 /**

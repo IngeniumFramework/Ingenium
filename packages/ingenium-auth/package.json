@@ -1,6 +1,6 @@
 {
   "name": "ingenium-auth",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "JWT and API-key authentication middleware for Ingenium. JWKS verification with SSRF/key-confusion hardening and constant-time API-key checks. Extracted from core so apps that don't authenticate pay nothing for it.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -48,7 +48,7 @@
     "directory": "packages/ingenium-auth"
   },
   "peerDependencies": {
-    "ingenium": ">=0.0.7 <0.1.0"
+    "ingenium": ">=0.0.8 <0.1.0"
   },
   "peerDependenciesMeta": {
     "ingenium": {

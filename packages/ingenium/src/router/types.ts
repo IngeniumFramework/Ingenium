@@ -50,13 +50,20 @@ export type ExtractParams<Path extends string> = string extends Path
 // `/:` and `/*`, not a bare `:` or `*`: the router reads either as a marker only
 // at the start of a segment. `/v:version` and `/things:batchGet` are literal
 // routes, and typing `ctx.params.version` there promised a value that is never set.
-type ExtractNames<Path extends string> = Path extends `${string}/:${infer Param}/${infer Rest}`
-  ? ParamRecord<Param> & ExtractNames<`/${Rest}`>
+type ExtractNames<Path extends string> = unknown extends NamesIn<Path> ? EmptyParams : NamesIn<Path>
+
+// `unknown` for "no params here", not `EmptyParams`: it is the identity of an
+// intersection. With `EmptyParams` the static tail of `/orgs/:org/users` turned
+// `{ org: string }` into `{ org: string } & Record<string, never>`, where
+// every property is `never`; the verbs then took the path for one without
+// params and typed `ctx.params.org` as `string | undefined`.
+type NamesIn<Path extends string> = Path extends `${string}/:${infer Param}/${infer Rest}`
+  ? ParamRecord<Param> & NamesIn<`/${Rest}`>
   : Path extends `${string}/:${infer Param}`
     ? ParamRecord<Param>
     : Path extends `${string}/*${infer Wild}`
       ? { [K in Wild extends '' ? 'wildcard' : Wild]: string }
-      : EmptyParams
+      : unknown
 
 type WithUnknownParams<Known> = Known extends EmptyParams
   ? Record<string, string>

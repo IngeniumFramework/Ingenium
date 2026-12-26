@@ -13,6 +13,86 @@ deferred items and likely-to-shift surfaces.
 
 Nothing yet.
 
+## [0.0.8] - 2026-12-26
+
+New features, one security fix and a new package. Nothing in your own code has
+to change unless you use `ingenium-compat`.
+[Upgrading to 0.0.8](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/upgrading-to-0.0.8.md)
+has the details.
+
+### Security
+
+- **`ingenium-compat`: a long query string could stall the server.** Every `expressCompat()` wrapper parsed the query of every request, with work that grew with the square of the number of parameters: one 16 KB query string took about 40 ms per wrapper. It is now parsed once per request, only when a wrapped middleware reads `req.query`, and a request with more than 1,000 parameters gets a 400 there. 0.0.7 and earlier are affected.
+- **`ingenium-compat`: a wrapped guard that answered and then still called `next()` let the handler run and replace its answer.** A 401 from such a middleware went out as the handler's 200. The rest of the chain no longer runs once the middleware has ended the response. 0.0.7 and earlier are affected.
+- **Prefix middleware did not run for a literal route written with an escaped slash or a backslash** (`ingenium`, 0.0.7 and earlier). `app.use('/admin', auth)` was skipped for a route registered as `/admin%2Fx` or `/admin\x`, although the same request path was covered when a param or wildcard route served it. It takes a route pattern spelled that way, so few apps are affected. Found by the new fuzz tests.
+- **Known and not fixed:** a middleware prefix that itself contains an escaped slash followed by a constrained param, such as `app.use('/a%2Fb/:id([^/]+)', guard)`, is skipped for a request path with a second escaped slash (`/a%2Fb/%2Fx`) that a wildcard route serves. Do not write prefixes with escaped slashes.
+
+### Added
+
+*Core (`ingenium`)*
+
+- **Route schemas.** `params`, `query`, `body` and `response` in a route's options take validators. They are run before the handler, type `ctx.valid`, and fill the OpenAPI document, so a route's shape is declared once. Validation runs after the route's middleware, so a guard answers before the body is parsed. See [route-schemas.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/route-schemas.md) and [ADR 0008](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/adr/0008-route-schemas-and-response-filtering.md).
+- **Response filtering.** A validator in `response` is run on the JSON the handler sends, and its output is what goes out. A field the schema does not list does not leave, a body that does not match is a 500 (`IngeniumResponseValidationError`, code `RESPONSE_VALIDATION_FAILED`), and so is a 2xx status that a status map does not list. `filterResponse: false` turns the check off.
+- **Route contracts and a typed client.** `defineRoute()` describes a route as data, `app.implement(contract, handler)` registers it, and `createClient()` from the new entry point `ingenium/client` calls it with the same types. The client has no Node dependencies. See [client.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/client.md) and [ADR 0009](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/adr/0009-route-contracts-and-typed-client.md).
+- **`requestId()`** middleware: every request gets an ID in `ctx.state.requestId` and in `X-Request-Id`, on error and timeout responses too. An inbound ID is ignored unless `acceptInbound` is `'trusted-proxy'` (only from a proxy named by `trustProxy`) or `true`, and is then kept only if it is at most 128 characters of `A-Z a-z 0-9 _ . : = + / -`.
+- **`accessLog()`** plugin (`await app.register(accessLog())`): one structured record per request with method, path, route pattern, status, duration, bytes, request ID and outcome (`ok`, `error`, `timeout`, `aborted`). Logged exactly once: with the status the error boundary answered, at the timeout for `requestTimeoutMs`, and at the end of the stream for stream and SSE responses. No query string, headers, client address or body unless asked; credentials are redacted when they are. JSON lines on stdout by default; pass `pino`, `console` or any `{ info(record, message) }` as `logger`.
+- **`observeRequests(app, observer)`**: the seam under `accessLog()`, for metrics and error reporting that need to know how a request really ended. See [observability.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/observability.md) and [ADR 0010](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/adr/0010-observability.md).
+- **`ctx.written`**: whether a response writer has been called, for middleware that acts only if nothing has answered.
+- Warnings `IngeniumObserverWarning` and `IngeniumRequestIdWarning`.
+
+*New package*
+
+- **`ingenium-otel`** (experimental): `await app.register(tracing())` starts one OpenTelemetry SERVER span per request with the HTTP semantic conventions and runs the request inside it.
+
+*CLI (`ingenium-cli`)*
+
+- **`ingenium migrate [dir] [--write] [--typescript=<path>]`** (experimental) moves an Express 4 or 5 app onto Ingenium. It rewrites the app and routers, keeps every handler and middleware behind the compat shim, and prints what is left to port, what could not be converted and where responses differ. Dry run by default.
+  - **The rule it keeps:** the migrated app may be stricter than the original and is never more permissive. Where the command cannot show that a guard still runs in front of everything it ran in front of, it leaves the code as it was, lists it and exits with `3`. Code left that way fails on Ingenium (a 500, or a throw at startup) instead of letting a request through.
+  - **It refuses more than it converts.** An app built in a factory function, passed to other code or registered on from several files is not converted at all. Middleware registered between routes, wildcard and pattern routes, guards the command cannot read, and middleware outside the [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) are left for a manual change. Most existing apps have one of these.
+  - Tested by running 77 fixture apps on Express and as migrated and comparing the responses, 71 of them one way each of registering a guard.
+- Exit code `3`: `migrate` left code for a manual change, so the app is not ready to deploy.
+
+*Express shim (`ingenium-compat`)*
+
+- A tested [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) for 26 Express middleware packages. Each row is backed by a test that compares the shim with Express 4.
+
+*Project*
+
+- Property-based fuzz tests in `packages/ingenium/test/fuzz/`: prefix middleware cannot be bypassed (inject, raw HTTP/1, raw HTTP/2), the router agrees with a reference matcher, concurrent requests stay isolated. They run briefly with fixed seeds in every test run. CI fuzzes every push for two and a half minutes on a fresh seed, and nightly for 15 minutes on Node 20 and 24.
+- The publish workflow accepts plain `X.Y.Z` versions through npm trusted publishing, and refuses one that is not newer than the current `latest`.
+- The README and roadmap say which parts are alpha and which are experimental.
+
+### Changed
+
+- **A validator in the `response` or `requestBody` route option is accepted.** It used to throw at registration. In `response` it is also enforced, see above. A plain JSON Schema there is documentation only, as before.
+- **`params`, `query`, `body` and `filterResponse` are built-in route option keys.** A declarator registered under one of these names with `app.declare()` keeps the name.
+- **`ingenium-compat`: `expressCompat()` throws a `TypeError`** for an error-handling middleware (four arguments) or a value that is not a function. Both used to answer every request with 500. Use `app.onError` for error handling.
+- **`ingenium-compat`: responses of wrapped middleware match Express more closely.** `res.set('Content-Type', ...)` and `res.type()` add the charset Express adds, `res.send(Buffer)` has a default type, 204 and 304 replies carry no `Content-Type`, and `res.redirect()` sends Express's redirect page and escapes `Location` the same way.
+- `ingenium-compat`: on a route with a response schema, `res.json()` and `res.send(object)` go through the same check as `ctx.json()`.
+- `ingenium-compat`: http-errors 5xx statuses are kept (`connect-timeout` answers 503, not 500). Loggers record no status for failed or unmatched requests instead of a wrong 200. `IngeniumCompatWarning` also fires for a rewritten `req.params`, and a `ctx.state.params` key is no longer put on `req`.
+- **`ctx.set()` refuses a header value that Node cannot send**: a control character, or one outside Latin-1 such as `✓`. It throws `IngeniumHeaderInjectionError` where the header is set. Until now the handler finished, Node refused the response, and the client got a bare 500 while hooks and logs had recorded the handler's status. Encode such values, for example with `encodeURIComponent`.
+- An app that registers `accessLog()`, `observeRequests()` or `tracing()` leaves the dispatch fast path, as an app with hooks does. Other apps are not affected.
+- **A route path that is not a string throws a `TypeError` at registration**, on the app, scopes and routers. A `RegExp` or an array, which Express accepts, used to be turned into text and registered as a route nobody asked for (`app.get(/re/, ...)` answered the path `/re`), so a guard ported that way protected nothing.
+- `ingenium-compat`: `req.hostname` keeps the brackets on an IPv6 address (`[::1]`) and is `undefined` when the request has no `Host` header, as under Express. It used to be `::1` and `localhost`.
+- `ingenium-cli`: an option that belongs to another command, as in `ingenium new x --write`, is an error (exit 2) instead of being ignored.
+- The package description no longer compares throughput with Hono and Fastify. The repo publishes no benchmark numbers.
+
+### Fixed
+
+- **Validators that answer with a promise.** `ctx.body.json(schema)` with an `async parse()` that rejects answered 500 instead of 422. A Standard Schema promise from another realm (a `vm` context) was read as a finished result, and its issues were ignored.
+- **Types: `ctx.params` for a path with a literal segment after the last param.** On `/orgs/:org/users` the verbs typed `ctx.params.org` as `string | undefined`.
+- `ingenium-compat`: Passport session logins and `session.regenerate()` were lost, because each wrapped middleware had its own copy of the request state. State is now shared between `ctx.state` and `req`.
+- `ingenium-compat`: `body-parser` 2.x, and so Express 5's `express.json()`, skipped every body. `cookie-session` never set its cookie. `express-validator` `param()` always failed (`req.params` added). `http-proxy-middleware` failed on `req.connection`.
+- `ingenium-compat`: `compression` ignored its threshold. A session changed before a throw was not saved. `response-time` was missing on error replies. A middleware that destroyed `res` and called `next()` could hang the request.
+
+### Known limits
+
+- **A middleware that decides from `ctx.path` by hand can be bypassed with a doubled slash.** `//admin/x` reaches the route `/admin/x`, while `ctx.path.startsWith('/admin')` is false for it. This is not new in 0.0.8. Guards mounted on a prefix (`app.use('/admin', guard)`, scopes, mounted routers) are not affected. See [Guard by prefix](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/routing.md#guard-by-prefix-not-by-reading-the-path).
+- No middleware sees the final status of a request that no route answers: the 404 or 405 is decided after the middleware chain returns. `accessLog()` and `observeRequests()` see it; plain middleware and wrapped Express loggers do not.
+- `ingenium migrate` writes a helper file, `express-bridge`, into the project for what the shim does not do itself. It is not updated by `npm update`. The command leaves a bridge file you have edited alone.
+- `ingenium migrate` reads the code, without type information and without running it. Its guard for a file or folder swapped while it runs narrows that race and does not close it: run it on a checkout only you can write to. It was tested on fixture apps against Express 4.22, not against Express 5 and not on real-world apps.
+- The typed client's error results are `unknown`, and its result types rest on trusting the server unless `validateResponse` is on.
+
 ## [0.0.7] - 2026-12-23
 
 0.0.6 still let a request skip middleware on a path prefix in three ways, so
@@ -525,5 +605,6 @@ the production-grade middleware required for non-trivial deployments.
   configure `trustProxy` or supply a custom `keyGenerator`.
 
 [Unreleased]: https://github.com/IngeniumFramework/Ingenium/commits/main
+[0.0.8]: https://www.npmjs.com/package/ingenium/v/0.0.8
 [0.0.7]: https://www.npmjs.com/package/ingenium/v/0.0.7
 [0.0.6]: https://www.npmjs.com/package/ingenium/v/0.0.6

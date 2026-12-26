@@ -48,6 +48,7 @@ const EXPECTED = {
   'ingenium-auth': LIBRARY,
   'ingenium-bun': LIBRARY,
   'ingenium-compat': LIBRARY,
+  'ingenium-otel': LIBRARY,
   'ingenium-redis': LIBRARY,
   'ingenium-cli': {
     files: [...COMMON, /^bin\/ingenium\.mjs$/, /^dist\/cli\.js$/],

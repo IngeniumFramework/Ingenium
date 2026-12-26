@@ -40,9 +40,10 @@
  *   behavior should inspect `ctx.path` inside the hook body.
  */
 
+import type { RouteSchemaOptions, SchemaHandler } from '../router/route-schema.ts'
 import type { IngeniumApp } from '../app.ts'
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
-import { RouteBuilder, type Router } from '../router/router.ts'
+import { RouteBuilder, assertRoutePath, type Router } from '../router/router.ts'
 import type { HttpMethod, ScopedParams } from '../router/types.ts'
 import type {
   EagerDecorator,
@@ -210,6 +211,11 @@ export class ScopedApp implements PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  get<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   get(path: string, ...args: unknown[]): this {
     return this.method('GET', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
@@ -218,6 +224,11 @@ export class ScopedApp implements PluginTarget {
   post<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  post<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
   post(path: string, ...args: unknown[]): this {
     return this.method('POST', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
@@ -228,6 +239,11 @@ export class ScopedApp implements PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  put<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   put(path: string, ...args: unknown[]): this {
     return this.method('PUT', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
@@ -236,6 +252,11 @@ export class ScopedApp implements PluginTarget {
   patch<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  patch<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
   patch(path: string, ...args: unknown[]): this {
     return this.method('PATCH', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
@@ -246,6 +267,11 @@ export class ScopedApp implements PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  delete<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   delete(path: string, ...args: unknown[]): this {
     return this.method('DELETE', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
@@ -255,6 +281,11 @@ export class ScopedApp implements PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  head<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   head(path: string, ...args: unknown[]): this {
     return this.method('HEAD', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
   }
@@ -263,6 +294,11 @@ export class ScopedApp implements PluginTarget {
   options<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  options<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
   options(path: string, ...args: unknown[]): this {
     return this.method('OPTIONS', path, ...(args as [...IngeniumMiddleware[], IngeniumHandler]))
@@ -274,7 +310,14 @@ export class ScopedApp implements PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  method<P extends string, const S extends RouteSchemaOptions>(
+    method: HttpMethod,
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   method(method: HttpMethod, path: string, ...args: unknown[]): this {
+    assertRoutePath(method, path)
     const absolute = joinScopePath(this._prefix, path)
     // Delegate to the underlying app — which already validates handler-is-
     // function and middleware-is-function (via Router), and sets dirty.

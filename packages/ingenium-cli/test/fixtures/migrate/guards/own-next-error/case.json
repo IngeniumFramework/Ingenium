@@ -1,0 +1,40 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "/health/../admin/users"
+    },
+    {
+      "path": "/admin/../admin/users"
+    },
+    {
+      "path": "/./admin/users"
+    },
+    {
+      "path": "/admin/./users"
+    },
+    {
+      "path": "/health/%2e%2e/admin/users"
+    },
+    {
+      "path": "/%2e/admin/users"
+    },
+    {
+      "path": "/admin%2fusers"
+    },
+    {
+      "path": "/admin%2Fusers"
+    }
+  ]
+}

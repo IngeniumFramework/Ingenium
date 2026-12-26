@@ -1,0 +1,29 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "ROUTE_PRECEDENCE"
+  ],
+  "untouched": [],
+  "requests": [
+    {
+      "path": "/admin/secrets"
+    },
+    {
+      "path": "/admin/secrets",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "//admin/secrets"
+    },
+    {
+      "path": "/admin/secrets/"
+    },
+    {
+      "path": "/ADMIN/secrets"
+    }
+  ]
+}

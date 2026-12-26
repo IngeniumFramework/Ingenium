@@ -43,9 +43,25 @@ When you `app.use('/api', router)` (or `parent.use('/api', router)`), the parent
 
 Prefix normalization: leading `/` is added if missing, trailing `/` is stripped, and `''`/`'/'` mean "no prefix" (used internally when a router is its own root).
 
+## Guard by prefix, not by reading the path
+
+`ctx.path` is the path as the client sent it. The router is more lenient than a string comparison: it skips empty segments, so `//admin/x` reaches the route `/admin/x`, and a `:param` route receives its segment decoded.
+
+```ts
+// Can be bypassed: for `//admin/x`, `ctx.path` does not start with '/admin'.
+app.use((ctx, next) => (ctx.path.startsWith('/admin') ? requireAdmin(ctx, next) : next()))
+
+// Holds for every spelling the router accepts.
+app.use('/admin', requireAdmin)
+```
+
+`app.use(prefix, mw)`, `app.scope(prefix, ...)`, a mounted router and `before(pattern, ...)` compare the prefix the way the router reads the path, and are covered by the fuzz tests. A check written by hand is not. If a middleware has to look at the path itself, compare segment by segment after dropping empty ones, and treat a request it cannot classify as protected.
+
 ## Path syntax
 
 `:` and `*` have a meaning only at the start of a segment. `/v:version` and `/things:batchGet` are literal paths without params.
+
+A path is one string. A `RegExp` or an array of paths, which Express accepts, throws a `TypeError` at registration: turned into text it would become a route nobody asked for, and a guard registered that way would protect nothing.
 
 | Token | Meaning | `params` value |
 |---|---|---|

@@ -1,7 +1,7 @@
 {
   "name": "ingenium",
-  "version": "0.0.7",
-  "description": "Express DX, Hono/Fastify throughput. A Node.js HTTP framework.",
+  "version": "0.0.8",
+  "description": "A typed HTTP framework for Node.js 20+ and Bun 1.1+ that keeps the shape of Express.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -16,6 +16,23 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./client": {
+      "import": {
+        "types": "./dist/client.d.ts",
+        "default": "./dist/client.js"
+      },
+      "require": {
+        "types": "./dist/client.d.cts",
+        "default": "./dist/client.cjs"
+      }
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "client": [
+        "./dist/client.d.ts"
+      ]
     }
   },
   "files": [

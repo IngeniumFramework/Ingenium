@@ -1,0 +1,31 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/orgs/acme/users"
+    },
+    {
+      "path": "/orgs/acme/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "//orgs/acme/users"
+    },
+    {
+      "path": "/orgs//users"
+    },
+    {
+      "path": "/orgs/acme//users"
+    },
+    {
+      "path": "/ORGS/acme/users"
+    }
+  ]
+}

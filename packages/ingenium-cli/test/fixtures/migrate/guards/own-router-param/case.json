@@ -1,0 +1,17 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "APP_MEMBER"
+  ],
+  "untouched": [
+    "router.param('id', (req, res, next, id) => {"
+  ],
+  "requests": [
+    {
+      "path": "/users/7"
+    },
+    {
+      "path": "/users/7%27%20or%201"
+    }
+  ]
+}

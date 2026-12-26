@@ -22,7 +22,7 @@ import type {
   IngeniumPlugin,
   PluginTarget,
 } from './plugin/types.ts'
-import { RouteBuilder, Router, flattenRouter } from './router/router.ts'
+import { RouteBuilder, Router, assertRoutePath, flattenRouter } from './router/router.ts'
 import { ScopedApp } from './app/scope.ts'
 import { registerAfter, registerBefore } from './sinatra/filters.ts'
 import {
@@ -50,7 +50,16 @@ import { compileTrustProxy } from './proxy/trust.ts'
 import { NodeAdapter } from './transport/node.ts'
 import type { ListeningServer, Transport } from './transport/types.ts'
 import { descriptorKey, type RouteDescriptor } from './openapi/describe.ts'
-import { isStandardSchema } from './schema/standard.ts'
+import { isValidator } from './schema/validate.ts'
+import type { RouteContract } from './client/contract.ts'
+import {
+  ROUTE_SCHEMA_KEYS,
+  compileRouteSchema,
+  withRouteSchema,
+  type RouteSchema,
+  type RouteSchemaOptions,
+  type SchemaHandler,
+} from './router/route-schema.ts'
 import type { RequestBody, Response, Schema } from './openapi/types.ts'
 import { QueueRegistry } from './jobs/registry.ts'
 import type { QueueOptions, QueueWorker } from './jobs/types.ts'
@@ -226,12 +235,11 @@ export type RouteOptions = Record<string, unknown>
  * trigger the "unknown declarator" error because they're removed from the
  * forwarded options before declarator lookup runs.
  *
- * Inline schema values for `response` / `requestBody` accept ONLY raw OpenAPI
- * Schema objects today. Passing a Standard Schema or Zod validator throws at
- * registration time — converting validators to JSON Schema is the OpenAPI
- * generator's job and isn't wired through this seam yet. Use
- * `app.describe(method, path, ...)` with a precomputed schema if you need
- * that today.
+ * `params`, `query`, `body` and `response` are the route's schema (see
+ * `router/route-schema.ts`): validators there are run per request AND handed
+ * to the OpenAPI generator, which converts them when the document is built.
+ * A declarator registered under one of the three input names keeps it, since
+ * `app.declare('body', ...)` was legal before those keys had a meaning.
  */
 const BUILTIN_ROUTE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'response',
@@ -244,6 +252,16 @@ const BUILTIN_ROUTE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'operationId',
   'security',
 ])
+
+/**
+ * @internal Set on the options that `app.implement()` builds. A contract's
+ * schema keys are never handed to a declarator of the same name: the client
+ * is typed from the contract, so its `body` schema has to be the one that runs.
+ */
+const FROM_CONTRACT: unique symbol = Symbol('ingenium.fromContract')
+
+/** Schema keys that a declarator of the same name takes over. `response` was always built in. */
+const INPUT_SCHEMA_KEYS: ReadonlySet<string> = new Set(['params', 'query', 'body', 'filterResponse'])
 
 /**
  * Variadic arg shape accepted by `app.get/post/...` and `app.method(...)` after
@@ -328,6 +346,16 @@ export class IngeniumApp implements PluginTarget {
   private readonly _hasTimeout: boolean
   private readonly _hasTrustProxy: boolean
   private _useFastPath = false
+  /**
+   * @internal Request observers (access log, tracing), composed into one chain
+   * that ends in `handle()` itself. `null` for an app without any, which is
+   * what keeps such an app on the fast path. See `_wrapDispatch`.
+   */
+  private _wrapped: ComposedHandler | null = null
+  private readonly _wrappers: IngeniumMiddleware[] = []
+  /** @internal Contexts that are past the wrappers and inside `handle()` again. */
+  private readonly _unwrapped: WeakSet<IngeniumContext> = new WeakSet()
+  private _hasWrappers = false
 
   /**
    * @internal Whether `listen()` has bound a server that hasn't been closed
@@ -405,11 +433,13 @@ export class IngeniumApp implements PluginTarget {
     this._hasOnResponse = this._hasHooks && this._hooks.hasOnResponse()
     this._hasOnError = this._hasHooks && this._hooks.hasOnError()
     this._hasDecorators = this._decorators.hasAny()
+    this._hasWrappers = this._wrapped !== null
     this._useFastPath =
       !this._hasHooks &&
       !this._hasDecorators &&
       !this._hasTimeout &&
-      !this._hasTrustProxy
+      !this._hasTrustProxy &&
+      !this._hasWrappers
   }
 
   // ───── Plugin system ────────────────────────────────────────────────────
@@ -510,6 +540,35 @@ export class IngeniumApp implements PluginTarget {
   }
 
   /**
+   * @internal Run `wrapper` around each request as a whole: hooks, routing,
+   * middleware, the timeout and the error boundary. Used by `observeRequests`.
+   *
+   * Middleware cannot do this job. It runs inside the boundary, so it never
+   * sees the status of an error response, and inside the timeout, so for a
+   * request that timed out its `await next()` returns late or never.
+   *
+   * When `next()` resolves the response on `ctx` is final. A wrapper is not
+   * covered by `requestTimeoutMs` and must not write the response.
+   */
+  _wrapDispatch(wrapper: IngeniumMiddleware): void {
+    this._wrappers.push(wrapper)
+    this._wrapped = compose([
+      ...this._wrappers,
+      async (ctx) => {
+        this._unwrapped.add(ctx)
+        try {
+          await this.handle(ctx)
+        } finally {
+          // `handle()` may have returned before it took the mark (composition
+          // failed), and a pooled context must not carry it to its next request.
+          this._unwrapped.delete(ctx)
+        }
+      },
+    ])
+    this.dirty = true
+  }
+
+  /**
    * Add a lazy decorator. The factory is invoked the first time `ctx[name]`
    * is read; the result is cached on the context for the rest of the request.
    *
@@ -578,8 +637,13 @@ export class IngeniumApp implements PluginTarget {
   get<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   get<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  get<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   get(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('GET', path, ...args)
@@ -588,8 +652,13 @@ export class IngeniumApp implements PluginTarget {
   post<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   post<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  post<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   post(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('POST', path, ...args)
@@ -598,8 +667,13 @@ export class IngeniumApp implements PluginTarget {
   put<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   put<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  put<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   put(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('PUT', path, ...args)
@@ -608,8 +682,13 @@ export class IngeniumApp implements PluginTarget {
   patch<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   patch<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  patch<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   patch(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('PATCH', path, ...args)
@@ -618,8 +697,13 @@ export class IngeniumApp implements PluginTarget {
   delete<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   delete<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  delete<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   delete(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('DELETE', path, ...args)
@@ -628,8 +712,13 @@ export class IngeniumApp implements PluginTarget {
   head<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   head<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  head<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   head(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('HEAD', path, ...args)
@@ -638,8 +727,13 @@ export class IngeniumApp implements PluginTarget {
   options<P extends string>(path: P, handler: IngeniumHandler<VerbParams<P>>): this
   options<P extends string>(
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
+  ): this
+  options<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
   ): this
   options(path: string, ...args: VerbArgs): this {
     return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)('OPTIONS', path, ...args)
@@ -674,10 +768,17 @@ export class IngeniumApp implements PluginTarget {
   method<P extends string>(
     method: HttpMethod,
     path: P,
-    optsOrFirst: RouteOptions | IngeniumMiddleware,
+    first: IngeniumMiddleware,
     ...rest: [...IngeniumMiddleware[], IngeniumHandler<VerbParams<P>>]
   ): this
+  method<P extends string, const S extends RouteSchemaOptions>(
+    method: HttpMethod,
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
+  ): this
   method(method: HttpMethod, path: string, ...args: VerbArgs): this {
+    assertRoutePath(method, path)
     if (args.length === 0) {
       throw new TypeError(`IngeniumApp.${method.toLowerCase()}('${path}'): handler is required`)
     }
@@ -696,25 +797,50 @@ export class IngeniumApp implements PluginTarget {
       // former or vice versa.
       const builtins: Record<string, unknown> = {}
       const userOpts: RouteOptions = {}
+      const schema: Record<string, unknown> = {}
       let hasBuiltins = false
       let hasUser = false
+      let hasSchema = false
+      const fromContract = (opts as { [FROM_CONTRACT]?: boolean })[FROM_CONTRACT] === true
       for (const key of Object.keys(opts)) {
-        if (BUILTIN_ROUTE_OPTION_KEYS.has(key)) {
+        if (INPUT_SCHEMA_KEYS.has(key) && (fromContract || !this._declarators.has(key))) {
+          schema[key] = opts[key]
+          hasSchema = true
+          // Documented as well as enforced, except the switch itself.
+          if (key !== 'filterResponse') {
+            builtins[key] = opts[key]
+            hasBuiltins = true
+          }
+        } else if (BUILTIN_ROUTE_OPTION_KEYS.has(key)) {
           builtins[key] = opts[key]
           hasBuiltins = true
+          if (key === 'response') {
+            schema[key] = opts[key]
+            hasSchema = true
+          }
         } else {
           userOpts[key] = opts[key]
           hasUser = true
         }
       }
+      // Before `describe()`: a route whose schema is rejected leaves no entry behind.
+      const compiled = hasSchema ? compileRouteSchema(method, path, schema as RouteSchema) : null
       if (hasBuiltins) {
-        const descriptor = buildDescriptorFromBuiltins(method, path, builtins)
+        const descriptor = buildDescriptorFromBuiltins(builtins)
         this.describe(method, path, descriptor)
       }
       if (hasUser) {
         translatedHead = this.translateRouteOptions(method, path, userOpts)
       }
       tail = args.slice(1)
+      // Wrapping the handler, not adding a middleware: validation then runs
+      // after every guard on the route, and routes without schemas keep their
+      // handler untouched.
+      const last = tail[tail.length - 1]
+      if (compiled !== null && typeof last === 'function') {
+        tail = tail.slice(0, -1)
+        tail.push(withRouteSchema(compiled, last as (ctx: IngeniumContext) => unknown))
+      }
     }
     if (tail.length === 0) {
       throw new TypeError(`IngeniumApp.${method.toLowerCase()}('${path}'): handler is required`)
@@ -728,6 +854,63 @@ export class IngeniumApp implements PluginTarget {
     )
     this.dirty = true
     return this
+  }
+
+  /**
+   * Register the handler for a route contract (see `defineRoute`). The
+   * contract supplies method, path and schemas; an options object here may
+   * add declarators and OpenAPI keys, and may not redefine a schema: the
+   * client is typed from the contract, so a second definition on the server
+   * would make the two disagree without a compile error.
+   *
+   * Only on the app, not inside `app.scope()`: a scope would prefix the path
+   * and the client would call an address the server does not serve.
+   */
+  implement<M extends HttpMethod, P extends string, S extends RouteSchemaOptions>(
+    contract: RouteContract<M, P, S>,
+    handler: SchemaHandler<VerbParams<P>, S>,
+  ): this
+  implement<M extends HttpMethod, P extends string, S extends RouteSchemaOptions>(
+    contract: RouteContract<M, P, S>,
+    first: IngeniumMiddleware,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
+  ): this
+  implement<M extends HttpMethod, P extends string, S extends RouteSchemaOptions>(
+    contract: RouteContract<M, P, S>,
+    opts: RouteOptions,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<VerbParams<P>, S>]
+  ): this
+  implement(contract: RouteContract, ...args: VerbArgs): this {
+    if (
+      contract === null ||
+      typeof contract !== 'object' ||
+      typeof contract.method !== 'string' ||
+      typeof contract.path !== 'string' ||
+      !isPlainOptionsObject(contract.schema)
+    ) {
+      throw new TypeError('IngeniumApp.implement(): the first argument must be a contract from defineRoute()')
+    }
+    let opts: RouteOptions = { ...contract.schema }
+    let tail = args
+    if (isPlainOptionsObject(args[0])) {
+      const extra = args[0] as RouteOptions
+      for (const key of Object.keys(extra)) {
+        if (ROUTE_SCHEMA_KEYS.has(key)) {
+          throw new TypeError(
+            `IngeniumApp.implement('${contract.method} ${contract.path}'): '${key}' belongs in the contract, not in the options`,
+          )
+        }
+      }
+      opts = { ...contract.schema, ...extra }
+      tail = args.slice(1)
+    }
+    ;(opts as { [FROM_CONTRACT]?: boolean })[FROM_CONTRACT] = true
+    return (this.method as (m: HttpMethod, p: string, ...a: VerbArgs) => this)(
+      contract.method,
+      contract.path,
+      opts,
+      ...tail,
+    )
   }
 
   // ───── Declarative middleware (per-route via options object) ───────────
@@ -968,6 +1151,8 @@ export class IngeniumApp implements PluginTarget {
     }))
     const getLeaves: TrieNode[] = []
     const leaves = new Map<TrieNode, Map<HttpMethod, readonly string[]>>()
+    // Only request observers read `ctx._route`, so only their apps pay for it.
+    const stampRoute = this._wrapped !== null
 
     const attach = (
       route: (typeof flat.routes)[number],
@@ -985,9 +1170,10 @@ export class IngeniumApp implements PluginTarget {
       // matches Express's positional-mw semantics and is the foundation
       // `app.declare()` builds on.
       const inline = route.inlineMiddleware ?? []
-      node.handlers[route.method] = composeScoped(scopes, path, (applicable) =>
+      const composed = composeScoped(scopes, path, (applicable) =>
         composeWithHandler(applicable.concat(inline), route.handler),
       )
+      node.handlers[route.method] = stampRoute ? withRoute(route.path, composed) : composed
       if (route.method === 'GET') getLeaves.push(node)
     }
 
@@ -1124,6 +1310,16 @@ export class IngeniumApp implements PluginTarget {
     // ───── Full path (plugins / decorators / timeout / trust-proxy on) ──
     // Stamp trust-proxy config so ctx.ip/protocol/hostname resolve correctly.
     if (this._hasTrustProxy) ctx._trustProxy = this._trustProxy
+
+    // Request observers run around everything below, so that they see what the
+    // timeout and the error boundary answered. The last wrapper calls
+    // `handle()` again, and that second pass is the one that carries on. Placed
+    // after the trust-proxy stamp: a wrapper that reads `ctx.ip` earlier would
+    // cache the untrusted answer for the whole request.
+    if (this._hasWrappers && !this._unwrapped.has(ctx)) {
+      await (this._wrapped as ComposedHandler)(ctx)
+      return
+    }
 
     // All booleans below are pre-computed at compose() time — no per-request
     // `.hasAny()` array scans. See `_recomputeDispatchFlags`.
@@ -1530,6 +1726,14 @@ function composeScoped(
   }
 }
 
+/** Record which route matched, as registered (`/users/:id?`), before its chain runs. */
+function withRoute(pattern: string, handler: ComposedHandler): ComposedHandler {
+  return (ctx) => {
+    ctx._route = pattern
+    return handler(ctx)
+  }
+}
+
 /** Expose a leaf's param values under this route's own names. */
 function renameParams(
   handler: ComposedHandler,
@@ -1784,16 +1988,11 @@ function isPlainOptionsObject(v: unknown): v is RouteOptions {
  * (`summary`, `description`, `operationId`, `tags`, `deprecated`, `security`,
  * `parameters`); normalization for `response` / `requestBody` which the user
  * may write in compact form (a bare Schema). See `normalizeResponse` /
- * `normalizeRequestBody` for the rules. Throws at REGISTRATION time on any
- * inline value that looks like a live validator (Standard Schema or Zod-style
- * `safeParse`) — we don't try to convert validators to JSON Schema from this
- * code path; callers can precompute and use `app.describe()` directly.
+ * `normalizeRequestBody` for the rules. A live validator in a schema slot is
+ * stored as it is: `generateOpenApi` converts it when the document is built,
+ * so registration never depends on a validator being convertible.
  */
-function buildDescriptorFromBuiltins(
-  method: HttpMethod,
-  path: string,
-  builtins: Record<string, unknown>,
-): RouteDescriptor {
+function buildDescriptorFromBuiltins(builtins: Record<string, unknown>): RouteDescriptor {
   const desc: RouteDescriptor = {}
   if ('summary' in builtins) desc.summary = builtins.summary as string
   if ('description' in builtins) desc.description = builtins.description as string
@@ -1803,45 +2002,21 @@ function buildDescriptorFromBuiltins(
   if ('security' in builtins) desc.security = builtins.security as NonNullable<RouteDescriptor['security']>
   if ('parameters' in builtins) desc.parameters = builtins.parameters as NonNullable<RouteDescriptor['parameters']>
   if ('response' in builtins) {
-    desc.responses = normalizeResponse(method, path, builtins.response)
+    desc.responses = normalizeResponse(builtins.response)
   }
   if ('requestBody' in builtins) {
-    desc.requestBody = normalizeRequestBody(method, path, builtins.requestBody)
+    desc.requestBody = normalizeRequestBody(builtins.requestBody)
+  } else if ('body' in builtins) {
+    // The validated body is the request body; an explicit `requestBody` wins
+    // because it can say more (other media types, a description).
+    desc.requestBody = {
+      required: true,
+      content: { 'application/json': { schema: builtins.body as Schema } },
+    }
   }
+  if ('query' in builtins) desc.querySchema = builtins.query
+  if ('params' in builtins) desc.paramsSchema = builtins.params
   return desc
-}
-
-/**
- * Reject inline schema values that need conversion we don't perform at this
- * seam. We accept ONLY raw OpenAPI Schema objects (plain JSON Schema literals,
- * including the wrappers Zod 3.24+/ArkType/Effect emit when the caller has
- * already called `.toJsonSchema()`). Anything that still carries a live
- * `~standard` or `safeParse` is a precondition violation: it's the caller's
- * job to convert. The OpenAPI generator's runtime conversion path handles
- * validators passed through the long-form `app.describe()` API; this inline
- * convenience form intentionally stays conversion-free so the failure mode
- * is at registration, not at spec-generation time inside a healthcheck.
- */
-function validateInlineSchema(
-  method: HttpMethod,
-  path: string,
-  location: 'response' | 'requestBody',
-  value: unknown,
-): void {
-  if (value === null || typeof value !== 'object') return
-  if (isStandardSchema(value)) {
-    throw new TypeError(
-      `app.${method.toLowerCase()}('${path}', { ${location}: ... }, handler): inline schema conversion isn't supported yet. ` +
-        `Pass a plain OpenAPI Schema object, or use app.describe() with a precomputed schema.`,
-    )
-  }
-  const maybeZod = value as { safeParse?: unknown }
-  if (typeof maybeZod.safeParse === 'function') {
-    throw new TypeError(
-      `app.${method.toLowerCase()}('${path}', { ${location}: ... }, handler): inline schema conversion isn't supported yet. ` +
-        `Pass a plain OpenAPI Schema object, or use app.describe() with a precomputed schema.`,
-    )
-  }
 }
 
 /**
@@ -1898,12 +2073,17 @@ function looksLikeSchemaLiteral(v: object): boolean {
  * Schema literal (`type`/`properties`/`$ref`/...), it's (1); otherwise we
  * fall back to (3) — wrap the value as the 200 Response.
  */
-function normalizeResponse(
-  method: HttpMethod,
-  path: string,
-  value: unknown,
-): Record<string, Response> {
-  validateInlineSchema(method, path, 'response', value)
+function normalizeResponse(value: unknown): Record<string, Response> {
+  // First: a Zod schema has `type` and `description` properties of its own,
+  // and would be taken for a schema literal or a Response below.
+  if (isValidator(value)) {
+    return {
+      '200': {
+        description: 'OK',
+        content: { 'application/json': { schema: value as unknown as Schema } },
+      },
+    }
+  }
   if (value === null || typeof value !== 'object') {
     // A non-object is not a meaningful response shape. Wrap as an opaque
     // 200 schema so the caller at least sees something in the spec.
@@ -1916,12 +2096,17 @@ function normalizeResponse(
   }
   const obj = value as Record<string, unknown>
   const keys = Object.keys(obj)
-  const allStatus = keys.length > 0 && keys.every(isStatusKey)
+  // `default` is OpenAPI's key for every other status. It is also a JSON
+  // Schema keyword, so alone it only makes a map when it holds a validator.
+  const allStatus =
+    keys.length > 0 &&
+    keys.every((k) => isStatusKey(k) || k === 'default') &&
+    (keys.some(isStatusKey) || isValidator(obj.default))
 
   if (allStatus) {
     const out: Record<string, Response> = {}
     for (const k of keys) {
-      out[k] = coerceResponseEntry(method, path, obj[k])
+      out[k] = coerceResponseEntry(obj[k])
     }
     return out
   }
@@ -1944,9 +2129,8 @@ function normalizeResponse(
  * Accepts either a full `Response` (passed through) or a bare schema (wrapped
  * as `application/json` content with a default description).
  */
-function coerceResponseEntry(method: HttpMethod, path: string, value: unknown): Response {
-  validateInlineSchema(method, path, 'response', value)
-  if (value === null || typeof value !== 'object') {
+function coerceResponseEntry(value: unknown): Response {
+  if (isValidator(value) || value === null || typeof value !== 'object') {
     return {
       description: 'Response',
       content: { 'application/json': { schema: value as Schema } },
@@ -1967,13 +2151,8 @@ function coerceResponseEntry(method: HttpMethod, path: string, value: unknown): 
  * If the value already has a `content` field (an OpenAPI RequestBody),
  * pass it through; otherwise wrap as `application/json` content.
  */
-function normalizeRequestBody(
-  method: HttpMethod,
-  path: string,
-  value: unknown,
-): RequestBody {
-  validateInlineSchema(method, path, 'requestBody', value)
-  if (value === null || typeof value !== 'object') {
+function normalizeRequestBody(value: unknown): RequestBody {
+  if (isValidator(value) || value === null || typeof value !== 'object') {
     return { content: { 'application/json': { schema: value as Schema } } }
   }
   const obj = value as Record<string, unknown>

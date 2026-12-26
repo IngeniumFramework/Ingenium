@@ -1,0 +1,29 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "MIDDLEWARE_AFTER_ROUTES"
+  ],
+  "untouched": [
+    "app.use(requireAuth)"
+  ],
+  "requests": [
+    {
+      "path": "/private/payroll.txt"
+    },
+    {
+      "path": "/private/payroll.txt",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "//private/payroll.txt"
+    },
+    {
+      "path": "/PRIVATE/payroll.txt"
+    },
+    {
+      "path": "/health"
+    }
+  ]
+}

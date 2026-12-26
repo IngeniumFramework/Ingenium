@@ -6,6 +6,21 @@
 
 **Alpha API surface.** Verb registration, `ctx` shape, and middleware composition are stable enough to use; everything tagged `@internal` may change before 0.1.0.
 
+## Stability by area
+
+**Alpha.** Routing, context, middleware, body parsing, errors, plugins and scopes, the built-in middleware (static files, CORS, CSRF, sessions, rate limiting, idempotency, SSE), `ingenium-auth`, the Redis session, rate-limit and idempotency stores, and the Express compatibility shim. This is what 0.1.0 will freeze.
+
+**Experimental.** Less exercised, and free to change or go in any 0.0.x release:
+
+- Route schemas, route contracts and the typed client (new in 0.0.8).
+- Request IDs, the access log and `ingenium-otel` (new in 0.0.8).
+- `ingenium migrate` (new in 0.0.8).
+- Background jobs, cron and the Redis queue store.
+- The HTTP/2 transports and WebSockets.
+- The Bun adapter.
+
+The experimental list is where the framework is widest for the number of people looking at it. Parts leave the list when a real deployment has run on them, not when a release number changes.
+
 ## Version targets
 
 | Milestone | Goal | Status |
@@ -13,6 +28,16 @@
 | **v0.0.x** | Feature-complete framework surface; alpha API. | released |
 | **v0.1.0** | Stable API for verb registration, `ctx` and middleware. | planned |
 | **v1.0.0** | API frozen. SemVer stability commitment. Production deployments officially supported. | planned |
+
+## Shipped in 0.0.8
+
+See the [changelog](../CHANGELOG.md) and [Upgrading to 0.0.8](./upgrading-to-0.0.8.md).
+
+- Route schemas: one declaration validates the request, types the handler, documents the route and checks the response. This also lifts the old limit that inline `response` and `requestBody` options took raw JSON Schema only.
+- Route contracts and a typed client in `ingenium/client`.
+- `requestId()`, `accessLog()`, `observeRequests()` and the `ingenium-otel` package.
+- `ingenium migrate` for Express apps, and a tested support table for 26 Express middleware packages.
+- Fuzz tests for the router and prefix middleware, in every test run and in CI.
 
 ## Shipped in 0.0.7
 
@@ -87,7 +112,6 @@ during development, not marketing material.
 
 ## Known issues — gaps
 
-- **Inline OpenAPI accepts raw schemas only** — `app.get('/path', { response: Schema }, handler)` works for raw OpenAPI Schema objects, but Standard Schema / Zod validators passed inline still throw at registration (validator → JSON Schema conversion is deferred; see below). `app.describe(...)` accepts validators that can export JSON Schema, such as Zod 4.2+, and others through `toJsonSchema`.
 - **`ingenium.problemDetails()` does not cover unmatched routes.** Their 404 and 405 keep the default JSON shape.
 - **Middleware does not run for WebSockets.** This includes `app.ws()` routes and libraries connected with `app.upgradeWith()`.
 - **Bun: unread request bodies.** What a handler does not read, or what is over the limit, is received and thrown away until the idle timeout, without a size limit.
@@ -100,10 +124,6 @@ during development, not marketing material.
 ### Bun runs in the benchmark matrix
 
 The benchmark matrix (pinned versions, 1KB / 100KB payloads, RSS, per-PR CI) has shipped, but it still varies only Node `[20, 22]`. The harness spawns Node child processes, so running it under Bun would not exercise the Bun runtime end-to-end — covering Bun needs a Bun-native v2 harness. Isolated CPU pinning for publishable comparative numbers also remains out of scope here.
-
-### Inline OpenAPI schema conversion
-
-Inline `{ response, requestBody }` accepts only raw OpenAPI Schema objects today. Standard Schema / Zod validators passed inline throw at registration. Lift the limitation by adapting validators → JSON Schema via vendor-specific helpers (TypeBox is JSON Schema natively; Zod 4 has `z.toJSONSchema`). The generator already does this for `app.describe()`; the inline options need the same path and matching types.
 
 ### Session / CSRF migration to `ctx.cookies`
 

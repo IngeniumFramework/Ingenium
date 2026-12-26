@@ -1,0 +1,67 @@
+{
+  "name": "ingenium-otel",
+  "version": "0.0.8",
+  "description": "OpenTelemetry tracing for Ingenium. One SERVER span per request with the HTTP semantic conventions, context propagation, and a span that ends when the request really does: after errors, timeouts, client disconnects and streamed responses. Experimental.",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "opentelemetry",
+    "otel",
+    "tracing",
+    "observability",
+    "ingenium"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IngeniumFramework/Ingenium.git",
+    "directory": "packages/ingenium-otel"
+  },
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "ingenium": ">=0.0.8 <0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": false
+    },
+    "ingenium": {
+      "optional": false
+    }
+  },
+  "devDependencies": {
+    "@opentelemetry/api": "~1.9.1",
+    "@opentelemetry/context-async-hooks": "^2.12.2",
+    "@opentelemetry/core": "^2.12.2",
+    "@opentelemetry/sdk-trace-base": "^2.12.2",
+    "vitest": "^4.1.12"
+  }
+}

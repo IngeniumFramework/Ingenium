@@ -28,6 +28,15 @@ export interface RouteDescriptor {
   requestBody?: RequestBody
   responses?: Record<string | number, Response>
   security?: SecurityRequirement[]
+  /**
+   * A validator or JSON Schema for the whole query object. The generator
+   * turns its properties into `in: query` parameters; an entry in
+   * `parameters` with the same name refines the generated one. Set by the
+   * `query` route option, so the document cannot drift from what is validated.
+   */
+  querySchema?: unknown
+  /** As `querySchema`, for path parameters: refines the schemas of the params in the route path. */
+  paramsSchema?: unknown
   /** Extension passthrough — anything starting with `x-` is preserved. */
   [extension: `x-${string}`]: unknown
 }

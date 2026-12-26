@@ -1,0 +1,17 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "REQ_REWRITE"
+  ],
+  "untouched": [
+    "app.get('/files/:name', safeName, (req, res) => {"
+  ],
+  "requests": [
+    {
+      "path": "/files/..%2F..%2Fetc%2Fpasswd"
+    },
+    {
+      "path": "/files/report"
+    }
+  ]
+}

@@ -6,6 +6,22 @@ Ingenium changes three things about Express: routes are matched in a trie instea
 
 **Status: alpha (0.0.x).** The API can still change before 0.1.0. It suits side projects and internal tools today. For anything else, pin an exact version and read the [changelog](https://github.com/IngeniumFramework/Ingenium/blob/main/CHANGELOG.md) before upgrading.
 
+Not every part is equally settled:
+
+| Area | State |
+|---|---|
+| Routing, context, middleware, body parsing, errors, plugins, scopes | alpha: this is the API that 0.1.0 will freeze |
+| Static files, CORS, CSRF, sessions, rate limiting, idempotency, SSE, `ingenium-auth`, the Redis session, rate-limit and idempotency stores | alpha |
+| Express compatibility shim | alpha, tested against [this list of middleware](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) |
+| Route schemas, route contracts and the typed client | experimental, new in 0.0.8 |
+| Request IDs, access log, `ingenium-otel` | experimental, new in 0.0.8 |
+| `ingenium migrate` | experimental, new in 0.0.8 |
+| Background jobs, cron and the Redis queue store | experimental |
+| HTTP/2 transports, WebSockets | experimental |
+| Bun adapter | experimental |
+
+Experimental means less exercised, and free to change or go in any 0.0.x release.
+
 ---
 
 ## Table of contents
@@ -26,6 +42,7 @@ Ingenium changes three things about Express: routes are matched in a trie instea
   - [Middleware](#middleware)
   - [Body parsing](#body-parsing)
   - [Schema validation](#schema-validation)
+  - [Typed client](#typed-client)
   - [Response reflection](#response-reflection)
   - [Errors](#errors)
   - [Plugins](#plugins)
@@ -104,6 +121,7 @@ npm install ingenium-auth            # JWT and API-key middleware
 npm install ingenium-compat          # run Express middleware
 npm install ingenium-redis redis     # shared stores for more than one instance
 npm install ingenium-bun             # Bun.serve transport
+npm install ingenium-otel @opentelemetry/api   # OpenTelemetry tracing (experimental)
 npm install ws                       # WebSocket support (optional peer dependency)
 
 npx ingenium-cli new my-api          # scaffold a project
@@ -223,6 +241,7 @@ flowchart LR
     compat["ingenium-compat<br/>runs Express middleware"]
     redis["ingenium-redis<br/>session, idempotency,<br/>rate-limit and queue stores"]
     bun["ingenium-bun<br/>BunAdapter"]
+    otel["ingenium-otel<br/>OpenTelemetry tracing"]
   end
 
   cli["ingenium-cli<br/>project scaffolder"] -. "generates" .-> app
@@ -231,6 +250,7 @@ flowchart LR
   compat -- "middleware" --> core
   redis -- "store interfaces" --> core
   bun -- "Transport interface" --> core
+  otel -- "request observer" --> core
 
   core["ingenium<br/>router, context pool, middleware,<br/>plugins, jobs, cron, OpenAPI"]
   core --> transport{{"Transport"}}
@@ -556,6 +576,8 @@ app.get('/', () => 'hello')
 
 This is the Koa model. The response is buffered on `ctx` until the chain finishes, so headers can still be set after `await next()`. `app.before(fn)` and `app.after(fn)` are shorthands for filters that never need to call `next()`.
 
+**Guard by prefix, not by reading the path.** `ctx.path` is the path as the client sent it, and the router is more lenient than a string comparison: `//admin/x` reaches the route `/admin/x`. A middleware that decides with `ctx.path.startsWith('/admin')` can be bypassed that way. `app.use('/admin', guard)` and `app.scope('/admin', ...)` hold for every spelling the router accepts. See [routing.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/routing.md#guard-by-prefix-not-by-reading-the-path).
+
 ### Body parsing
 
 ```ts
@@ -621,6 +643,57 @@ app.get('/list', (ctx) => ctx.query.parse(Page))
 ```
 
 A failure throws `IngeniumValidationError` (422) with a `fields` map. Nested paths are joined with dots, as in `user.email`. Without a schema, `ctx.body.json()` returns `unknown`.
+
+#### Route schemas
+
+The same validators can go in the route's options. They then validate the request before the handler runs, type `ctx.valid`, fill the OpenAPI document, and check the JSON the handler sends.
+
+```ts
+const User = z.object({ id: z.number(), name: z.string() })
+
+app.post(
+  '/users',
+  { body: z.object({ name: z.string().min(1) }), response: { 201: User } },
+  async (ctx) => {
+    const row = await db.users.insert(ctx.valid.body) // { name: string }
+    return ctx.json(row, 201) // sent as { id, name }, whatever else `row` has
+  },
+)
+```
+
+- `params`, `query` and `body` run after the route's middleware, so a guard answers before the body is parsed.
+- `response` sends the validator's output. A field that the schema does not list does not leave, and a body that does not match is a 500 instead of a leak.
+- This costs one validation per response. `filterResponse: false` keeps the schema for types and documentation only.
+
+The rules for status codes and what is not checked are in [docs/api/route-schemas.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/route-schemas.md).
+
+### Typed client
+
+Describe a route as data with `defineRoute`, implement it on the server, and call it from a front end with the same types. The client entry point, `ingenium/client`, has no Node dependencies.
+
+```ts
+// contracts.ts, shared by server and front end
+import { z } from 'zod'
+import { defineRoute } from 'ingenium/client'
+
+export const getUser = defineRoute('GET', '/users/:id', {
+  response: z.object({ id: z.number(), name: z.string() }),
+})
+```
+
+```ts
+// server
+app.implement(getUser, (ctx) => db.users.find(ctx.params.id))
+
+// front end
+import { createClient } from 'ingenium/client'
+const api = createClient({ getUser }, { baseUrl: 'https://api.example.com' })
+
+const res = await api.getUser({ params: { id: '42' } })
+if (res.ok) res.data.name // string
+```
+
+A non-2xx answer is a result with `ok: false` and `data: unknown`, not an exception. See [docs/api/client.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/client.md). This part is new in 0.0.8 and experimental.
 
 ### Response reflection
 
@@ -1226,20 +1299,19 @@ app.use(expressCompat(helmet()))
 app.get('/', () => 'hello')
 ```
 
-`expressCompat` gives `(req, res, next)` middleware a real `Readable` and `Writable` backed by the Ingenium context. These are covered by the package's tests:
+`expressCompat` gives `(req, res, next)` middleware a real `Readable` and `Writable` backed by the Ingenium context. What a middleware puts on `req` (`req.user`, `req.body`, `req.session`) is on `ctx.state` as well.
 
-| Middleware | Status | Notes |
-|---|---|---|
-| `cors`, `helmet`, `morgan`, `serve-static` | supported | |
-| `compression` | supported | compresses the response of your Ingenium handler |
-| `cookie-parser` | supported | result also on `ctx.state.cookies` |
-| `body-parser` | supported | result also on `ctx.state.body` |
-| `multer` | supported | files also on `ctx.state` |
-| `express-rate-limit`, `express-session` | supported | |
-| `passport.initialize` | supported | |
-| `passport.authenticate` | partial | strategies that need a login session need a session store; test yours |
+The [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) lists 26 packages. Each row is backed by a test that runs the same middleware on real Express 4 and on Ingenium through the shim and compares the responses.
 
-Details are in [COMPATIBILITY.md](https://github.com/IngeniumFramework/Ingenium/blob/main/packages/ingenium-compat/COMPATIBILITY.md). For new code the built-in equivalents avoid the extra layer.
+| Status | Packages |
+|---|---|
+| Works (16) | `cors`, `helmet`, `body-parser` and the `express.json()` family, `cookie-parser`, `multer`, `express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`, `response-time`, `connect-timeout`, `vhost`, `passport`, `passport-local`, `passport-jwt` |
+| Works, with a stated caveat (9) | `express.static`, `serve-static`, `express-session`, `cookie-session`, `compression`, `morgan`, `pino-http`, `express-validator`, `http-proxy-middleware` |
+| Not supported (2) | `method-override` (its rewrite of the method does not reach the router), error-handling middleware such as `errorhandler` (use `app.onError`) |
+
+The main limits: a middleware cannot rewrite the request for the router (`req.url`, `req.method`), a mount path is not stripped from `req.url`, and error and 404 replies are written after the wrapped chain returns, so they are not compressed or logged with a status. How the shim works is in [COMPATIBILITY.md](https://github.com/IngeniumFramework/Ingenium/blob/main/packages/ingenium-compat/COMPATIBILITY.md). For new code the built-in equivalents avoid the extra layer.
+
+To move a whole Express app, `npx ingenium-cli migrate` (experimental) rewrites it to run on Ingenium with your handlers unchanged behind the shim, and prints what is left to port and what answers differently. Nothing is written without `--write`. It converts only what it can show stays as strict as it was: an app built in a factory function, middleware registered between routes, and wildcard or pattern routes are left as they are, and the command exits with `3` and a list. Expect that on most existing apps. See the [migration guide](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/migration-guide.md#automated-migration-ingenium-migrate).
 
 ---
 
@@ -1289,7 +1361,8 @@ A plain object or array body is sent as JSON; strings and buffers are sent as th
 | [`ingenium-compat`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-compat) | `expressCompat` for Express middleware |
 | [`ingenium-redis`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-redis) | Redis stores for sessions, idempotency, rate limits and queues |
 | [`ingenium-bun`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-bun) | `BunAdapter` for `Bun.serve` |
-| [`ingenium-cli`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-cli) | `ingenium new` |
+| [`ingenium-otel`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-otel) | `tracing()`: one OpenTelemetry span per request (experimental) |
+| [`ingenium-cli`](https://github.com/IngeniumFramework/Ingenium/tree/main/packages/ingenium-cli) | `ingenium new` and `ingenium migrate` |
 
 The full API is in [API.md](https://github.com/IngeniumFramework/Ingenium/blob/main/API.md) and [docs/api](https://github.com/IngeniumFramework/Ingenium/tree/main/docs/api).
 
@@ -1339,6 +1412,7 @@ Ingenium/
 │   ├── ingenium-bun/           Bun.serve transport
 │   ├── ingenium-cli/           project scaffolder
 │   ├── ingenium-compat/        Express middleware shim
+│   ├── ingenium-otel/          OpenTelemetry tracing (experimental)
 │   └── ingenium-redis/         Redis stores
 ├── apps/notes-api/             reference application
 ├── examples/                   learn, basic, migrate-from-express, with-plugin, with-bun

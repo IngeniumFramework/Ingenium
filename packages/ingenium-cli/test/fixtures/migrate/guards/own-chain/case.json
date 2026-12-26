@@ -1,0 +1,43 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "MIDDLEWARE_AFTER_ROUTES"
+  ],
+  "untouched": [
+    ".use(requireAuth)"
+  ],
+  "requests": [
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/admin/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/health"
+    }
+  ],
+  "probes": [
+    {
+      "path": "//admin/users"
+    },
+    {
+      "path": "/admin//users"
+    },
+    {
+      "path": "/admin/users/"
+    },
+    {
+      "path": "/ADMIN/users"
+    },
+    {
+      "path": "/%61dmin/users"
+    },
+    {
+      "path": "/admin/users?x=1"
+    }
+  ]
+}

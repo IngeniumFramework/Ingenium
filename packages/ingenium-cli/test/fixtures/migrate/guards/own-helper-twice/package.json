@@ -1,0 +1,8 @@
+{
+  "name": "guard-own-helper-twice",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}

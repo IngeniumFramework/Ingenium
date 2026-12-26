@@ -1,0 +1,23 @@
+{
+  "expect": "blocker",
+  "codes": [
+    "HOSTNAME_DECISION"
+  ],
+  "untouched": [
+    "app.use((req, res, next) => {"
+  ],
+  "requests": [
+    {
+      "path": "/whoami",
+      "headers": {
+        "host": "[::1]:3000"
+      }
+    },
+    {
+      "path": "/whoami",
+      "headers": {
+        "host": "example.test"
+      }
+    }
+  ]
+}

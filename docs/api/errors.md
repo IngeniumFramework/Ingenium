@@ -111,6 +111,7 @@ Thrown for malformed input — invalid JSON, body already consumed, missing body
 | `IngeniumHaltError` | any `HALT` | `ctx.halt(status, body?)`. The boundary sends `body` as it is. |
 | `IngeniumHeaderInjectionError` | 500 `HEADER_INJECTION` | A response header contains a line break. |
 | `IngeniumUnserializableError` | 500 `UNSERIALIZABLE_RESPONSE` | A JSON body cannot be serialized. The message is fixed; the reason is in `cause`. |
+| `IngeniumResponseValidationError` | 500 `RESPONSE_VALIDATION_FAILED` | A handler's JSON did not match the route's [response schema](./route-schemas.md), or used a 2xx status the schema map does not list. The message is fixed; the details are on `issues` and are not sent to the client. |
 
 Some errors are plain `IngeniumError`s that you can tell apart by `code`:
 
@@ -182,6 +183,8 @@ These are emitted in production too:
 | Warning name | Condition | Once per process? |
 |---|---|---|
 | `IngeniumTimeoutWarning` | `onError` hooks and `app.onError` took longer than `requestTimeoutMs`. The request was answered without them. | No, once per request. |
+| `IngeniumObserverWarning` | A request observer threw: the logger or `skip` of [`accessLog`](./observability.md), or an `observeRequests` callback. The request goes on unobserved. | Once per observer. |
+| `IngeniumRequestIdWarning` | `requestId({ generate })` returned a value that cannot be sent as a header. A UUID is used instead. | Once per middleware. |
 | `IngeniumRateLimitWarning` | Two `rateLimit()` instances use one store object and the same [name](./middleware.md#several-limiters), so they share counters. | Once per extra limiter. |
 | `IngeniumJwksUnpinnedWarning` | (`ingenium-auth`) A JWKS request went through a replaced global `fetch` or a proxy, so it is not tied to the address that was checked. | Yes |
 

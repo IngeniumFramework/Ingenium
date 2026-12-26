@@ -3,7 +3,7 @@ import { Readable, Writable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import cors from 'cors'
 import helmet from 'helmet'
-import { IngeniumContext, type IngeniumMiddleware } from 'ingenium'
+import { IngeniumContext, IngeniumError, type IngeniumMiddleware } from 'ingenium'
 import { expressCompat } from '../src/index.ts'
 
 function makeCtx(
@@ -160,6 +160,20 @@ describe('expressCompat — req is a real Readable', () => {
     expect(seen!.query).toEqual({ tag: ['a', 'b'], q: 'hi' })
     expect(typeof seen!.ip).toBe('string')
   })
+
+  it('exposes the route params as a copy the middleware may write to', async () => {
+    const ctx = makeCtx({ method: 'GET', url: '/users/42', path: '/users/42' })
+    ctx.params = { id: '42' }
+    const bare = makeCtx({ method: 'GET', url: '/', path: '/' }) // the frozen "no params" object
+    for (const c of [ctx, bare]) {
+      await expressCompat((req, _res, next) => {
+        req.params.id = Number(req.params.id ?? 7)
+        next()
+      })(c, noopNext)
+    }
+    expect(ctx.params).toEqual({ id: '42' })
+    expect(bare.params).toEqual({})
+  })
 })
 
 describe('expressCompat — res is a real Writable/EventEmitter', () => {
@@ -199,6 +213,159 @@ describe('expressCompat — res is a real Writable/EventEmitter', () => {
     await mw(ctx, () => downstream(ctx, noopNext) as Promise<void>)
     expect(ctx._written).toBe(true)
     expect((ctx._body as { kind: 'buffer'; data: Buffer }).data.toString()).toBe('HI THERE')
+  })
+
+  it('a transformer is told the length of the replayed body, and the context is not', async () => {
+    // compression reads Content-Length when the headers are committed, to
+    // apply its threshold. Express sets it in res.send(); the context has none.
+    let seenAtCommit: unknown
+    const mw = expressCompat((_req, res, next) => {
+      const writeHead = res.writeHead
+      res.writeHead = function (this: unknown, ...args: unknown[]) {
+        seenAtCommit = res.getHeader('content-length')
+        return writeHead.apply(this, args)
+      }
+      const end = res.end
+      res.end = (...args: unknown[]) => end.apply(res, args) // marks it as a transformer
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    await mw(ctx, async () => ctx.text('héllo'))
+    expect(seenAtCommit).toBe('6')
+    expect(ctx.getHeader('content-length')).toBeUndefined()
+    expect((ctx._body as { data: Buffer }).data.toString()).toBe('héllo')
+  })
+
+  it('a transformer still gets its end when the handler throws, and the error goes on', async () => {
+    // express-session saves and sets its cookie in a patched res.end. Under
+    // Express the error page goes through it; here the error passes it by.
+    const calls: string[] = []
+    const mw = expressCompat((_req, res, next) => {
+      const end = res.end
+      res.end = (...args: unknown[]) => {
+        calls.push('end')
+        res.setHeader('set-cookie', 'sid=1')
+        return end.apply(res, args)
+      }
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    const boom = new Error('boom')
+    const started = Readable.from(['partial'])
+    const run = mw(ctx, async () => {
+      ctx.stream(started)
+      throw boom
+    })
+    await expect(run).rejects.toBe(boom)
+    expect(calls).toEqual(['end'])
+    expect(ctx.getHeader('set-cookie')).toBe('sid=1')
+    // The failed response is still there for the error boundary to discard.
+    expect(ctx._body).toEqual({ kind: 'stream', data: started })
+  })
+
+  it('header listeners still run when the handler throws (response-time, cookie-session)', async () => {
+    const mw = expressCompat((_req, res, next) => {
+      const writeHead = res.writeHead
+      res.writeHead = function (this: unknown, ...args: unknown[]) {
+        res.setHeader('x-response-time', '1ms')
+        return writeHead.apply(this, args)
+      }
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    const boom = new Error('boom')
+    await expect(mw(ctx, () => Promise.reject(boom))).rejects.toBe(boom)
+    expect(ctx.getHeader('x-response-time')).toBe('1ms')
+    expect(ctx._written).toBe(false)
+  })
+
+  it('on a failed request the middleware reads the status of the error, and the context keeps its own', async () => {
+    // An end-patching status counter must not count a 403 as a 200.
+    const seen: number[] = []
+    const mw = expressCompat((_req, res, next) => {
+      const end = res.end
+      res.end = (...args: unknown[]) => {
+        seen.push(res.statusCode)
+        return end.apply(res, args)
+      }
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    const denied = new IngeniumError(403, 'FORBIDDEN', 'no')
+    await expect(mw(ctx, () => Promise.reject(denied))).rejects.toBe(denied)
+    await expect(mw(ctx, () => Promise.reject(new Error('boom')))).rejects.toThrow('boom')
+    expect(seen).toEqual([403, 500])
+    // A native middleware that catches the error answers with its own status.
+    expect(ctx._statusCode).toBe(200)
+  })
+
+  it.each([
+    ['an observer', (res: any) => res.on('close', () => {})],
+    [
+      'a transformer',
+      (res: any) => {
+        const end = res.end
+        res.end = (...args: unknown[]) => end.apply(res, args)
+      },
+    ],
+  ])('%s that destroys res and goes on does not leave the request unanswered', async (_kind, hook) => {
+    // A destroyed stream never emits 'finish', which is what the wrapper waits for.
+    const mw = expressCompat((_req, res, next) => {
+      hook(res)
+      res.destroy()
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    await mw(ctx, async () => ctx.text('native'))
+    expect(ctx._body).toEqual({ kind: 'string', data: 'native' })
+    const boom = new Error('boom')
+    await expect(mw(makeCtx({ method: 'GET', url: '/x', path: '/x' }), () => Promise.reject(boom))).rejects.toBe(boom)
+  })
+
+  it('a middleware that destroys res while the handler is still running is settled when it returns', async () => {
+    const mw = expressCompat((_req, res, next) => {
+      res.on('close', () => {})
+      setTimeout(() => res.destroy(), 5)
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    await mw(ctx, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      ctx.text('late but whole')
+    })
+    expect(ctx._body).toEqual({ kind: 'string', data: 'late but whole' })
+  })
+
+  it('an observer of a natively written response sees it end like a real one', async () => {
+    // pino-http decides between "completed" and "aborted" by res.writableEnded,
+    // and morgan prints res.getHeader('content-length').
+    const seen: unknown[] = []
+    const mw = expressCompat((_req, res, next) => {
+      res.on('finish', () => seen.push('finish', res.writableEnded, res.headersSent, res.statusCode, res.getHeader('content-length')))
+      res.on('close', () => seen.push('close'))
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    await mw(ctx, async () => ctx.json({ ok: true }, 201))
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(seen).toEqual(['finish', true, true, 201, '11', 'close'])
+    // The response itself is untouched: the adapter adds the length on the way out.
+    expect(ctx.getHeader('content-length')).toBeUndefined()
+    expect(ctx._body).toEqual({ kind: 'string', data: '{"ok":true}' })
+  })
+
+  it('an observer of a response nobody has written yet is told it closed, not that it was a 200', async () => {
+    const seen: unknown[] = []
+    const mw = expressCompat((_req, res, next) => {
+      res.on('finish', () => seen.push('finish'))
+      res.on('close', () => seen.push('close', res.writableEnded, res.headersSent))
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/nope', path: '/nope' })
+    await mw(ctx, noopNext) // no route matched: the 404 is written after the chain
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(seen).toEqual(['close', false, false])
+    expect(ctx._written).toBe(false)
   })
 
   it('setHeader/removeHeader proxy live to the context', async () => {

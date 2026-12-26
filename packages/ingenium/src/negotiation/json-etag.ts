@@ -74,6 +74,8 @@ export interface JsonEtagCtx {
   _headers: Record<string, string | string[]>
   _body: ResponseBody
   _written: boolean
+  /** The route's response filter, when the context is a real one. Stubs leave it out. */
+  _responseFilter?: ((ctx: never, status: number, body: unknown) => unknown) | null
 }
 
 export function respondJsonWithEtag(
@@ -83,6 +85,9 @@ export function respondJsonWithEtag(
 ): void {
   const weak = opts.weak ?? true
   const status = opts.status ?? 200
+  // Here and not in `ctx.jsonWithEtag()`: this function is exported, and
+  // called directly it wrote a body that the route's response schema never saw.
+  if (ctx._responseFilter) body = ctx._responseFilter(ctx as never, status, body)
   const serialized = strictStringifyForEtag(body)
   const etag = computeEtag(serialized, weak)
 

@@ -1,0 +1,8 @@
+{
+  "name": "guard-own-prefix-spellings",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}

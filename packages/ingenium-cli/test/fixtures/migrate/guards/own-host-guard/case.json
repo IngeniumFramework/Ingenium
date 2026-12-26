@@ -1,0 +1,42 @@
+{
+  "expect": "identical",
+  "requests": [
+    {
+      "path": "/whoami"
+    },
+    {
+      "path": "/whoami",
+      "headers": {
+        "host": "evil.test"
+      }
+    },
+    {
+      "path": "/whoami",
+      "headers": {
+        "host": "evil.test:8080"
+      }
+    },
+    {
+      "path": "/whoami",
+      "headers": {
+        "host": "EVIL.test"
+      }
+    },
+    {
+      "path": "/whoami",
+      "headers": {
+        "x-forwarded-for": "10.1.2.3",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "evil.test"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "/whoami",
+      "headers": {
+        "host": "[::1]:3000"
+      }
+    }
+  ]
+}

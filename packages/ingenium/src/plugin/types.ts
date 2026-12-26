@@ -1,3 +1,4 @@
+import type { RouteSchemaOptions, SchemaHandler } from '../router/route-schema.ts'
 import type { IngeniumContext } from '../context/context.ts'
 import type { IngeniumHandler, IngeniumMiddleware } from '../middleware/types.ts'
 import type { RouteBuilder, Router } from '../router/router.ts'
@@ -60,6 +61,12 @@ export interface PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  method<P extends string, const S extends RouteSchemaOptions>(
+    method: HttpMethod,
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
 
   /**
    * Chainable per-path builder. Same path-joining rules as the bare verbs —
@@ -73,35 +80,70 @@ export interface PluginTarget {
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  get<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   post<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
   post<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  post<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
   put<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
   put<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  put<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   patch<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
   patch<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  patch<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
   delete<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
   delete<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  delete<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   head<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
   head<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
   ): this
+  head<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
+  ): this
   options<P extends string>(path: P, handler: IngeniumHandler<ScopedParams<P>>): this
   options<P extends string>(
     path: P,
     ...args: [...IngeniumMiddleware[], IngeniumHandler<ScopedParams<P>>]
+  ): this
+  options<P extends string, const S extends RouteSchemaOptions>(
+    path: P,
+    opts: S,
+    ...rest: [...IngeniumMiddleware[], SchemaHandler<ScopedParams<P>, S>]
   ): this
 
   /**

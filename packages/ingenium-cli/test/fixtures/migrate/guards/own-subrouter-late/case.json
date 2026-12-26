@@ -1,0 +1,37 @@
+{
+  "expect": "stays-express",
+  "codes": [
+    "CREATION"
+  ],
+  "requests": [
+    {
+      "path": "/api/users"
+    },
+    {
+      "path": "/api/users",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    },
+    {
+      "path": "/api/public"
+    },
+    {
+      "path": "/api/public",
+      "headers": {
+        "authorization": "Bearer secret"
+      }
+    }
+  ],
+  "probes": [
+    {
+      "path": "//api/users"
+    },
+    {
+      "path": "/api//users"
+    },
+    {
+      "path": "/API/users"
+    }
+  ]
+}
