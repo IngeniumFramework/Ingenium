@@ -289,6 +289,26 @@ function makeIngeniumQuery(raw: string): IngeniumQuery {
   return usp
 }
 
+/**
+ * Input that a route's `params`, `query` and `body` schemas validated before
+ * the handler ran. A slot is `undefined` when the route declares no schema for
+ * it. Handlers registered with schemas see the validators' output types here.
+ */
+export interface ValidatedInput {
+  readonly params?: unknown
+  readonly query?: unknown
+  readonly body?: unknown
+}
+
+/** Shared by every request on a route without schemas, so it must never change. */
+const EMPTY_VALID: ValidatedInput = Object.freeze({ params: undefined, query: undefined, body: undefined })
+
+/**
+ * @internal Applied to a JSON body before it is serialized, by routes that
+ * declare a response validator. Returns the validator's output or throws.
+ */
+export type ResponseFilter = (ctx: IngeniumContext, status: number, body: unknown) => unknown
+
 /** Internal response body shape — adapter writes one of these to the wire. */
 export type ResponseBody =
   | { kind: 'none' }
@@ -326,6 +346,20 @@ export class IngeniumContext<Params = Record<string, string>> {
    * request.
    */
   readonly _ownBody: IngeniumBody = this.body
+  /**
+   * What the route's `params`, `query` and `body` schemas produced. Empty on
+   * routes without schemas. Validation runs after every middleware of the
+   * route, so an unauthenticated caller learns nothing about the expected
+   * shape and costs no body parse.
+   */
+  valid: ValidatedInput = EMPTY_VALID
+  /**
+   * @internal Set while a handler with a response validator runs. `json()`
+   * reads it. It is cleared before the error boundary writes, and steps aside
+   * after a timeout, so framework error bodies are never checked against a
+   * route's schema.
+   */
+  _responseFilter: ResponseFilter | null = null
   /** Free-form per-request state for plugins/middleware (e.g. `ctx.user = ...`). */
   state: Record<string, unknown> = Object.create(null) as Record<string, unknown>
 
@@ -571,6 +605,8 @@ export class IngeniumContext<Params = Record<string, string>> {
    */
   json(body: unknown, status?: number): void {
     this._warnDoubleWrite('json')
+    // One field load for the routes that declare no response validator.
+    if (this._responseFilter !== null) body = this._responseFilter(this as IngeniumContext, status ?? this._statusCode, body)
     const data = strictStringify(body)
     if (status !== undefined) this._statusCode = status
     if (!this._headers['content-type']) this._headers['content-type'] = 'application/json; charset=utf-8'
@@ -746,6 +782,8 @@ export class IngeniumContext<Params = Record<string, string>> {
    * `If-None-Match` matches the computed tag, short-circuits to 304.
    */
   jsonWithEtag(body: unknown, opts?: JsonEtagOptions): void {
+    // Writes the body itself, so it needs the same check as `json()`.
+    if (this._responseFilter !== null) body = this._responseFilter(this as IngeniumContext, opts?.status ?? 200, body)
     respondJsonWithEtag(this, body, opts)
   }
 
@@ -789,6 +827,8 @@ export class IngeniumContext<Params = Record<string, string>> {
     this._dispatchEpoch = 0
     this._timedOut = false
     this._lazy = null
+    this.valid = EMPTY_VALID
+    this._responseFilter = null
     this.body._reset()
   }
 }

@@ -95,6 +95,24 @@ export class IngeniumUnserializableError extends IngeniumError {
 }
 
 /**
+ * 500: a handler produced a JSON body that the route's response schema
+ * rejects, or wrote a success status the schema map does not list. The
+ * response is withheld on purpose: a body that does not match the declared
+ * contract is the usual way an internal field reaches a client.
+ *
+ * The details are on `issues`, not `fields`: the default error boundary sends
+ * `fields` to the client, and these describe the server's data.
+ */
+export class IngeniumResponseValidationError extends IngeniumError {
+  constructor(
+    public readonly issues: Record<string, string>,
+    message = 'Response did not match the route schema',
+  ) {
+    super(500, 'RESPONSE_VALIDATION_FAILED', message)
+  }
+}
+
+/**
  * Sinatra-style `halt` short-circuit. Thrown by `ctx.halt(status, body?)`;
  * caught by the default error boundary and serialized according to `bodyShape`:
  *

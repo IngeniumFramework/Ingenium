@@ -1,6 +1,7 @@
 import type { Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import { IngeniumBadRequestError, IngeniumPayloadTooLargeError, IngeniumValidationError } from '../errors.ts'
+import type { ParseSchema, SafeParseSchema } from '../schema/validator-types.ts'
 import {
   assertByteLimit,
   bodyTooLarge,
@@ -25,20 +26,7 @@ import {
  */
 const MAX_URLENCODED_FIELDS = 1000
 
-/** Minimal duck-type for any validation library that accepts unknown and returns a typed value. */
-export interface ParseSchema<T> {
-  parse(input: unknown): T
-}
-
-/** Optional Zod-like schema: success/failure object output (used internally for friendlier errors). */
-export interface SafeParseSchema<T> {
-  safeParse(input: unknown): { success: true; data: T } | { success: false; error: { issues: ZodLikeIssue[] } }
-}
-
-interface ZodLikeIssue {
-  path: ReadonlyArray<string | number>
-  message: string
-}
+export type { ParseSchema, SafeParseSchema } from '../schema/validator-types.ts'
 
 /** Normalize a Standard Schema issue path into a dot-joined field key. */
 function standardPathToField(path: StandardIssue['path']): string {
