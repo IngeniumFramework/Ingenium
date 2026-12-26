@@ -93,18 +93,22 @@ describe('late writes', () => {
             setTimeout(() => {
               req.user = req.headers['x-user']
               next()
-            }, 80)
+            }, 400)
           }),
         )
         app.get('/me', async (ctx) => {
-          await sleep(60)
+          await sleep(150)
           return { user: ctx.state['user'] ?? null }
         })
       },
-      { requestTimeoutMs: 70 },
+      { requestTimeoutMs: 300 },
     )
+    // The late write (at 400 ms) lands while the other requests (330 to 480 ms)
+    // are in their handlers, on contexts the timed-out request may have held.
+    // The gaps are wide because a Windows timer can be 16 ms late: with a 60 ms
+    // handler under a 70 ms timeout, one of the others timed out on CI.
     const slow = send(port, '/me', { headers: { 'x-user': 'alice' } })
-    await sleep(75)
+    await sleep(330)
     const others = await Promise.all(Array.from({ length: 5 }, () => send(port, '/me')))
     expect((await slow).status).toBe(503)
     for (const o of others) expect(JSON.parse(o.body.toString())).toEqual({ user: null })
