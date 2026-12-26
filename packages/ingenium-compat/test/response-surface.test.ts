@@ -83,6 +83,20 @@ describe('response helpers behave like Express', () => {
     expect(ctx.getHeader('location')).toBe('/%E6%97%A5%E6%9C%AC%20x?a=%20')
   })
 
+  it('redirect hands only the escaped target to the context', async () => {
+    // The context refuses every character Node cannot send in a header, so
+    // the raw URL must not pass through `ctx.set()` on its way to being escaped.
+    const ctx = new IngeniumContext()
+    const values: unknown[] = []
+    const set = ctx.set.bind(ctx)
+    ctx.set = (name: string, value: string | string[]) => {
+      if (name.toLowerCase() === 'location') values.push(value)
+      return set(name, value)
+    }
+    await expressCompat((_req, res) => res.redirect('/日本 x\u0001?a=%20'))(ctx, async () => {})
+    expect(values).toEqual(['/%E6%97%A5%E6%9C%AC%20x%01?a=%20'])
+  })
+
   it('sendStatus sends the reason phrase', async () => {
     const ctx = await run((r) => r.sendStatus(404))
     expect(String((ctx._body as { data: Buffer }).data)).toBe('Not Found')
