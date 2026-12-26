@@ -322,6 +322,22 @@ describe('an app with an observer', () => {
     expect(internals(app)).toMatchObject({ _useFastPath: false, _hasWrappers: true })
   })
 
+  it('a body that claims to be a stream and is not: reported once, and not what breaks the request', async () => {
+    const summaries: RequestSummary[] = []
+    const app = new IngeniumApp()
+    observeRequests(app, { start: () => undefined, end: (_s, summary) => void summaries.push(summary) })
+    app.get('/', (ctx) => {
+      ctx._body = { kind: 'stream', data: { not: 'a stream' } as never }
+      ctx._written = true
+    })
+    const ctx = new IngeniumContext()
+    // Dispatch itself completes; it is the transport that cannot send this.
+    await expect(app.handle(ctx)).resolves.toBeUndefined()
+    expect(summaries).toHaveLength(1)
+    expect(summaries[0]).toMatchObject({ outcome: 'error', bytes: null })
+    expect(summaries[0]!.error).toBeInstanceOf(TypeError)
+  })
+
   it('validates its arguments', () => {
     const app = new IngeniumApp()
     expect(() => observeRequests(app, {} as never)).toThrow(TypeError)
