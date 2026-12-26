@@ -1,6 +1,6 @@
 // Lists the source files of a project without ever leaving its folder.
 
-import { lstat, readdir } from 'node:fs/promises'
+import { lstat, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** Folders that hold dependencies or build output, never hand-written sources. */
@@ -45,9 +45,17 @@ export function extensionOf(name: string): string {
  */
 export async function walkProject(root: string): Promise<WalkResult> {
   const out: WalkResult = { files: [], others: [], links: [], oversized: [] }
+  const rootReal = await realpath(root)
   const pending: string[] = ['']
   while (pending.length > 0) {
     const rel = pending.pop()!
+    // The folder was a folder when its parent was listed. If it has been
+    // swapped for a link since, its real path is no longer below the root, and
+    // listing it would read another part of the disk.
+    if (rel !== '' && (await realpath(join(root, rel))) !== join(rootReal, rel)) {
+      out.links.push(rel)
+      continue
+    }
     const entries = await readdir(join(root, rel), { withFileTypes: true })
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {

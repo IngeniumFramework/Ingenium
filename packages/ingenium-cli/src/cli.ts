@@ -13,6 +13,8 @@ import { dirname, resolve } from 'node:path'
 import process from 'node:process'
 
 import { migrate } from './migrate/index.ts'
+import { printable } from './migrate/text.ts'
+import { AdvisedError } from './migrate/typescript.ts'
 import { scaffold, type TemplateName } from './scaffold.ts'
 
 const HELP = `ingenium: Ingenium project scaffolder and Express migration tool
@@ -159,8 +161,11 @@ async function runMigrate(positionals: string[], flags: Set<string>, values: Map
     process.stdout.write(result.output)
     return result.exitCode
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    process.stderr.write(`ingenium migrate: ${msg}\n`)
+    // The message may quote a path of the project, and a file name can hold
+    // escape sequences and line breaks. Advice is the command's own text.
+    const msg = printable(err instanceof Error ? err.message : String(err))
+    const advice = err instanceof AdvisedError ? err.advice.map((line) => `\n  ${line}`).join('') : ''
+    process.stderr.write(`ingenium migrate: ${msg}${advice}\n`)
     return 1
   }
 }

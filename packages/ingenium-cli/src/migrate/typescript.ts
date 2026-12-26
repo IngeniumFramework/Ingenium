@@ -12,6 +12,21 @@ export type TypeScript = typeof import('typescript')
 const MIN_MAJOR = 4
 const MIN_MINOR = 5
 
+/**
+ * An error with lines of advice under it. The advice is fixed text of this
+ * command; the message may quote a path. The CLI escapes the message and
+ * prints the advice as it is, so that a line break in a path cannot pass for
+ * one of the command's own lines.
+ */
+export class AdvisedError extends Error {
+  constructor(
+    message: string,
+    readonly advice: readonly string[],
+  ) {
+    super(message)
+  }
+}
+
 /** A compiler was found and cannot be used. Reported as it is, not as "not found". */
 class Unusable extends Error {}
 
@@ -25,11 +40,15 @@ const FIRST_WITHOUT_API = 7
 
 function versionOf(require: NodeRequire, request: string): string | undefined {
   try {
-    const manifest = require(isAbsolute(request) ? join(request, 'package.json') : `${request}/package.json`) as {
+    const manifest = require(
+      isAbsolute(request) ? join(request, 'package.json') : `${request}/package.json`,
+    ) as {
       name?: unknown
       version?: unknown
     }
-    return manifest.name === 'typescript' && typeof manifest.version === 'string' ? manifest.version : undefined
+    return manifest.name === 'typescript' && typeof manifest.version === 'string'
+      ? manifest.version
+      : undefined
   } catch {
     return undefined
   }
@@ -99,11 +118,12 @@ export function loadTypeScript(target: string, explicit: string | undefined, cwd
     }
   }
 
-  throw new Error(
-    explicit !== undefined
-      ? `cannot load TypeScript from ${explicit}: ${lastError}`
-      : 'the "typescript" package is needed to parse the project (JavaScript included) and was not found.\n' +
-          '  Install it in the project:   npm install --save-dev typescript@5   (5 or 6; TypeScript 7 has no parser API)\n' +
-          '  or point at an existing one: ingenium migrate --typescript=/path/to/node_modules/typescript',
+  if (explicit !== undefined) throw new Error(`cannot load TypeScript from ${explicit}: ${lastError}`)
+  throw new AdvisedError(
+    'the "typescript" package is needed to parse the project (JavaScript included) and was not found.',
+    [
+      'Install it in the project:   npm install --save-dev typescript@5   (5 or 6; TypeScript 7 has no parser API)',
+      'or point at an existing one: ingenium migrate --typescript=/path/to/node_modules/typescript',
+    ],
   )
 }
