@@ -1,6 +1,6 @@
 {
   "name": "ingenium-cli",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Project scaffolder and Express migration CLI for Ingenium.",
   "type": "module",
   "bin": {

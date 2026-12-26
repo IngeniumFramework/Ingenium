@@ -23,7 +23,7 @@ If something in these pages disagrees with the actual source, the source wins â€
 | [client.md](./client.md) | `defineRoute`, `app.implement`, `createClient` from `ingenium/client` |
 | [observability.md](./observability.md) | `requestId`, `accessLog`, `observeRequests` |
 
-Coming from an earlier version? See [Upgrading to 0.0.7](../upgrading-to-0.0.7.md), and [Upgrading to 0.0.6](../upgrading-to-0.0.6.md) if you come from 0.0.5 or earlier.
+Coming from an earlier version? See [Upgrading to 0.0.8](../upgrading-to-0.0.8.md), [Upgrading to 0.0.7](../upgrading-to-0.0.7.md), and [Upgrading to 0.0.6](../upgrading-to-0.0.6.md) if you come from 0.0.5 or earlier.
 
 ## Conventions
 

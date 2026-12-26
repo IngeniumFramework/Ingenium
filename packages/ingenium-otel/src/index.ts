@@ -31,7 +31,7 @@ import {
 import { observeRequests, type IngeniumContext, type IngeniumPlugin, type RequestSummary } from 'ingenium'
 
 /** Reported as the instrumentation scope of every span. Kept equal to package.json by a test. */
-export const VERSION = '0.0.7'
+export const VERSION = '0.0.8'
 
 /** Options for {@link tracing}. */
 export interface TracingOptions {

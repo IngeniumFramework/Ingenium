@@ -1,4 +1,4 @@
-# Ingenium Public API Contract (v0.0.7)
+# Ingenium Public API Contract (v0.0.8)
 
 This is the locked public API for downstream code (tests, compat shim, examples, benchmarks, docs). If you find a gap in this spec while implementing, **stop and ask**, do not invent an API.
 

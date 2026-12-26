@@ -469,11 +469,13 @@ app.use(expressCompat(cors({ origin: 'https://example.com' })))
 app.use(expressCompat(helmet()))
 ```
 
-Tested: `cors`, `helmet`, `cookie-parser`, `morgan`, `express-rate-limit`,
-`compression`, `body-parser`, `express-session`, `multer`, `serve-static` and
-`passport.initialize`. `passport.authenticate` works for the common cases. What a
-middleware puts on `req`, such as `req.user`, ends up in `ctx.state`. See the
-[matrix](../packages/ingenium-compat/COMPATIBILITY.md) for details.
+The [support table](./express-middleware-support.md) lists 26 packages, each
+compared with real Express by a test: 16 work (among them `cors`, `helmet`,
+`body-parser`, `cookie-parser`, `multer`, `express-rate-limit` and `passport` with
+`passport-local` and `passport-jwt`), 9 work with a stated caveat (among them
+`express-session`, `compression`, `morgan` and `serve-static`). What a middleware
+puts on `req`, such as `req.user`, is on `ctx.state` as well. How the shim works is
+in [COMPATIBILITY.md](../packages/ingenium-compat/COMPATIBILITY.md).
 
 Middleware that depends on Express itself (`req.app`, `res.render`, `next('route')`)
 does not work.

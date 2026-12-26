@@ -1296,20 +1296,19 @@ app.use(expressCompat(helmet()))
 app.get('/', () => 'hello')
 ```
 
-`expressCompat` gives `(req, res, next)` middleware a real `Readable` and `Writable` backed by the Ingenium context. These are covered by the package's tests:
+`expressCompat` gives `(req, res, next)` middleware a real `Readable` and `Writable` backed by the Ingenium context. What a middleware puts on `req` (`req.user`, `req.body`, `req.session`) is on `ctx.state` as well.
 
-| Middleware | Status | Notes |
-|---|---|---|
-| `cors`, `helmet`, `morgan`, `serve-static` | supported | |
-| `compression` | supported | compresses the response of your Ingenium handler |
-| `cookie-parser` | supported | result also on `ctx.state.cookies` |
-| `body-parser` | supported | result also on `ctx.state.body` |
-| `multer` | supported | files also on `ctx.state` |
-| `express-rate-limit`, `express-session` | supported | |
-| `passport.initialize` | supported | |
-| `passport.authenticate` | partial | strategies that need a login session need a session store; test yours |
+The [support table](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) lists 26 packages. Each row is backed by a test that runs the same middleware on real Express 4 and on Ingenium through the shim and compares the responses.
 
-Details are in [COMPATIBILITY.md](https://github.com/IngeniumFramework/Ingenium/blob/main/packages/ingenium-compat/COMPATIBILITY.md). For new code the built-in equivalents avoid the extra layer.
+| Status | Packages |
+|---|---|
+| Works (16) | `cors`, `helmet`, `body-parser` and the `express.json()` family, `cookie-parser`, `multer`, `express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`, `response-time`, `connect-timeout`, `vhost`, `passport`, `passport-local`, `passport-jwt` |
+| Works, with a stated caveat (9) | `express.static`, `serve-static`, `express-session`, `cookie-session`, `compression`, `morgan`, `pino-http`, `express-validator`, `http-proxy-middleware` |
+| Not supported (2) | `method-override` (its rewrite of the method does not reach the router), error-handling middleware such as `errorhandler` (use `app.onError`) |
+
+The main limits: a middleware cannot rewrite the request for the router (`req.url`, `req.method`), a mount path is not stripped from `req.url`, and error and 404 replies are written after the wrapped chain returns, so they are not compressed or logged with a status. How the shim works is in [COMPATIBILITY.md](https://github.com/IngeniumFramework/Ingenium/blob/main/packages/ingenium-compat/COMPATIBILITY.md). For new code the built-in equivalents avoid the extra layer.
+
+To move a whole Express app, `npx ingenium-cli migrate` rewrites it to run on Ingenium with your handlers unchanged behind the shim, and prints what is left to port and what answers differently. Nothing is written without `--write`. See the [migration guide](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/migration-guide.md#automated-migration-ingenium-migrate).
 
 ---
 

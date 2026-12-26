@@ -1,6 +1,6 @@
 {
   "name": "ingenium-bun",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Bun.serve transport adapter for Ingenium.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -46,7 +46,7 @@
     "directory": "packages/ingenium-bun"
   },
   "peerDependencies": {
-    "ingenium": ">=0.0.7 <0.1.0"
+    "ingenium": ">=0.0.8 <0.1.0"
   },
   "devDependencies": {
     "@types/bun": "^1.1.0",

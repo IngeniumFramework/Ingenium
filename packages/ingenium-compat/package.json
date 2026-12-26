@@ -1,6 +1,6 @@
 {
   "name": "ingenium-compat",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Express middleware compatibility shim for Ingenium.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -44,7 +44,7 @@
     "directory": "packages/ingenium-compat"
   },
   "peerDependencies": {
-    "ingenium": ">=0.0.7 <0.1.0"
+    "ingenium": ">=0.0.8 <0.1.0"
   },
   "devDependencies": {
     "@types/compression": "^1.8.1",

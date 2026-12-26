@@ -1,6 +1,6 @@
 {
   "name": "ingenium-otel",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "OpenTelemetry tracing for Ingenium. One SERVER span per request with the HTTP semantic conventions, context propagation, and a span that ends when the request really does: after errors, timeouts, client disconnects and streamed responses. Experimental.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -47,7 +47,7 @@
   },
   "peerDependencies": {
     "@opentelemetry/api": "^1.9.0",
-    "ingenium": ">=0.0.7 <0.1.0"
+    "ingenium": ">=0.0.8 <0.1.0"
   },
   "peerDependenciesMeta": {
     "@opentelemetry/api": {
