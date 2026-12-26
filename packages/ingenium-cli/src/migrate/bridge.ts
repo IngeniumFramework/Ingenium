@@ -290,12 +290,12 @@ async function runErrorHandlers(list /*: ExpressFunction[] */, index /*: number 
   }
 }
 
-// Whether a response has been written is not part of Ingenium's public API yet.
+// ctx.written is public from ingenium 0.0.8, the version this file is generated for.
 function answered(ctx /*: any */) /*: boolean */ {
-  if (typeof ctx._written !== 'boolean') {
-    throw new Error('express-bridge: this version of ingenium has no ctx._written; run "ingenium migrate" from the matching ingenium-cli to refresh this file')
+  if (typeof ctx.written !== 'boolean') {
+    throw new Error('express-bridge: this version of ingenium has no ctx.written; upgrade ingenium to 0.0.8 or later')
   }
-  return ctx._written
+  return ctx.written
 }
 
 async function settle(boundary /*: Boundary */, ctx /*: IngeniumContext<any> */, next /*: Next */) /*: Promise<void> */ {

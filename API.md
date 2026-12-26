@@ -245,6 +245,7 @@ class IngeniumContext<Params = Record<string, string>> {
   set(name: string, value: string | string[]): this
   setHeader(name: string, value: string | string[]): this
   getHeader(name: string): string | string[] | undefined
+  written: boolean            // getter: a response writer has been called
 
   // Response writers (terminal)
   json(body: unknown, status?: number): void

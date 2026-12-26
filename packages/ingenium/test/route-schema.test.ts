@@ -84,6 +84,20 @@ describe('input validation', () => {
     }
   })
 
+  it('ctx.written tells middleware whether something answered', async () => {
+    const seen: boolean[] = []
+    const app = ingenium()
+    app.use(async (ctx, next) => {
+      seen.push(ctx.written)
+      await next()
+      seen.push(ctx.written)
+    })
+    app.get('/x', (ctx) => ctx.json({}))
+    await app.inject({ url: '/x' })
+    await app.inject({ url: '/x' })
+    expect(seen).toEqual([false, true, false, true])
+  })
+
   it('leaves ctx.valid empty and frozen on routes without schemas', async () => {
     const app = ingenium()
     app.get('/plain', (ctx) => {

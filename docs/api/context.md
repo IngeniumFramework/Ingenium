@@ -156,6 +156,10 @@ Read back a previously-set response header. Lookup is case-insensitive.
 
 ---
 
+### `written: boolean` (getter)
+
+`true` once a response writer (`json`, `text`, `html`, `send`, `redirect`, `stream`) has been called for this request. Use it in middleware that should act only if nothing has answered yet.
+
 ## Response writers
 
 Calling any writer marks the context as written (`_written = true`); subsequent return values from the handler are ignored. A second writer call replaces the first response and warns in development. Errors in a stream surface while the adapter sends it.

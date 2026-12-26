@@ -574,6 +574,16 @@ export class IngeniumContext<Params = Record<string, string>> {
     }
   }
 
+  /**
+   * Whether a response writer has been called for this request. For
+   * middleware that must act only if nothing has answered yet, such as a
+   * "not found" page mounted after the routes. A getter on the prototype, so
+   * it adds no field to the pooled instance.
+   */
+  get written(): boolean {
+    return this._written
+  }
+
   /** Set the HTTP status code. Returns `this` for chaining. */
   status(code: number): this {
     this._statusCode = code
