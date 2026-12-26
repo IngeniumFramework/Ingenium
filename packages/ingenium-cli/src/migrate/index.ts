@@ -571,36 +571,44 @@ function appWideDifferences(plans: readonly ModulePlan[], expressMajor: number |
     DOCS.body,
   )
   add(
-    'EMPTY_RESPONSE_HEADERS',
-    'A 204 response is sent without Content-Length, as the HTTP specification asks. Express passes on a "Content-Length: 0" when code sets one (cors does, on preflight answers).',
+    'ERROR_HEADERS',
+    "Before Ingenium's error boundary answers (its own 404, 405 and 500, and the error middleware for an error raised inside app.use() middleware), it drops what the failed code had set for its own response: the status, Content-Type and the other Content-* headers, ETag, Last-Modified, Cache-Control, Accept-Ranges and Location. Express leaves them in place. An error raised by a route and answered by the error middleware is not affected.",
+    DOCS.errorReplies,
   )
-  if (any((plan) => plan.facts.transformsResponse)) {
+  if (any((plan) => plan.packages.has('cors') || plan.facts.setsContentLength)) {
     add(
-      'RESPONSE_FRAMING',
-      'A response that compression (or other middleware that patches res.write) rewrites is collected and sent with Content-Length. Express sends it chunked, as it is produced. The bytes are the same.',
-      DOCS.limits,
+      'EMPTY_RESPONSE_HEADERS',
+      'A 204 response is sent without Content-Length, as the HTTP specification asks. Express passes on a "Content-Length: 0" that code sets by hand (cors does, on preflight answers).',
     )
+  }
+  if (expressMajor !== 4 && any((plan) => plan.facts.redirects)) {
     add(
-      'RESPONSE_TRANSFORMERS',
-      'What Ingenium\'s own error boundary writes does not pass through compression or express-session: its 404, 405 and 500, and what the error middleware writes for an error raised by app.use() middleware (a 400 from express.json(), say). Those answers are not compressed, carry no "Vary: Accept-Encoding", and do not save the session. Answers from routes, from handlers registered after the routes and from the error middleware for a route\'s error do.',
-      DOCS.limits,
+      'REDIRECT_BODY',
+      'res.redirect(): to a client that accepts HTML, Express 5 sends a whole page (<!DOCTYPE html>, a title, a body). The shim sends the one paragraph that Express 4 sends. Status, Location and the plain-text answer are the same.',
+    )
+  }
+  if (any((plan) => plan.facts.redirects)) {
+    add(
+      'REDIRECT_HEAD',
+      'A HEAD request to a route that calls res.redirect() gets no Content-Length. Express sends the length of the page a GET would get. Status and Location are the same.',
     )
   }
   if (any((plan) => plan.packages.has('compression'))) {
     add(
-      'COMPRESSION_THRESHOLD',
-      'compression: behind the shim the "threshold" option (1 kB by default) is not applied, so small responses are compressed too when the client accepts it. Express sends them as they are.',
+      'RESPONSE_FRAMING',
+      'A response that compression rewrites is collected and sent with Content-Length. Express sends it chunked, as it is produced. The bytes are the same.',
       DOCS.limits,
+    )
+    add(
+      'ERROR_BOUNDARY_REPLIES',
+      'compression does not see what Ingenium\'s error boundary writes: its own 404, 405 and 500, and what the error middleware writes for an error raised inside app.use() middleware (a 400 from express.json(), say). Those answers are not compressed and carry no "Vary: Accept-Encoding". Answers from routes, from handlers registered after the routes and from the error middleware for a route\'s error are compressed as before.',
+      DOCS.errorReplies,
     )
   }
   add(
     'PARAM_DECODE',
     'A path param with a malformed percent escape (/users/%zz) reaches the handler undecoded. Express answers 400.',
     DOCS.params,
-  )
-  add(
-    'SEND_BUFFER',
-    'res.send(buffer) without a Content-Type is sent without one. Express sets application/octet-stream.',
   )
   if (expressMajor !== 5 && any((plan) => plan.facts.readsQuery)) {
     add(

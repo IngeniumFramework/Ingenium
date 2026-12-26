@@ -12,8 +12,8 @@ import {
   DOCS,
   NAMES,
   NATIVE_EQUIVALENT,
-  RESPONSE_TRANSFORMERS,
-  REWRITING_MIDDLEWARE,
+  MIDDLEWARE_CAVEATS,
+  UNSUPPORTED_MIDDLEWARE,
   VERIFIED_MIDDLEWARE,
   type Finding,
   type Severity,
@@ -73,8 +73,10 @@ export interface ModulePlan {
     asyncHandler: boolean
     readsQuery: boolean
     convertedApp: boolean
-    /** Middleware that rewrites the response on its way out (compression, express-session). */
-    transformsResponse: boolean
+    /** A handler calls `res.redirect()`. */
+    redirects: boolean
+    /** A handler sets `Content-Length` itself, which matters on a 204. */
+    setsContentLength: boolean
   }
 }
 
@@ -204,7 +206,8 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
       asyncHandler: false,
       readsQuery: false,
       convertedApp: false,
-      transformsResponse: false,
+      redirects: false,
+      setsContentLength: false,
     },
   }
   if (module.syntaxErrors.length > 0) return plan
@@ -520,30 +523,31 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
   const readsRequestPath = (c: Classified): boolean =>
     (c.kind === 'builtin' && c.name === 'static') || (c.kind === 'package' && c.name === 'serve-static')
 
-  /**
-   * Body parsers of Express 5 read nothing through a bare `expressCompat()`
-   * (see `augment` in the bridge), so they go through the bridge, which fills
-   * in what they look for. Express 4 keeps the form the compat docs show.
-   */
-  const needsBridge = (c: Classified): boolean =>
-    project.expressMajor !== 4 &&
-    ((c.kind === 'builtin' && BODY_PARSERS.has(c.name)) || (c.kind === 'package' && c.name === 'body-parser'))
-
   const isErrorItem = (item: Item): boolean =>
     item.classified.kind === 'function' && item.classified.fn.parameters.length === 4
   const isRouterItem = (item: Item): boolean => item.classified.kind === 'router'
 
   // ───── Judging functions ─────────────────────────────────────────────────
 
+  /**
+   * Reads a function the tool can see. Returns whether it has to go through
+   * the bridge. Middleware that only uses what `expressCompat()` provides is
+   * wrapped with that alone, as the compat docs show. The last function of a
+   * route always goes through the bridge: `expressCompat()` returns a
+   * middleware, which Ingenium's types do not accept in that position, and it
+   * calls a `next` that a route handler is not given. The bridge's wrapper is
+   * typed as a handler and ends a `next()` the way Express does, at the 404.
+   */
   const judge = (
     item: Item,
     role: HandlerRole,
     onRouter: boolean,
     problems: Finding[],
     notes: Finding[],
-  ): void => {
+  ): boolean => {
     const classified = item.classified
-    if (classified.kind !== 'function') return
+    // Unread code may use anything; a package's own middleware uses none of the bridge.
+    if (classified.kind !== 'function') return classified.kind === 'opaque' || role === 'terminal'
     const verdict = analyzeHandler(ts, classified.module, classified.fn, {
       role,
       onRouter,
@@ -552,9 +556,11 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     plan.judged.add(classified.fn)
     if (verdict.isAsync) plan.facts.asyncHandler = true
     if (verdict.readsQuery) plan.facts.readsQuery = true
+    if (verdict.redirects) plan.facts.redirects = true
+    if (verdict.setsContentLength) plan.facts.setsContentLength = true
     for (const issue of verdict.issues) (issue.severity === 'blocker' ? problems : notes).push(issue)
+    return verdict.needsBridge || role === 'terminal'
   }
-
   const describeItem = (item: Item): string => {
     const c = item.classified
     if (c.kind === 'builtin') return `express.${c.name}()`
@@ -567,16 +573,15 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     const c = item.classified
     if (c.kind === 'package') {
       plan.packages.add(c.name)
-      if (RESPONSE_TRANSFORMERS.has(c.name)) plan.facts.transformsResponse = true
-      if (REWRITING_MIDDLEWARE.has(c.name)) {
+      const unsupported = UNSUPPORTED_MIDDLEWARE[c.name]
+      const caveat = MIDDLEWARE_CAVEATS[c.name]
+      if (unsupported !== undefined) {
         problems.push(
-          find(
-            'blocker',
-            'REQUEST_REWRITE_MIDDLEWARE',
-            item.node,
-            `${c.name} works by rewriting the request. Behind the shim it runs without an error and changes nothing. Do the same check in an Ingenium middleware.`,
-            DOCS.limits,
-          ),
+          find('blocker', 'UNSUPPORTED_MIDDLEWARE', item.node, `${c.name} ${unsupported}`, DOCS.supportTable),
+        )
+      } else if (caveat !== undefined) {
+        notes.push(
+          find('difference', 'MIDDLEWARE_CAVEAT', item.node, `${c.name}: ${caveat}`, DOCS.supportTable),
         )
       } else if (!VERIFIED_MIDDLEWARE.has(c.name)) {
         notes.push(
@@ -584,18 +589,8 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
             'review',
             'UNVERIFIED_MIDDLEWARE',
             item.node,
-            `${c.name} is not in the compat matrix. It is wrapped; test it before you rely on it.`,
-            DOCS.matrix,
-          ),
-        )
-      } else if (c.name === 'passport') {
-        notes.push(
-          find(
-            'review',
-            'PASSPORT_PARTIAL',
-            item.node,
-            'passport is supported in part: test your strategy.',
-            DOCS.matrix,
+            `${c.name} is not in the support table of Express middleware. It is wrapped; test it before you rely on it.`,
+            DOCS.supportTable,
           ),
         )
       } else if (c.name === 'multer') {
@@ -802,7 +797,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
             item.classified.kind === 'builtin' ||
             (item.classified.kind === 'package' &&
               (VERIFIED_MIDDLEWARE.has(item.classified.name) ||
-                REWRITING_MIDDLEWARE.has(item.classified.name))),
+                item.classified.name in UNSUPPORTED_MIDDLEWARE)),
         )
         const expressOnly = [
           'set',
@@ -1012,7 +1007,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
             `${describeItem(item)} is registered after the routes of a router. On Ingenium it would run before them. Only the app can have "no route answered" handlers.`,
           )
         }
-        judge(item, 'middleware', onRouter, problems, notes)
+        const bridged = judge(item, 'middleware', onRouter, problems, notes)
         noteThirdParty(item, problems, notes)
         if (onRouter && c.kind !== 'function' && readsRequestPath(c)) {
           block(
@@ -1024,12 +1019,10 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         }
 
         if (phase === 'after') decisions.push('fallback')
-        else if (!hasPath)
-          decisions.push(
-            c.kind === 'function' || needsBridge(c) ? 'handler' : c.kind === 'opaque' ? 'mount' : 'compat',
-          )
+        // Without a path, something the tool could not read may be a router: mount() tells at startup.
+        else if (!hasPath) decisions.push(c.kind === 'opaque' ? 'mount' : bridged ? 'handler' : 'compat')
         else if (!onRouter) decisions.push('mount')
-        else if (c.kind === 'function') decisions.push('handler')
+        else if (c.kind === 'function') decisions.push(bridged ? 'handler' : 'compat')
         else {
           block(
             'ROUTER_MOUNTED_MIDDLEWARE',
@@ -1078,7 +1071,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
           case 'mountRoot':
             return `${receiver}.use(${q('/')}, ${inner})`
           case 'compat':
-            return `${receiver}.use(${NAMES.compat}(${inner}))`
+            return `${receiver}.use(${hasPath ? `${pathText}, ` : ''}${NAMES.compat}(${inner}))`
           case 'handler':
             return `${receiver}.use(${hasPath ? `${pathText}, ` : ''}${NAMES.bridge}.handler(${inner}))`
           case 'mount':
@@ -1209,6 +1202,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
       }
       if (items.length === 0) block('ROUTE_SHAPE', call, 'The route has no handler the tool can read.')
 
+      const bridgedItems = new Map<Item, boolean>()
       items.forEach((item, i) => {
         const c = item.classified
         const last = i === items.length - 1
@@ -1222,10 +1216,9 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
             'Error middleware inside a route has no Ingenium counterpart. Catch the error in the handler, or use app.onError.',
             DOCS.errors,
           )
-        } else if (c.kind === 'function') {
-          judge(item, last ? 'terminal' : 'inline', onRouter, problems, notes)
         } else {
-          noteThirdParty(item, problems, notes)
+          bridgedItems.set(item, judge(item, last ? 'terminal' : 'inline', onRouter, problems, notes))
+          if (c.kind !== 'function') noteThirdParty(item, problems, notes)
         }
       })
 
@@ -1277,12 +1270,14 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
       let wrappedAny = false
       for (const item of items) {
         if (item.classified.kind === 'wrapped') continue
-        insert(item.node.getStart(module.sf), `${NAMES.bridge}.handler(`)
+        const bridged = bridgedItems.get(item) === true
+        insert(item.node.getStart(module.sf), bridged ? `${NAMES.bridge}.handler(` : `${NAMES.compat}(`)
         insert(item.node.end, ')')
+        if (bridged) plan.needs.bridge = true
+        else plan.needs.compat = true
         wrappedAny = true
       }
       if (wrappedAny) {
-        plan.needs.bridge = true
         plan.counts.routes++
         todo(items[items.length - 1]!, 'route', label)
       }
