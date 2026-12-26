@@ -339,6 +339,16 @@ export class IngeniumApp implements PluginTarget {
   private readonly _hasTimeout: boolean
   private readonly _hasTrustProxy: boolean
   private _useFastPath = false
+  /**
+   * @internal Request observers (access log, tracing), composed into one chain
+   * that ends in `handle()` itself. `null` for an app without any, which is
+   * what keeps such an app on the fast path. See `_wrapDispatch`.
+   */
+  private _wrapped: ComposedHandler | null = null
+  private readonly _wrappers: IngeniumMiddleware[] = []
+  /** @internal Contexts that are past the wrappers and inside `handle()` again. */
+  private readonly _unwrapped: WeakSet<IngeniumContext> = new WeakSet()
+  private _hasWrappers = false
 
   /**
    * @internal Whether `listen()` has bound a server that hasn't been closed
@@ -416,11 +426,13 @@ export class IngeniumApp implements PluginTarget {
     this._hasOnResponse = this._hasHooks && this._hooks.hasOnResponse()
     this._hasOnError = this._hasHooks && this._hooks.hasOnError()
     this._hasDecorators = this._decorators.hasAny()
+    this._hasWrappers = this._wrapped !== null
     this._useFastPath =
       !this._hasHooks &&
       !this._hasDecorators &&
       !this._hasTimeout &&
-      !this._hasTrustProxy
+      !this._hasTrustProxy &&
+      !this._hasWrappers
   }
 
   // ───── Plugin system ────────────────────────────────────────────────────
@@ -517,6 +529,35 @@ export class IngeniumApp implements PluginTarget {
    * scope facade.
    */
   _markDirty(): void {
+    this.dirty = true
+  }
+
+  /**
+   * @internal Run `wrapper` around each request as a whole: hooks, routing,
+   * middleware, the timeout and the error boundary. Used by `observeRequests`.
+   *
+   * Middleware cannot do this job. It runs inside the boundary, so it never
+   * sees the status of an error response, and inside the timeout, so for a
+   * request that timed out its `await next()` returns late or never.
+   *
+   * When `next()` resolves the response on `ctx` is final. A wrapper is not
+   * covered by `requestTimeoutMs` and must not write the response.
+   */
+  _wrapDispatch(wrapper: IngeniumMiddleware): void {
+    this._wrappers.push(wrapper)
+    this._wrapped = compose([
+      ...this._wrappers,
+      async (ctx) => {
+        this._unwrapped.add(ctx)
+        try {
+          await this.handle(ctx)
+        } finally {
+          // `handle()` may have returned before it took the mark (composition
+          // failed), and a pooled context must not carry it to its next request.
+          this._unwrapped.delete(ctx)
+        }
+      },
+    ])
     this.dirty = true
   }
 
@@ -1100,6 +1141,8 @@ export class IngeniumApp implements PluginTarget {
     }))
     const getLeaves: TrieNode[] = []
     const leaves = new Map<TrieNode, Map<HttpMethod, readonly string[]>>()
+    // Only request observers read `ctx._route`, so only their apps pay for it.
+    const stampRoute = this._wrapped !== null
 
     const attach = (
       route: (typeof flat.routes)[number],
@@ -1117,9 +1160,10 @@ export class IngeniumApp implements PluginTarget {
       // matches Express's positional-mw semantics and is the foundation
       // `app.declare()` builds on.
       const inline = route.inlineMiddleware ?? []
-      node.handlers[route.method] = composeScoped(scopes, path, (applicable) =>
+      const composed = composeScoped(scopes, path, (applicable) =>
         composeWithHandler(applicable.concat(inline), route.handler),
       )
+      node.handlers[route.method] = stampRoute ? withRoute(route.path, composed) : composed
       if (route.method === 'GET') getLeaves.push(node)
     }
 
@@ -1256,6 +1300,16 @@ export class IngeniumApp implements PluginTarget {
     // ───── Full path (plugins / decorators / timeout / trust-proxy on) ──
     // Stamp trust-proxy config so ctx.ip/protocol/hostname resolve correctly.
     if (this._hasTrustProxy) ctx._trustProxy = this._trustProxy
+
+    // Request observers run around everything below, so that they see what the
+    // timeout and the error boundary answered. The last wrapper calls
+    // `handle()` again, and that second pass is the one that carries on. Placed
+    // after the trust-proxy stamp: a wrapper that reads `ctx.ip` earlier would
+    // cache the untrusted answer for the whole request.
+    if (this._hasWrappers && !this._unwrapped.has(ctx)) {
+      await (this._wrapped as ComposedHandler)(ctx)
+      return
+    }
 
     // All booleans below are pre-computed at compose() time — no per-request
     // `.hasAny()` array scans. See `_recomputeDispatchFlags`.
@@ -1659,6 +1713,14 @@ function composeScoped(
       if (hit) hits += i + ','
     }
     return hits === '' ? plain(ctx) : chainFor(hits, inScope)(ctx)
+  }
+}
+
+/** Record which route matched, as registered (`/users/:id?`), before its chain runs. */
+function withRoute(pattern: string, handler: ComposedHandler): ComposedHandler {
+  return (ctx) => {
+    ctx._route = pattern
+    return handler(ctx)
   }
 }
 
