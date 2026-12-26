@@ -111,6 +111,7 @@ Thrown for malformed input — invalid JSON, body already consumed, missing body
 | `IngeniumHaltError` | any `HALT` | `ctx.halt(status, body?)`. The boundary sends `body` as it is. |
 | `IngeniumHeaderInjectionError` | 500 `HEADER_INJECTION` | A response header contains a line break. |
 | `IngeniumUnserializableError` | 500 `UNSERIALIZABLE_RESPONSE` | A JSON body cannot be serialized. The message is fixed; the reason is in `cause`. |
+| `IngeniumResponseValidationError` | 500 `RESPONSE_VALIDATION_FAILED` | A handler's JSON did not match the route's [response schema](./route-schemas.md), or used a 2xx status the schema map does not list. The message is fixed; the details are on `issues` and are not sent to the client. |
 
 Some errors are plain `IngeniumError`s that you can tell apart by `code`:
 

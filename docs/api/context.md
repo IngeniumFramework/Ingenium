@@ -50,6 +50,10 @@ app.get('/users', (ctx) => {
 
 Route params written at trie-match time. Values are URL-decoded, so an unconstrained param may contain `/`, `..` or any other character. Check it before you use it in a file path. Defaults to a frozen sentinel `EMPTY_PARAMS` so `ctx.params.foo` is safe even on routes with no params. When `Params` is supplied (via `IngeniumHandler<P>` or by typing the handler signature), TypeScript narrows it.
 
+### `valid: ValidatedInput`
+
+What the route's `params`, `query` and `body` schemas produced: `ctx.valid.params`, `ctx.valid.query`, `ctx.valid.body`. Typed from the schemas in handlers registered with them. An empty frozen object on routes without schemas. See [route-schemas.md](./route-schemas.md).
+
 ### `headers: IncomingHttpHeaders`
 
 Lowercased request headers, per Node's `node:http` convention. Values are `string | string[] | undefined`. Defaults to `{}`.

@@ -362,6 +362,18 @@ app.before('/admin', (ctx) => {
 app.after((ctx) => ctx.set('x-powered-by', 'ingenium'))
 ```
 
+### Route schemas and contracts
+
+```ts
+app.get(path, { params?, query?, body?, response?, filterResponse? }, ...middleware, handler): this
+app.implement(contract, ...middleware, handler): this
+app.implement(contract, options, ...middleware, handler): this
+```
+
+Validators in a route's options are run before the handler (`params`, `query`, `body`, results on `ctx.valid`) and on the JSON it sends (`response`). The same values document the route. See [route-schemas.md](./route-schemas.md).
+
+`app.implement()` registers the handler for a contract made with `defineRoute()`, so that a client can share its types. See [client.md](./client.md).
+
 ### OpenAPI
 
 ```ts
@@ -380,7 +392,7 @@ app.describe('GET', '/users/:id', {
 app.get('/openapi.json', ingenium.openapiHandler({ info: { title: 'Users', version: '1.0.0' } }))
 ```
 
-A `schema` is a JSON Schema object. A validator also works if it can convert itself: Zod 4.2 and later, or ArkType. The types do not know this, so you need a cast. For other validators pass a converter, for example for Zod 4.0 and 4.1 and for `zod/v4` in Zod 3.25:
+A `schema` is a JSON Schema object. A validator also works if it can convert itself: Zod 4.2 and later, or ArkType. In `describe()` the types do not know this, so you need a cast; in the route options (`body`, `query`, `params`, `response`) a validator is accepted as it is. For other validators pass a converter, for example for Zod 4.0 and 4.1 and for `zod/v4` in Zod 3.25:
 
 ```ts
 import { z } from 'zod/v4'

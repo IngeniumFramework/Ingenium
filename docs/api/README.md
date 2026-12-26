@@ -19,6 +19,8 @@ If something in these pages disagrees with the actual source, the source wins â€
 | [cli.md](./cli.md) | `ingenium-cli` â€” `ingenium new`, flags, templates |
 | [compat.md](./compat.md) | `expressCompat()` shim, status matrix pointer |
 | [schema.md](./schema.md) | Standard Schema v1 integration, `isStandardSchema`, detection order |
+| [route-schemas.md](./route-schemas.md) | `params`, `query`, `body` and `response` route options, `ctx.valid`, response filtering |
+| [client.md](./client.md) | `defineRoute`, `app.implement`, `createClient` from `ingenium/client` |
 
 Coming from an earlier version? See [Upgrading to 0.0.7](../upgrading-to-0.0.7.md), and [Upgrading to 0.0.6](../upgrading-to-0.0.6.md) if you come from 0.0.5 or earlier.
 
