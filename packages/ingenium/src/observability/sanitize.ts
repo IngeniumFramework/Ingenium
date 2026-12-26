@@ -11,7 +11,7 @@
 export const REDACTED = '[REDACTED]'
 
 /** Appended to a value that was cut. ASCII, so it survives any log pipeline. */
-const TRUNCATED = '...[truncated]'
+export const TRUNCATED = '...[truncated]'
 
 /**
  * Characters a logged value must not contain verbatim:

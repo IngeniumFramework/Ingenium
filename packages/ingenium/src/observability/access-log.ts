@@ -1,7 +1,7 @@
 import type { IngeniumContext } from '../context/context.ts'
 import type { IngeniumPlugin } from '../plugin/types.ts'
 import { observeRequests, type RequestOutcome, type RequestSummary } from './observe.ts'
-import { REDACTED, redactQuery, sanitizeLogValue, secretNameMatcher } from './sanitize.ts'
+import { REDACTED, redactQuery, sanitizeLogValue, secretNameMatcher, TRUNCATED } from './sanitize.ts'
 
 /**
  * One request, as it is handed to the logger. Every string in it that came
@@ -48,8 +48,8 @@ export interface AccessLogRecord {
  * Where records go. `pino()`, `console` and a three-line test double all fit:
  * the record first, a fixed message second.
  *
- * `warn` and `error` are used for records of that severity when present,
- * `info` for everything otherwise.
+ * A 5xx, a failed stream and a timeout go to `error`, a 4xx to `warn`, the rest
+ * to `info`. A logger without `warn` or `error` gets those on `info` as well.
  */
 export interface AccessLogger {
   info(record: AccessLogRecord, message: string): void
@@ -141,9 +141,14 @@ function errorLabel(error: unknown): string {
   return 'non-error'
 }
 
+/**
+ * `error` for what the server got wrong, `warn` for what the client got wrong.
+ * A client that hung up is neither: for an event stream it is the normal way to
+ * end, and `outcome` is there for whoever wants to count the others.
+ */
 function levelOf(summary: RequestSummary): Level {
   if (summary.outcome === 'error' || summary.outcome === 'timeout') return 'error'
-  if (summary.outcome === 'aborted' || summary.status >= 400) return 'warn'
+  if (summary.outcome === 'ok' && summary.status >= 400) return 'warn'
   return 'info'
 }
 
@@ -223,8 +228,12 @@ export function accessLog(options: AccessLogOptions = {}): IngeniumPlugin {
           // Cut before redacting, so that the cap also bounds that work. A
           // secret that straddles the cut is redacted by its name, which
           // comes first.
-          const raw = ctx.rawQuery.length > MAX_QUERY ? ctx.rawQuery.slice(0, MAX_QUERY + 1) : ctx.rawQuery
-          captured.query = sanitizeLogValue(redactQuery(raw, isSecret), MAX_QUERY)
+          const cut = ctx.rawQuery.length > MAX_QUERY
+          const raw = cut ? ctx.rawQuery.slice(0, MAX_QUERY) : ctx.rawQuery
+          const query = sanitizeLogValue(redactQuery(raw, isSecret), MAX_QUERY)
+          // Redaction can shorten the text below the cap; the mark still has
+          // to say that parameters are missing.
+          captured.query = cut && !query.endsWith(TRUNCATED) ? query + TRUNCATED : query
         }
         if (withIp) captured.ip = sanitizeLogValue(ctx.ip, MAX_SHORT)
         const fromRequest = pick(requestHeaders, ctx.headers)

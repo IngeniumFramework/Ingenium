@@ -248,7 +248,7 @@ describe('accessLog: one record per request, in every ending', () => {
     await until(() => records.length > 0)
     await delay(SETTLE_MS)
     expect(records).toHaveLength(1)
-    expect(records[0]).toMatchObject({ level: 'warn', route: '/slow', status: 200, outcome: 'aborted' })
+    expect(records[0]).toMatchObject({ level: 'info', route: '/slow', status: 200, outcome: 'aborted' })
   })
 
   it('client abort over HTTP/1 after the body was read in full', async () => {
@@ -365,7 +365,7 @@ describe('accessLog: one record per request, in every ending', () => {
     await until(() => records.length > 0)
     await delay(SETTLE_MS)
     expect(records).toHaveLength(1)
-    expect(records[0]).toMatchObject({ level: 'warn', status: 200, outcome: 'aborted', bytes: null })
+    expect(records[0]).toMatchObject({ level: 'info', status: 200, outcome: 'aborted', bytes: null })
     expect(body.destroyed).toBe(true)
   })
 
@@ -426,7 +426,7 @@ describe('accessLog: one record per request, in every ending', () => {
     await until(() => records.length > 0)
     await delay(SETTLE_MS)
     expect(records).toHaveLength(1)
-    expect(records[0]).toMatchObject({ route: '/events', outcome: 'aborted' })
+    expect(records[0]).toMatchObject({ level: 'info', route: '/events', outcome: 'aborted' })
     expect(events!.closed).toBe(true)
   })
 
@@ -718,7 +718,7 @@ describe('accessLog: client text cannot forge a log line', () => {
     const record = records[0]!
     expect(record.path!.length).toBeLessThan(2100)
     expect(record.path!.endsWith('...[truncated]')).toBe(true)
-    expect(record.query).toBe('token=[REDACTED]')
+    expect(record.query).toBe('token=[REDACTED]...[truncated]')
     expect(record.requestHeaders!['user-agent']!.length).toBeLessThan(1100)
     expect(JSON.stringify(record).length).toBeLessThan(4096)
   })
