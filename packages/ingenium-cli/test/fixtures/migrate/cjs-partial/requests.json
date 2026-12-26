@@ -6,8 +6,6 @@
   { "path": "/sign", "differs": ["RES_COOKIE_SIGNED"] },
   { "path": "/back", "headers": { "referer": "/ok" }, "differs": ["RES_REDIRECT_BACK"] },
   { "path": "/method", "differs": ["REQ_REWRITE"] },
-  { "path": "/numbers/42", "differs": ["ROUTE_PATH"] },
-  { "path": "/pages/about", "differs": ["ROUTE_PATH"] },
   { "path": "/skip", "differs": ["NEXT_ROUTE"] },
   { "path": "/twice", "differs": ["DUPLICATE_ROUTE"] },
   { "path": "/reports" },

@@ -458,4 +458,13 @@ describe('ingenium migrate', () => {
     expect(out.status).toBe(1)
     expect(out.stderr).toContain('no such directory')
   })
+
+  it('escapes control characters of a path in an error message', () => {
+    const out = runCli(['migrate', 'no\u001b[2Ksuch\nfolder', `--typescript=${REPO_TYPESCRIPT}`], workDir)
+    expect(out.status).toBe(1)
+    expect(out.stderr).toContain('no\\x1b[2Ksuch\\x0afolder')
+    // One line, and nothing a terminal would act on.
+    expect(out.stderr.trimEnd().split('\n')).toHaveLength(1)
+    expect(out.stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f]/)
+  })
 })
