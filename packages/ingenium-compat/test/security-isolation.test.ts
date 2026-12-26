@@ -206,6 +206,15 @@ describe('state mirroring', () => {
     expect(stored).toBeNull()
   })
 
+  it('a property that a middleware locked on req is copied, not linked', async () => {
+    const ctx = new IngeniumContext()
+    await expressCompat((req, _res, next) => {
+      Object.defineProperty(req, 'id', { value: 'r-1', enumerable: true })
+      next()
+    })(ctx, async () => {})
+    expect(ctx.state['id']).toBe('r-1')
+  })
+
   it('a stale req neither reads nor writes the state of the next request', async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let req: any

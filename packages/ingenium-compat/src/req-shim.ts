@@ -363,7 +363,8 @@ export function syncReqStateBack(req: IngeniumReqShim, ctx: IngeniumContext): vo
     const own = Object.getOwnPropertyDescriptor(req, k)!
     if ('value' in own) {
       state[k] = own.value
-      Object.defineProperty(req, k, linkFor(k))
+      // A property the middleware locked stays a copy: redefining it throws.
+      if (own.configurable) Object.defineProperty(req, k, linkFor(k))
     } else if (!own.get || !LINK_GETTERS.has(own.get)) {
       // The middleware's own accessor (`cookie-session` defines `req.session`
       // this way). It stays where it is; state forwards to it, so that
