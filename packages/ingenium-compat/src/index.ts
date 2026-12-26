@@ -8,6 +8,7 @@ import {
   configureResShim,
   createResShim,
   detachResShim,
+  endWithHeadersOnly,
   finishForObservers,
   hasObservers,
   hintContentLength,
@@ -137,10 +138,16 @@ export function expressCompat(
         reject(toIngeniumError(err))
       }
 
+      /** What the downstream chain threw, while a transformer finishes up. */
+      let thrown: { err: unknown } | undefined
+
       // Resolve once the response is fully written, either by the middleware
       // itself or by the downstream replay below. Fires after `_final`. A
       // response too large to collect resolves as soon as it starts streaming.
-      res.once('finish', ok)
+      res.once('finish', () => {
+        if (thrown) fail(thrown.err)
+        else ok()
+      })
       configureResShim(res, ok)
       // `on`, not `once`: an error event without a listener kills the process.
       res.on('error', fail)
@@ -209,7 +216,20 @@ export function expressCompat(
           // Once settled, a rejection is the orphan's own. Passing it to `fail`
           // would cut off a response the middleware is still streaming.
           .then(afterDownstream, (err: unknown) => {
-            if (!settled) fail(err)
+            if (settled) return
+            const isTransformer = res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END
+            if (!isTransformer || res.writableEnded || isOver()) {
+              fail(err)
+              return
+            }
+            // Let express-session save and set its cookie first; 'finish'
+            // (registered above) then rejects with the error.
+            thrown = { err }
+            try {
+              endWithHeadersOnly(res)
+            } catch {
+              fail(err)
+            }
           })
           .catch(fail)
       }

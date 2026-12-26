@@ -236,6 +236,33 @@ describe('expressCompat — res is a real Writable/EventEmitter', () => {
     expect((ctx._body as { data: Buffer }).data.toString()).toBe('héllo')
   })
 
+  it('a transformer still gets its end when the handler throws, and the error goes on', async () => {
+    // express-session saves and sets its cookie in a patched res.end. Under
+    // Express the error page goes through it; here the error passes it by.
+    const calls: string[] = []
+    const mw = expressCompat((_req, res, next) => {
+      const end = res.end
+      res.end = (...args: unknown[]) => {
+        calls.push('end')
+        res.setHeader('set-cookie', 'sid=1')
+        return end.apply(res, args)
+      }
+      next()
+    })
+    const ctx = makeCtx({ method: 'GET', url: '/x', path: '/x' })
+    const boom = new Error('boom')
+    const started = Readable.from(['partial'])
+    const run = mw(ctx, async () => {
+      ctx.stream(started)
+      throw boom
+    })
+    await expect(run).rejects.toBe(boom)
+    expect(calls).toEqual(['end'])
+    expect(ctx.getHeader('set-cookie')).toBe('sid=1')
+    // The failed response is still there for the error boundary to discard.
+    expect(ctx._body).toEqual({ kind: 'stream', data: started })
+  })
+
   it('an observer of a natively written response sees it end like a real one', async () => {
     // pino-http decides between "completed" and "aborted" by res.writableEnded,
     // and morgan prints res.getHeader('content-length').

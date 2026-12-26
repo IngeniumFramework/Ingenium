@@ -54,6 +54,8 @@ interface ResState {
   keepUnwritten: boolean
   /** A `content-length` set by `hintContentLength`, until the headers are committed. */
   lengthHint: string | null
+  /** See `endWithHeadersOnly`. */
+  headersOnly: boolean
 }
 
 /**
@@ -101,6 +103,7 @@ export class IngeniumResShim extends Writable {
       onStreaming: null,
       keepUnwritten: false,
       lengthHint: null,
+      headersOnly: false,
     })
     this.socket = socket ?? createShimSocket(ctx)
     // Newer Node versions let `source.pipe(dest)` skip `dest.write` and call
@@ -316,7 +319,7 @@ export class IngeniumResShim extends Writable {
       state.out.write(chunk, () => cb())
       return
     }
-    if (targetOf(this) === state.ctx) {
+    if (targetOf(this) === state.ctx && !state.headersOnly) {
       state.chunks.push(chunk)
       state.size += chunk.length
       if (state.size > STREAM_THRESHOLD_BYTES && state.onStreaming) startStreaming(this)
@@ -335,6 +338,10 @@ export class IngeniumResShim extends Writable {
     // (e.g. express-session's Set-Cookie, compression's Content-Encoding
     // decision) before we read `ctx._headers` to ship.
     if (!this.headersSent) this.writeHead(this.statusCode)
+    if (state.headersOnly) {
+      cb()
+      return
+    }
 
     const target = targetOf(this)
     const empty = state.chunks.length === 0
@@ -513,6 +520,23 @@ export function finishForObservers(res: IngeniumResShim): void {
   res.headersSent = true
   // The unpatched method: an observer has no business in the body path.
   ;(Writable.prototype.end as (this: Writable) => Writable).call(res)
+}
+
+/**
+ * @internal The handler failed, and the error boundary will write the response
+ * once this wrapper has rejected. End `res` for the middleware's sake, without
+ * a body.
+ *
+ * WHY: under Express the error page goes out through the same `res`, so
+ * `express-session` still saves the session and sets its cookie. Here the
+ * error passes the middleware by: a handler that changed the session and then
+ * threw lost the change. The headers it sets survive the boundary; the body
+ * and the `_written` flag are left alone, because the boundary has to find the
+ * failed response as the handler left it (it destroys an abandoned stream).
+ */
+export function endWithHeadersOnly(res: IngeniumResShim): void {
+  stateOf(res).headersOnly = true
+  res.end()
 }
 
 /** @internal Has this response been handed to the context as a stream? */
