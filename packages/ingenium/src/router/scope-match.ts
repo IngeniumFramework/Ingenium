@@ -36,9 +36,9 @@ export interface ScopePrefix {
  * - `maybe`: depends on the request path.
  * - `encoded`: only a path with escapes or dot segments can be in scope, e.g.
  *   prefix `/users/:id/admin` against `/users/:id` reached as `/users/7%2Fadmin`.
- * - `dots`: a literal segment rules the scope out, so only a path that climbs
- *   back up (`/public/../admin/x` on `/public/*`) or loses its first segment to
- *   a host name (`//public/admin/x`) can be in scope.
+ * - `dots`: a literal segment in plain spelling rules the scope out, so only a
+ *   path that climbs back up (`/public/../admin/x` on `/public/*`) or loses its
+ *   first segment to a host name (`//public/admin/x`) can be in scope.
  * - `never`: impossible; the route is fully literal.
  */
 export type ScopeRelation = 'always' | 'maybe' | 'encoded' | 'dots' | 'never'
@@ -115,9 +115,15 @@ export function relateScope(routePath: string, scope: ScopePrefix): ScopeRelatio
   if (wildcardAt !== -1) route.length = wildcardAt + 1
   // A literal pattern written with escapes or dot segments has other readings
   // too, so it gets the runtime check that dynamic routes get.
-  const isDynamic = route.some((s) => s[0] === ':' || s[0] === '*') || isIrregularPath(routePath)
+  const irregular = isIrregularPath(routePath)
+  const isDynamic = route.some((s) => s[0] === ':' || s[0] === '*') || irregular
 
-  let sawParam = false
+  // Whether a request can move a segment to another position without climbing
+  // back up. After a param it can: the param may decode to `a/b`. It also can
+  // when the pattern itself is written with an escape or a backslash: the route
+  // `/admin%2Fx` is matched by exactly that text, which a file system reads as
+  // `/admin/x`. Rating that mismatch as `dots` skipped a guard on `/admin`.
+  let canShift = irregular
   for (let i = 0; i < scope.segments.length; i++) {
     const want = scope.segments[i]!
     const have = route[i]
@@ -127,7 +133,7 @@ export function relateScope(routePath: string, scope: ScopePrefix): ScopeRelatio
     if (have[0] === '*') return 'maybe'
 
     if (have[0] === ':') {
-      sawParam = true
+      canShift = true
       if (want.literal !== null) return 'maybe'
       if (want.constraint === null) continue
       const constraint = parseParamSegment(have).constraint
@@ -141,14 +147,14 @@ export function relateScope(routePath: string, scope: ScopePrefix): ScopeRelatio
       // `/Admin/panel` whichever kind of route serves it.
       if (have === want.raw || foldSegment(decodeSegment(have)) === want.literal) continue
       if (!isDynamic) return 'never'
-      return sawParam ? 'encoded' : 'dots'
+      return canShift ? 'encoded' : 'dots'
     }
     // Literal route segment under a `:param` prefix segment, e.g. `/users/me`
     // under `/users/:id`. In scope, as in Express: the route is reachable at a
     // path the prefix describes, and a guard that skips it would fail open.
     if (want.constraint === null || want.constraint.test(decodeSegment(have))) continue
     if (!isDynamic) return 'never'
-    return sawParam ? 'encoded' : 'dots'
+    return canShift ? 'encoded' : 'dots'
   }
   return 'always'
 }

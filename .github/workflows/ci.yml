@@ -61,6 +61,44 @@ jobs:
           npm run typecheck --workspace apps/notes-api
           npm test --workspace apps/notes-api
 
+  # The property tests in packages/ingenium/test/fuzz already ran above, briefly
+  # and with fixed seeds. Here they get a seed nobody has tried and more time.
+  # A failure prints the seed, the smallest failing case and the command that
+  # replays it; see CONTRIBUTING.md.
+  fuzz:
+    name: Fuzz with a fresh seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Pick a seed
+        id: seed
+        run: |
+          seed=$(node -e "console.log(require('node:crypto').randomInt(2 ** 31))")
+          echo "::notice title=Fuzz seed::$seed"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+
+      # FUZZ_SECONDS is the budget of one test file. The three fuzz files run
+      # side by side, so this is also about how long the step takes.
+      - name: Fuzz for two and a half minutes
+        env:
+          FUZZ_SEED: ${{ steps.seed.outputs.seed }}
+          FUZZ_SECONDS: "150"
+        run: npx --no-install vitest run packages/ingenium/test/fuzz --maxWorkers=3 --reporter=verbose
+
   bun:
     name: Bun adapter
     runs-on: ubuntu-latest

@@ -96,6 +96,52 @@ Branch from `main`. Rebase before opening the PR — we keep history linear.
    and after — eyeballed regressions are easier to catch than measured ones.
 5. Reviewers may request that the change be split into smaller commits.
 
+## Fuzz tests
+
+`packages/ingenium/test/fuzz/` holds property tests for three guarantees:
+
+- **Guards.** Middleware registered on a prefix runs before anything under
+  that prefix answers, however the request path is spelled. Checked through
+  `app.inject()`, raw HTTP/1 request lines and raw HTTP/2 `:path` values.
+- **Router.** The trie finds what a brute-force reference matcher finds.
+- **Isolation.** Under concurrency, timeouts and late writes, a response never
+  carries another request's data.
+
+Cases are generated from a seed, so a failure can be replayed anywhere.
+
+**Short mode** is part of every `npm test`: fixed seeds, a few seconds.
+**Long mode** is switched on by environment variables:
+
+| Variable          | Meaning                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------ |
+| `FUZZ_SEED`       | First seed of the run. Case `i` uses `FUZZ_SEED + i`.                                |
+| `FUZZ_ITERATIONS` | Cases per property.                                                                  |
+| `FUZZ_SECONDS`    | Time budget of each test file, shared by its properties. Draws a seed if none is set. |
+
+```sh
+# two minutes on a fresh seed; the verbose reporter shows seed and case counts
+FUZZ_SECONDS=120 npx vitest run packages/ingenium/test/fuzz --reporter=verbose
+```
+
+CI runs long mode for two and a half minutes on every push (`fuzz` job in
+`ci.yml`) and for fifteen minutes every night (`fuzz.yml`). The seed is in the
+log and in the run's annotations.
+
+**Reproducing a failure.** The report ends with the seed, the smallest failing
+case, and the command that replays it:
+
+```sh
+FUZZ_SEED=439025678 FUZZ_ITERATIONS=1 npx vitest run packages/ingenium/test/fuzz/guard.fuzz.test.ts -t "guards run before handlers over inject"
+```
+
+In PowerShell, set the variables first: `$env:FUZZ_SEED='439025678'; $env:FUZZ_ITERATIONS='1'`.
+Guard and router cases replay exactly. An isolation failure depends on timing
+and may need several runs of its seed.
+
+**After the fix**, add the smallest failing case to
+`packages/ingenium/test/fuzz/regression-cases.ts`. It then runs on every
+`npm test`, whatever happens to the generator later.
+
 ## Release process
 
 Releases are driven by GitHub Actions:
