@@ -155,6 +155,16 @@ function agentFor(ports: { express: number; ingenium: number }): Agent {
 }
 
 /**
+ * Wait for log lines that are written when a response ends, which is not
+ * always before the client has read it. Returns either way; the assertion that
+ * follows says what is missing.
+ */
+export async function logged(lines: unknown[], count: number, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (lines.length < count && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5))
+}
+
+/**
  * For replies that an Express middleware sends with `res.redirect()`. Express
  * adds a short "Found. Redirecting to ..." body, its type and `Vary: Accept`;
  * the shim sends the status and `Location` only. See the support table.

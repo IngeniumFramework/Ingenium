@@ -10,7 +10,7 @@ import morgan from 'morgan'
 import { pinoHttp } from 'pino-http'
 import { describe, expect, it } from 'vitest'
 import type { ExpressMiddleware } from '../../src/index.ts'
-import { bootPair, type Route, type Stack } from './pair.ts'
+import { bootPair, logged, type Route, type Stack } from './pair.ts'
 
 const require = createRequire(import.meta.url)
 const timeout = require('connect-timeout') as (time: string | number, opts?: object) => ExpressMiddleware
@@ -97,7 +97,7 @@ describe('morgan', () => {
     await pair.send('/small', { headers: { 'x-id': 'a1' } })
     await pair.send('/made?x=1', { method: 'POST' })
     await pair.send('/empty')
-    await sleep(20)
+    await Promise.all([logged(logs.express.lines, 3), logged(logs.ingenium.lines, 3)])
     expect(logs.express.lines).toEqual([
       'GET /small 200 4 text/plain; charset=utf-8 a1 HTTP/1.1',
       'POST /made?x=1 201 13 application/json; charset=utf-8 - HTTP/1.1',
@@ -116,7 +116,7 @@ describe('morgan', () => {
     })
     await pair.same('/boom', { compareBody: false })
     await pair.same('/missing', { compareBody: false })
-    await sleep(20)
+    await Promise.all([logged(logs.express.lines, 2), logged(logs.ingenium.lines, 2)])
     expect(logs.express.lines).toEqual(['GET /boom 500', 'GET /missing 404'])
     // The status is chosen by the error boundary, after every middleware has
     // returned. morgan prints its placeholder instead of a status that is wrong.
@@ -151,7 +151,7 @@ describe('pino-http', () => {
     await pair.same('/empty')
     await pair.same('/missing', { compareBody: false })
     await pair.same('/boom', { compareBody: false })
-    await sleep(20)
+    await Promise.all([logged(logs.express.lines, 6), logged(logs.ingenium.lines, 6)])
     const parse = (lines: string[]): Array<Record<string, any>> => lines.map((l) => JSON.parse(l))
     return { express: parse(logs.express.lines), ingenium: parse(logs.ingenium.lines) }
   }

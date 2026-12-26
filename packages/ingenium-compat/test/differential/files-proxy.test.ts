@@ -36,7 +36,8 @@ beforeAll(() => {
   writeFileSync(join(root, 'docs', 'index.html'), '<h1>docs</h1>')
 })
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true })
+  // Retries: on Windows a file that was just served may still be open.
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 })
 
 describe.each([

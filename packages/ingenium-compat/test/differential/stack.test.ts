@@ -5,7 +5,6 @@
  */
 import { createRequire } from 'node:module'
 import { Writable } from 'node:stream'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import bodyParser from 'body-parser'
 import compression from 'compression'
@@ -18,7 +17,7 @@ import morgan from 'morgan'
 import passport from 'passport'
 import { describe, expect, it } from 'vitest'
 import type { ExpressMiddleware } from '../../src/index.ts'
-import { bootPair, REDIRECT, type Stack } from './pair.ts'
+import { bootPair, logged, REDIRECT, type Stack } from './pair.ts'
 
 const require = createRequire(import.meta.url)
 const { Strategy: LocalStrategy } = require('passport-local') as {
@@ -117,7 +116,7 @@ describe('a typical production stack', () => {
     const limited = await agent.same('/me', { headers: gz, mask })
     expect(limited.status).toBe(429)
 
-    await sleep(20)
+    await Promise.all([logged(logs.express, 6), logged(logs.ingenium, 6)])
     expect(logs.express).toEqual([
       'GET /me 200 gzip',
       'POST /login 302 -',
