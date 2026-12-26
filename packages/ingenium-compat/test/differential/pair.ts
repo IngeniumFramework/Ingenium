@@ -164,13 +164,6 @@ export async function logged(lines: unknown[], count: number, timeoutMs = 2000):
   while (lines.length < count && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5))
 }
 
-/**
- * For replies that an Express middleware sends with `res.redirect()`. Express
- * adds a short "Found. Redirecting to ..." body, its type and `Vary: Accept`;
- * the shim sends the status and `Location` only. See the support table.
- */
-export const REDIRECT: CompareOptions = { compareBody: false, ignore: ['content-type', 'vary'] }
-
 /** Status, the headers that matter and the body. */
 export function expectSame(both: Both, opts: CompareOptions = {}): Reply {
   const view = (r: Reply): unknown => {
@@ -207,7 +200,13 @@ async function bootExpress(stack: Stack): Promise<number> {
         .then(() => route.handler(seen))
         .then((answer) => {
           for (const [name, value] of Object.entries(answer.headers ?? {})) res.setHeader(name, value)
-          if (answer.redirect !== undefined) res.redirect(answer.status ?? 302, answer.redirect)
+          if (answer.redirect !== undefined) {
+            // The route's own redirect, as `ctx.redirect()` sends it: no page.
+            // `res.redirect()` is what the middleware under test calls.
+            res.statusCode = answer.status ?? 302
+            res.setHeader('Location', answer.redirect)
+            res.end()
+          }
           else if (answer.text !== undefined) {
             // As `ctx.text()` does: a type the route chose itself is kept as it
             // is, where `res.send()` would append a charset to it.

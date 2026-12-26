@@ -8,7 +8,7 @@ import session from 'express-session'
 import passport from 'passport'
 import { describe, expect, it } from 'vitest'
 import type { ExpressMiddleware } from '../../src/index.ts'
-import { bootPair, REDIRECT, type Answer, type Pair, type Seen, type Stack } from './pair.ts'
+import { bootPair, type Answer, type Pair, type Seen, type Stack } from './pair.ts'
 
 const require = createRequire(import.meta.url)
 const { Strategy: LocalStrategy } = require('passport-local') as {
@@ -168,8 +168,6 @@ const login = (pair: { same: Pair['same'] }, name: string, password: string, pat
     headers: form,
     body: `username=${name}&password=${password}`,
     mask: maskSid,
-    // Passport answers `/login` with `res.redirect()`.
-    ...(path === '/login' && REDIRECT),
   })
 
 describe('passport with passport-local and express-session', () => {
@@ -184,24 +182,16 @@ describe('passport with passport-local and express-session', () => {
     expect(json(await agent.same('/private', { mask: maskSid }))).toEqual({ authenticated: true, user: { id: '1', name: 'ada' } })
   })
 
-  it('caveat: res.redirect() sends the status and Location, without the body Express adds', async () => {
-    const pair = await bootPair(app)
-    const both = await pair.send('/login', { method: 'POST', headers: form, body: 'username=ada&password=lovelace' })
-    for (const reply of [both.express, both.ingenium]) expect([reply.status, reply.headers.location]).toEqual([302, '/me'])
-    expect([both.express.body.toString(), both.express.headers.vary]).toEqual(['Found. Redirecting to /me', 'Accept'])
-    expect([both.ingenium.body.toString(), both.ingenium.headers.vary]).toEqual(['', undefined])
-  })
-
   it('failed login: redirect, failure message in the session, no user', async () => {
     const agent = (await bootPair(app)).agent()
     const r = await login(agent, 'ada', 'wrong')
     expect([r.status, r.headers.location]).toEqual([302, '/login'])
     expect(json(await agent.same('/login', { mask: maskSid }))).toEqual({ messages: ['Wrong password'] })
     expect(json(await agent.same('/me', { mask: maskSid }))).toEqual({ authenticated: false, user: null })
-    const gate = await agent.same('/private', { mask: maskSid, ...REDIRECT })
+    const gate = await agent.same('/private', { mask: maskSid })
     expect([gate.status, gate.headers.location]).toEqual([302, '/login'])
     // Missing credentials never reach the verify callback.
-    const empty = await agent.same('/login', { method: 'POST', headers: form, body: '', mask: maskSid, ...REDIRECT })
+    const empty = await agent.same('/login', { method: 'POST', headers: form, body: '', mask: maskSid })
     expect(empty.status).toBe(302)
   })
 
@@ -245,8 +235,7 @@ describe('passport with passport-local and express-session', () => {
       user: { id: '2', name: 'bob' },
     })
     expect(json(await agent.same('/me', { mask: maskSid }))).toEqual({ authenticated: true, user: { id: '2', name: 'bob' } })
-    // The route's own redirect: each framework words it its own way.
-    const out = await agent.same('/logout', { method: 'POST', mask: maskSid, ...REDIRECT })
+    const out = await agent.same('/logout', { method: 'POST', mask: maskSid })
     expect([out.status, out.headers.location]).toEqual([302, '/me'])
     expect(json(await agent.same('/me', { mask: maskSid }))).toEqual({ authenticated: false, user: null })
   })
@@ -265,14 +254,14 @@ describe('passport with a redirecting (OAuth-shaped) strategy', () => {
     // Passport writes this redirect itself, header by header, so it matches in full.
     const away = await agent.same('/auth/provider', { mask: maskSid })
     expect([away.status, away.headers.location]).toEqual([302, 'https://idp.example/authorize?client_id=app&state=s1'])
-    const back = await agent.same('/auth/provider/callback?code=code-for-bob', { mask: maskSid, ...REDIRECT })
+    const back = await agent.same('/auth/provider/callback?code=code-for-bob', { mask: maskSid })
     expect([back.status, back.headers.location]).toEqual([302, '/me'])
     expect(json(await agent.same('/me', { mask: maskSid }))).toEqual({ authenticated: true, user: { id: '2', name: 'bob' } })
   })
 
   it('a bad code is sent to the failure page, and nobody is logged in', async () => {
     const agent = (await bootPair(app)).agent()
-    const back = await agent.same('/auth/provider/callback?code=stolen', { mask: maskSid, ...REDIRECT })
+    const back = await agent.same('/auth/provider/callback?code=stolen', { mask: maskSid })
     expect([back.status, back.headers.location]).toEqual([302, '/login'])
     expect(json(await agent.same('/me', { mask: maskSid }))).toEqual({ authenticated: false, user: null })
   })

@@ -74,8 +74,9 @@ table names a version that is not installed or a test that no longer exists.
   request no route answers, are written after every middleware has returned. A
   wrapped `compression` does not compress them, and a wrapped logger is told the
   connection closed and prints no status.
-- **`res.redirect()`** sends the status and `Location`. Express adds a one-line
-  body and `Vary: Accept`.
+- **`res.type()`** knows the shorthands `html`, `text`, `txt`, `css`, `js`, `json` and
+  `xml`. Any other extension (`res.type('png')`) gives `application/octet-stream`,
+  where Express looks it up in a MIME table. Pass the full type.
 - **Mount paths.** `app.use('/assets', expressCompat(mw))` does not strip `/assets`
   from `req.url`, and `req.baseUrl` is always empty. `serve-static` mounted this
   way finds nothing; strip the prefix in a wrapper, or use `ingenium.static()`.

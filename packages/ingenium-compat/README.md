@@ -46,9 +46,9 @@ the same middleware under Express and under the shim and compares the replies.
 
 In short: `cors`, `helmet`, `body-parser`, `cookie-parser`, `multer`,
 `express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`,
-`response-time`, `connect-timeout`, `vhost`, `passport-local` and `passport-jwt`
-work. `express-session`, `cookie-session`, `compression`, `morgan`, `pino-http`,
-`express-validator`, `serve-static`, `http-proxy-middleware` and `passport` work
+`response-time`, `connect-timeout`, `vhost`, `passport`, `passport-local` and
+`passport-jwt` work. `express-session`, `cookie-session`, `compression`, `morgan`,
+`pino-http`, `express-validator`, `serve-static` and `http-proxy-middleware` work
 with a caveat that the table states. `method-override` and error-handling
 middleware such as `errorhandler` are not supported.
 

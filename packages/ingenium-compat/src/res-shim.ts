@@ -24,7 +24,31 @@ const SHORT_TYPES: Readonly<Record<string, string>> = {
   css: 'text/css; charset=utf-8',
   js: 'text/javascript; charset=utf-8',
   json: 'application/json; charset=utf-8',
-  xml: 'application/xml; charset=utf-8',
+  xml: 'application/xml',
+}
+
+/**
+ * The types Express gives a charset when `res.set('Content-Type', ...)` or
+ * `res.type(...)` names none. Node's `res.setHeader` adds nothing, there or here.
+ */
+const TEXTUAL_TYPE = /^text\/|^application\/(?:javascript|json)\s*(?:;|$)/i
+
+function withCharset(contentType: string): string {
+  return /;\s*charset\s*=/i.test(contentType) || !TEXTUAL_TYPE.test(contentType)
+    ? contentType
+    : `${contentType}; charset=utf-8`
+}
+
+/**
+ * What Express escapes in a redirect target: every character a URL cannot
+ * carry as it is, and a `%` that does not start an escape.
+ */
+const UNSAFE_IN_URL = /(?:[^\x21\x23-\x3B\x3D\x3F-\x5F\x61-\x7A\x7C\x7E]|%(?![0-9A-Fa-f]{2}))+/g
+
+const HTML_ESCAPES: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]!)
 }
 
 function ignoreChunk(): void {}
@@ -141,7 +165,7 @@ export class IngeniumResShim extends Writable {
 
   sendStatus(code: number): this {
     this.statusCode = code
-    return this.type('txt').end(STATUS_CODES[code] ?? String(code)) as unknown as this
+    return this.type('txt').send(STATUS_CODES[code] ?? String(code))
   }
 
   // ───── Headers (proxied live to the context) ───────────────────────────
@@ -161,20 +185,24 @@ export class IngeniumResShim extends Writable {
     return this
   }
 
-  /** Express alias for `setHeader`, with object form. */
+  /**
+   * Express's `res.set`, with object form. Unlike `setHeader` it completes a
+   * textual `Content-Type` with `; charset=utf-8`, as Express does.
+   */
   set(name: string | Record<string, HeaderValue>, value?: HeaderValue): this {
     if (typeof name === 'object') {
       for (const k of Object.keys(name)) {
         const v = name[k]
-        if (v !== undefined) this.setHeader(k, v)
+        if (v !== undefined) this.set(k, v)
       }
       return this
     }
+    if (typeof value === 'string' && name.toLowerCase() === 'content-type') value = withCharset(value)
     return this.setHeader(name, value as HeaderValue)
   }
 
-  header(name: string, value: HeaderValue): this {
-    return this.setHeader(name, value)
+  header(name: string | Record<string, HeaderValue>, value?: HeaderValue): this {
+    return this.set(name, value)
   }
 
   getHeader(name: string): string | string[] | undefined {
@@ -226,7 +254,7 @@ export class IngeniumResShim extends Writable {
   }
 
   type(contentType: string): this {
-    return this.setHeader(
+    return this.set(
       'content-type',
       contentType.includes('/') ? contentType : (SHORT_TYPES[contentType] ?? 'application/octet-stream'),
     )
@@ -283,36 +311,64 @@ export class IngeniumResShim extends Writable {
     if (!this.hasHeader('content-type')) {
       this.setHeader('content-type', 'application/json; charset=utf-8')
     }
-    return this.end(JSON.stringify(body)) as unknown as this
+    return this.send(JSON.stringify(body))
   }
 
+  /**
+   * Express's `res.send`: the default type for the kind of body, a charset on
+   * the type of a string, and neither a type nor a body on a 204 or 304.
+   */
   send(body?: unknown): this {
-    if (body === undefined || body === null) {
+    if (body !== undefined && body !== null && typeof body !== 'string' && !(body instanceof Uint8Array)) {
+      return this.json(body)
+    }
+    if (this.statusCode === 204 || this.statusCode === 304) {
+      this.removeHeader('content-type')
+      this.removeHeader('content-length')
+      this.removeHeader('transfer-encoding')
       return this.end() as unknown as this
     }
-    if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
-      return this.end(Buffer.isBuffer(body) ? body : Buffer.from(body)) as unknown as this
-    }
+    if (body === undefined || body === null) return this.end() as unknown as this
+    const type = this.getHeader('content-type')
     if (typeof body === 'string') {
-      if (!this.hasHeader('content-type')) {
-        this.setHeader('content-type', 'text/html; charset=utf-8')
-      }
+      // Any type, as Express does: a string is characters, whatever it holds.
+      if (typeof type !== 'string') this.setHeader('content-type', 'text/html; charset=utf-8')
+      else if (!/;\s*charset\s*=/i.test(type)) this.setHeader('content-type', `${type}; charset=utf-8`)
       return this.end(body) as unknown as this
     }
-    return this.json(body)
+    if (type === undefined) this.setHeader('content-type', 'application/octet-stream')
+    return this.end(Buffer.isBuffer(body) ? body : Buffer.from(body as Uint8Array)) as unknown as this
   }
 
+  /**
+   * Express's `res.redirect`: the status, an escaped `Location`, and the
+   * one-line page Express sends with it, as text or HTML by `Accept`.
+   */
   redirect(statusOrUrl: number | string, url?: string): this {
     const [status, raw] = typeof statusOrUrl === 'number' ? [statusOrUrl, url ?? ''] : [302, statusOrUrl]
     this.setHeader('location', raw) // CR/LF guard, before escaping can hide it
-    this.setHeader(
-      'location',
-      // Express escapes the target as well; Node refuses to send it otherwise.
-      // (The Buffer round trip replaces lone surrogates, which would throw.)
-      raw.replace(/[^\x21-\x7e]+/g, (s) => encodeURIComponent(Buffer.from(s).toString())),
-    )
+    // Node refuses to send what is not escaped. (The Buffer round trip
+    // replaces lone surrogates, which make encodeURI throw.)
+    const target = raw.replace(UNSAFE_IN_URL, (s) => encodeURI(Buffer.from(s).toString()))
+    this.setHeader('location', target)
     this.statusCode = status
-    return this.end() as unknown as this
+
+    const state = stateOf(this)
+    let page = ''
+    if (targetOf(this) === state.ctx) {
+      const reason = STATUS_CODES[status] ?? String(status)
+      const format = state.ctx.accepts('text/plain', 'text/html')
+      this.vary('Accept')
+      if (format === 'text/plain') {
+        page = `${reason}. Redirecting to ${target}`
+        this.setHeader('content-type', 'text/plain; charset=utf-8')
+      } else if (format === 'text/html') {
+        page = `<p>${reason}. Redirecting to ${escapeHtml(target)}</p>`
+        this.setHeader('content-type', 'text/html; charset=utf-8')
+      }
+      if (state.ctx.method === 'HEAD') page = ''
+    }
+    return (page === '' ? this.end() : this.end(page)) as unknown as this
   }
 
   // ───── Body → context ──────────────────────────────────────────────────

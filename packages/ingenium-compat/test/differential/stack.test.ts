@@ -17,7 +17,7 @@ import morgan from 'morgan'
 import passport from 'passport'
 import { describe, expect, it } from 'vitest'
 import type { ExpressMiddleware } from '../../src/index.ts'
-import { bootPair, logged, REDIRECT, type Stack } from './pair.ts'
+import { bootPair, logged, type Stack } from './pair.ts'
 
 const require = createRequire(import.meta.url)
 const { Strategy: LocalStrategy } = require('passport-local') as {
@@ -95,7 +95,7 @@ describe('a typical production stack', () => {
     const anonymous = await agent.same('/me', { headers: gz, mask })
     expect(JSON.parse(gunzipSync(anonymous.body).toString()).user).toBeNull()
 
-    const login = await agent.same('/login', { method: 'POST', headers: form, body: 'username=ada&password=pw', mask, ...REDIRECT })
+    const login = await agent.same('/login', { method: 'POST', headers: form, body: 'username=ada&password=pw', mask })
     expect([login.status, login.headers.location]).toEqual([302, '/me'])
 
     const me = await agent.same('/me', { headers: gz, mask })

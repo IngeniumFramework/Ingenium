@@ -60,8 +60,8 @@ The shim wraps a `(req, res, next)` middleware so it can run inside an Ingenium 
 
 See the [Express middleware support table](../express-middleware-support.md): 26 packages, each with the version tested and one of three results.
 
-- **Works**: `cors`, `helmet`, `body-parser` (and `express.json()` and friends), `cookie-parser`, `multer`, `express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`, `response-time`, `connect-timeout`, `vhost`, `passport-local`, `passport-jwt`.
-- **Works, with a caveat** that the table states: `express-session`, `cookie-session`, `compression`, `morgan`, `pino-http`, `express-validator`, `serve-static` (and `express.static()`), `http-proxy-middleware`, `passport`.
+- **Works**: `cors`, `helmet`, `body-parser` (and `express.json()` and friends), `cookie-parser`, `multer`, `express-fileupload`, `express-rate-limit`, `express-slow-down`, `serve-favicon`, `response-time`, `connect-timeout`, `vhost`, `passport`, `passport-local`, `passport-jwt`.
+- **Works, with a caveat** that the table states: `express-session`, `cookie-session`, `compression`, `morgan`, `pino-http`, `express-validator`, `serve-static` (and `express.static()`), `http-proxy-middleware`.
 - **Not supported**: `method-override`, and error-handling middleware such as `errorhandler`.
 
 Every row is backed by a test in [`packages/ingenium-compat/test/differential/`](../../packages/ingenium-compat/test/differential) that runs the same middleware stack under Express and under the shim, on real sockets, and compares status, headers and body. A caveat is pinned by a test of its own.

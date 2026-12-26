@@ -32,6 +32,7 @@ function sink(): { lines: string[]; stream: Writable } {
 const routes: Route[] = [
   { method: 'get', path: '/json', handler: () => ({ json: { data: 'x'.repeat(4000) } }) },
   { method: 'get', path: '/small', handler: () => ({ text: 'tiny' }) },
+  { method: 'get', path: '/small-json', handler: () => ({ json: { a: 1 } }) },
   { method: 'get', path: '/image', handler: () => ({ headers: { 'content-type': 'image/png' }, text: 'x'.repeat(4000) }) },
   { method: 'get', path: '/no-transform', handler: () => ({ headers: { 'cache-control': 'no-transform' }, text: 'x'.repeat(4000) }) },
   { method: 'get', path: '/empty', handler: () => ({ status: 204 }) },
@@ -59,7 +60,7 @@ describe('compression', () => {
     expect(JSON.parse(brotliDecompressSync(br.body).toString()).data).toHaveLength(4000)
 
     // Below the threshold, not compressible, no-transform, no body, and no Accept-Encoding.
-    for (const path of ['/small', '/image', '/no-transform', '/empty']) {
+    for (const path of ['/small', '/small-json', '/image', '/no-transform', '/empty']) {
       const r = await pair.same(path, { headers: { 'accept-encoding': 'gzip' } })
       expect(r.headers['content-encoding']).toBeUndefined()
     }
