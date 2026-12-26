@@ -1,9 +1,9 @@
 import { PassThrough, Writable, type Readable } from 'node:stream'
-import { EventEmitter } from 'node:events'
-import { STATUS_CODES } from 'node:http'
+import { OutgoingMessage, STATUS_CODES } from 'node:http'
 import { Buffer } from 'node:buffer'
 import type { IngeniumContext } from 'ingenium'
 import { currentDownstream, isOrphaned, type Downstream } from './orphan.ts'
+import { createShimSocket, type ShimSocket } from './req-shim.ts'
 
 type HeaderValue = string | string[] | number
 
@@ -52,6 +52,8 @@ interface ResState {
   onStreaming: (() => void) | null
   /** Replaying a response nobody wrote: do not turn a pending 404 into a 200. */
   keepUnwritten: boolean
+  /** A `content-length` set by `hintContentLength`, until the headers are committed. */
+  lengthHint: string | null
 }
 
 /**
@@ -82,9 +84,10 @@ export class IngeniumResShim extends Writable {
   req: any = undefined
   // A real EventEmitter socket: `on-finished`/`on-headers` (used by morgan,
   // express-session, compression) attach 'error'/'close' listeners to it.
-  socket: EventEmitter & { writable: boolean; remoteAddress: string }
+  socket: ShimSocket
 
-  constructor(ctx: IngeniumContext) {
+  /** @param socket The request's, when there is one: under Node the two are the same object. */
+  constructor(ctx: IngeniumContext, socket?: ShimSocket) {
     // decodeStrings:true (default) means `_write` always receives Buffers.
     super()
     RES_STATE.set(this, {
@@ -97,17 +100,20 @@ export class IngeniumResShim extends Writable {
       out: null,
       onStreaming: null,
       keepUnwritten: false,
+      lengthHint: null,
     })
-    this.socket = Object.assign(new EventEmitter(), {
-      writable: true,
-      remoteAddress: ctx.remoteAddress,
-    })
+    this.socket = socket ?? createShimSocket(ctx)
     // Newer Node versions let `source.pipe(dest)` skip `dest.write` and call
     // `_write` directly when the pipe is the source's only 'data' listener. That
     // bypasses a patched `write`: half the body would miss the gzip stream and
     // corrupt the output. A second listener turns the shortcut off.
     this.on('pipe', (source: Readable) => source.on('data', ignoreChunk))
     this.on('unpipe', (source: Readable) => source.off('data', ignoreChunk))
+  }
+
+  /** Node's older name for `socket`. */
+  get connection(): ShimSocket {
+    return this.socket
   }
 
   // ───── Status (proxied live to the context) ────────────────────────────
@@ -241,6 +247,12 @@ export class IngeniumResShim extends Writable {
       this.set(hdrs)
     }
     this.headersSent = true
+    // Every `on-headers` listener has run by now. See `hintContentLength`.
+    const state = stateOf(this)
+    if (state.lengthHint !== null) {
+      if (this.getHeader('content-length') === state.lengthHint) this.removeHeader('content-length')
+      state.lengthHint = null
+    }
     return this
   }
 
@@ -354,6 +366,64 @@ export interface IngeniumResShim { [key: string]: any }
 
 const RES_STATE = new WeakMap<IngeniumResShim, ResState>()
 
+/**
+ * Let `http.OutgoingMessage.prototype.setHeader.call(res, ...)` work.
+ *
+ * WHY: the `cookies` package (behind `cookie-session`) goes around
+ * `res.setHeader` whenever `res.set` exists, to undo what Express does there.
+ * Node's own method keeps its headers under a private symbol that this shim
+ * does not have, so the call threw, `cookie-session` swallowed the error and
+ * the session cookie was never sent.
+ *
+ * This leans on Node internals: the symbol is found by its description, and
+ * `_isLenientHeaderValidation` exists because newer versions ask it. Both are
+ * checked once at load, so a Node release that changes them is reported at
+ * startup instead of by sessions that silently stop working.
+ */
+function acceptNodeSetHeader(): boolean {
+  const kOutHeaders = Object.getOwnPropertySymbols(new OutgoingMessage()).find((s) => s.description === 'kOutHeaders')
+  if (!kOutHeaders) return false
+  Object.defineProperties(IngeniumResShim.prototype, {
+    [kOutHeaders]: {
+      configurable: true,
+      get(this: IngeniumResShim) {
+        // Node stores `headers[lowercased] = [name, value]`. Only code that goes
+        // around the shim gets here, so ordinary requests never pay for the Proxy.
+        return new Proxy(Object.create(null) as Record<string, [string, HeaderValue]>, {
+          set: (_bag, _key, entry: [string, HeaderValue]) => {
+            this.setHeader(entry[0], entry[1])
+            return true
+          },
+        })
+      },
+    },
+    _isLenientHeaderValidation: { configurable: true, writable: true, value: () => false },
+  })
+  let received: unknown
+  const probe = Object.create(IngeniumResShim.prototype, {
+    setHeader: { value: (name: string) => (received = name) },
+  }) as OutgoingMessage
+  try {
+    OutgoingMessage.prototype.setHeader.call(probe, 'X-Probe', ['1'])
+  } catch {
+    return false
+  }
+  return received === 'X-Probe'
+}
+
+if (!acceptNodeSetHeader()) {
+  try {
+    process.emitWarning(
+      'ingenium-compat: this Node.js version changed how http.OutgoingMessage stores headers. Middleware that ' +
+        'calls OutgoingMessage.prototype.setHeader on `res` directly (the `cookies` package, and with it ' +
+        '`cookie-session`) will not get its headers onto the response. Please report this.',
+      { type: 'IngeniumCompatWarning' },
+    )
+  } catch {
+    /* worker contexts may throw on emitWarning */
+  }
+}
+
 function stateOf(res: IngeniumResShim): ResState {
   return RES_STATE.get(res)!
 }
@@ -387,6 +457,64 @@ export function keepResShimUnwritten(res: IngeniumResShim): void {
   stateOf(res).keepUnwritten = true
 }
 
+/**
+ * @internal Tell header listeners how long the replayed body is.
+ *
+ * WHY: under Express `res.send()` sets `Content-Length` before the headers are
+ * committed, and `compression` reads it there to apply its `threshold`. A
+ * native handler sets none (the adapter computes it), so every body counted as
+ * "length unknown" and was compressed, however small. The header is taken back
+ * once the listeners have seen it: left on the context, it would be wrong the
+ * moment anything outside this wrapper changes the body.
+ */
+export function hintContentLength(res: IngeniumResShim, length: number): void {
+  if (res.headersSent || res.hasHeader('content-length')) return
+  const state = stateOf(res)
+  state.lengthHint = String(length)
+  res.setHeader('content-length', state.lengthHint)
+}
+
+/**
+ * @internal Is anything waiting to hear how this response ends? Loggers
+ * subscribe to `'finish'` and `'close'`, directly or through `on-finished`,
+ * which listens on the socket. Header-only middleware (`cors`, `helmet`)
+ * subscribes to nothing, and is spared the stream teardown.
+ */
+export function hasObservers(res: IngeniumResShim): boolean {
+  return (
+    res.listenerCount('finish') > 1 || // the wrapper's own listener is one
+    res.listenerCount('close') > 0 ||
+    res.listenerCount('end') > 0 ||
+    res.socket.listenerCount('close') > 0
+  )
+}
+
+/**
+ * @internal The response was written by native code, and this shim only has
+ * observers (`morgan`, `pino-http`). End it for them as a real stream would
+ * end: `'finish'`, `writableEnded` and `'close'` all happen, and nothing
+ * reaches the context, which already holds the response.
+ *
+ * Loggers read the status and headers from the shim after it is cut loose, so
+ * the snapshot also gets the `Content-Length` that Express would have set and
+ * that the adapter adds only on the way out.
+ */
+export function finishForObservers(res: IngeniumResShim): void {
+  const state = stateOf(res)
+  const live = targetOf(res)
+  detachResShim(res)
+  const seen = state.detached!
+  if (live === state.ctx && seen._headers['content-length'] === undefined) {
+    const { _body: body, _statusCode: status } = state.ctx
+    if (status !== 204 && status !== 304 && (body.kind === 'string' || body.kind === 'buffer')) {
+      seen._headers['content-length'] = String(Buffer.byteLength(body.data))
+    }
+  }
+  res.headersSent = true
+  // The unpatched method: an observer has no business in the body path.
+  ;(Writable.prototype.end as (this: Writable) => Writable).call(res)
+}
+
 /** @internal Has this response been handed to the context as a stream? */
 export function isStreaming(res: IngeniumResShim): boolean {
   return stateOf(res).out !== null
@@ -417,6 +545,6 @@ export function startStreaming(res: IngeniumResShim): void {
   state.onStreaming?.()
 }
 
-export function createResShim(ctx: IngeniumContext): IngeniumResShim {
-  return new IngeniumResShim(ctx)
+export function createResShim(ctx: IngeniumContext, socket?: ShimSocket): IngeniumResShim {
+  return new IngeniumResShim(ctx, socket)
 }

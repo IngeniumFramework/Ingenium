@@ -8,6 +8,9 @@ import {
   configureResShim,
   createResShim,
   detachResShim,
+  finishForObservers,
+  hasObservers,
+  hintContentLength,
   isStreaming,
   keepResShimUnwritten,
   startStreaming,
@@ -74,6 +77,21 @@ export function expressCompat(
   middleware: ExpressMiddleware,
   _options: ExpressCompatOptions = {},
 ): IngeniumMiddleware {
+  if (typeof middleware !== 'function') {
+    // `swaggerUi.serve` and `[validatorA, validatorB]` are arrays: at request
+    // time the failure would name a line inside this file, not the caller's.
+    const got = Array.isArray(middleware) ? 'an array' : typeof middleware
+    throw new TypeError(`expressCompat() takes one middleware function, got ${got}. Wrap each middleware separately.`)
+  }
+  if (middleware.length > 3) {
+    // Express's own rule for telling the two kinds apart. Called as
+    // `(req, res, next)`, an error handler takes `req` for the error and
+    // answers every request with a 500.
+    throw new TypeError(
+      'expressCompat() got an Express error-handling middleware (err, req, res, next). ' +
+        'These are not supported: handle errors with app.onError((err, ctx) => ...) instead.',
+    )
+  }
   return async (ctx: IngeniumContext, next: () => Promise<void>): Promise<void> => {
     const epoch = ctx._epoch
     const enclosing = currentDownstream()
@@ -82,7 +100,8 @@ export function expressCompat(
     /** The request ended without this wrapper; the context is not ours to touch. */
     const isOver = (): boolean => ctx._epoch !== epoch || isOrphaned(enclosing)
     const req: IngeniumReqShim = createReqShim(ctx)
-    const res: IngeniumResShim = createResShim(ctx)
+    // One connection for both, as under Node, so a `'close'` reaches listeners on either.
+    const res: IngeniumResShim = createResShim(ctx, req.socket)
     // Cross-link like Express does (some middleware read res.req / req.res).
     res.req = req
     req.res = res
@@ -147,11 +166,26 @@ export function expressCompat(
         if (!res.headersSent && res.writeHead !== IngeniumResShim.prototype.writeHead) {
           res.writeHead(res.statusCode)
         }
-        // Signal a synthetic 'finish' so observers (morgan/on-finished) fire,
-        // without round-tripping the body through `res`.
-        res.headersSent = true
-        if (!res.writableEnded) res.emit('finish')
-        ok()
+        if (res.writableEnded || !hasObservers(res)) {
+          res.headersSent = true
+          ok()
+          return
+        }
+        if (!ctx._written && ctx._statusCode === 200) {
+          // Nothing has answered yet: no route matched, and the 404 or 405 is
+          // written once every middleware has returned. A logger must not
+          // record a 200 that is never sent, so it gets what it gets for a
+          // failed request: a closed connection and no status. (`writeHead`
+          // above ran the header listeners; it did not send anything.)
+          res.headersSent = false
+          ok()
+          res.socket.emit('close')
+          res.destroy()
+          return
+        }
+        // 'finish' (registered above) resolves, without round-tripping the
+        // body through `res`.
+        finishForObservers(res)
       }
 
       const onNext = (err?: unknown): void => {
@@ -205,21 +239,17 @@ function replayResponseThroughRes(ctx: IngeniumContext, res: IngeniumResShim): v
     replayStream(ctx, body.data, res)
     return
   }
+  const data = body.kind === 'string' ? Buffer.from(body.data) : body.kind === 'buffer' ? body.data : null
+  if (data && ctx._statusCode !== 204 && ctx._statusCode !== 304) hintContentLength(res, data.length)
   if (!res.headersSent) res.writeHead(ctx._statusCode)
-  switch (body.kind) {
-    case 'none':
-      // Session middleware still needs its save-on-end, but an unmatched route
-      // must stay a 404.
-      if (!ctx._written) keepResShimUnwritten(res)
-      res.end()
-      break
-    case 'string':
-      res.end(Buffer.from(body.data))
-      break
-    case 'buffer':
-      res.end(body.data)
-      break
+  if (data) {
+    res.end(data)
+    return
   }
+  // Session middleware still needs its save-on-end, but an unmatched route
+  // must stay a 404.
+  if (!ctx._written) keepResShimUnwritten(res)
+  res.end()
 }
 
 /**

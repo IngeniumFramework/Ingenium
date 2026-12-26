@@ -1,7 +1,40 @@
 # ADR 0005: Express compatibility shim — what's in, what's out
 
 ## Status
-Accepted (2026-05-12). **Amended 2026-05-29** — see "Amendment" below.
+Accepted (2026-05-12). **Amended 2026-05-29** and **2026-12-26**, see the
+amendments below.
+
+## Amendment (2026-12-26): the support table decides, and Passport is in
+Which middleware works is no longer settled by the lists in this document. It
+is settled by [`docs/express-middleware-support.md`](../express-middleware-support.md):
+one row per package and version, each backed by a test that mounts the same
+stack on a real Express app and on Ingenium through the shim, sends both the
+same requests and compares the replies. A row says "works", "works with a
+caveat" or "not supported", and a caveat is pinned by a test of its own.
+
+Comparing with Express moved three things:
+
+- **Passport is in the supported set** (`passport-local` with
+  `express-session`, `passport-jwt`, and a redirecting strategy). The original
+  decision expected that bridging `req.login` would need strategy plumbing to be
+  rewritten. What actually broke it was smaller: every `expressCompat()` call
+  copied `ctx.state` onto a `req` of its own, while `express-session` keeps the
+  `req` it was given and assigns the regenerated session to it. State is now
+  shared between `ctx.state` and every `req` of a request instead of copied.
+  That is a fix to `express-session`, which was already in, and Passport came
+  with it.
+- **`req.params` exists**, as a copy of `ctx.params`. Middleware in front of a
+  route reads it (`express-validator`'s `param()`), and it is not one of the
+  internals listed under "Decision".
+- **Error-handling middleware is refused when it is wrapped.** It was never
+  supported; it used to answer every request with a 500.
+
+The line itself has not moved. This is a middleware shim, not Express: when a
+fix would need the shim to act as Express's router or app, the limit is
+documented in the table instead. That covers stripping a mount path from
+`req.url` (`req.baseUrl`), carrying a rewritten `req.method`, `req.url`,
+`req.query` or `req.params` into the context, `req.app` settings, `res.locals`,
+and the Express response helpers the shim does not have.
 
 ## Amendment (2026-05-29): real-stream shims widen the "in" set
 The original decision drew the line at *stateless wrappers* and pushed
