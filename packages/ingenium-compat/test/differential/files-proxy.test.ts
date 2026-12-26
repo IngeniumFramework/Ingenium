@@ -10,7 +10,8 @@ import { join } from 'node:path'
 import express from 'express'
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import type { ExpressMiddleware } from '../../src/index.ts'
+import { expressCompat, type ExpressMiddleware } from '../../src/index.ts'
+import { boot, send } from '../harness.ts'
 import { bootPair, type Route } from './pair.ts'
 
 const require = createRequire(import.meta.url)
@@ -93,6 +94,30 @@ describe.each([
     const both = await pair.send('/assets/a.txt')
     expect(both.express.status).toBe(200)
     expect(both.ingenium.status).toBe(404)
+  })
+
+  it('mounted under a prefix, it works when the app strips the prefix itself', async () => {
+    const files = make(root)
+    // Express does this for every `app.use(path, mw)`; here the app has to.
+    const mounted: ExpressMiddleware = (req, res, next) => {
+      const url = req.url
+      req.url = url.slice('/assets'.length) || '/'
+      files(req, res, (err?: unknown) => {
+        req.url = url
+        next(err)
+      })
+    }
+    const port = await boot((app) => {
+      app.use('/assets', expressCompat(mounted))
+      app.get('/route', () => 'route')
+    })
+    const file = await send(port, '/assets/a.txt')
+    expect([file.status, file.body.toString()]).toEqual([200, 'hello world'])
+    // The redirect to a directory is built from req.originalUrl, which is whole.
+    const dir = await send(port, '/assets/docs')
+    expect([dir.status, dir.headers.location]).toEqual([301, '/assets/docs/'])
+    expect((await send(port, '/assets/none.txt')).status).toBe(404)
+    expect((await send(port, '/route')).body.toString()).toBe('route')
   })
 })
 

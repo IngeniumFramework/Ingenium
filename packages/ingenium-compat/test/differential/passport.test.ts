@@ -184,6 +184,14 @@ describe('passport with passport-local and express-session', () => {
     expect(json(await agent.same('/private', { mask: maskSid }))).toEqual({ authenticated: true, user: { id: '1', name: 'ada' } })
   })
 
+  it('caveat: res.redirect() sends the status and Location, without the body Express adds', async () => {
+    const pair = await bootPair(app)
+    const both = await pair.send('/login', { method: 'POST', headers: form, body: 'username=ada&password=lovelace' })
+    for (const reply of [both.express, both.ingenium]) expect([reply.status, reply.headers.location]).toEqual([302, '/me'])
+    expect([both.express.body.toString(), both.express.headers.vary]).toEqual(['Found. Redirecting to /me', 'Accept'])
+    expect([both.ingenium.body.toString(), both.ingenium.headers.vary]).toEqual(['', undefined])
+  })
+
   it('failed login: redirect, failure message in the session, no user', async () => {
     const agent = (await bootPair(app)).agent()
     const r = await login(agent, 'ada', 'wrong')
