@@ -64,12 +64,14 @@ has the details.
 - **`ingenium-compat`: `expressCompat()` throws a `TypeError`** for an error-handling middleware (four arguments) or a value that is not a function. Both used to answer every request with 500. Use `app.onError` for error handling.
 - **`ingenium-compat`: responses of wrapped middleware match Express more closely.** `res.set('Content-Type', ...)` and `res.type()` add the charset Express adds, `res.send(Buffer)` has a default type, 204 and 304 replies carry no `Content-Type`, and `res.redirect()` sends Express's redirect page and escapes `Location` the same way.
 - `ingenium-compat`: http-errors 5xx statuses are kept (`connect-timeout` answers 503, not 500). Loggers record no status for failed or unmatched requests instead of a wrong 200. `IngeniumCompatWarning` also fires for a rewritten `req.params`, and a `ctx.state.params` key is no longer put on `req`.
+- **`ctx.set()` refuses a header value that Node cannot send**: a control character, or one outside Latin-1 such as `✓`. It throws `IngeniumHeaderInjectionError` where the header is set. Until now the handler finished, Node refused the response, and the client got a bare 500 while hooks and logs had recorded the handler's status. Encode such values, for example with `encodeURIComponent`.
 - An app that registers `accessLog()`, `observeRequests()` or `tracing()` leaves the dispatch fast path, as an app with hooks does. Other apps are not affected.
 - `ingenium-cli`: an option that belongs to another command, as in `ingenium new x --write`, is an error (exit 2) instead of being ignored.
 - The package description no longer compares throughput with Hono and Fastify. The repo publishes no benchmark numbers.
 
 ### Fixed
 
+- **Validators that answer with a promise.** `ctx.body.json(schema)` with an `async parse()` that rejects answered 500 instead of 422. A Standard Schema promise from another realm (a `vm` context) was read as a finished result, and its issues were ignored.
 - **Types: `ctx.params` for a path with a literal segment after the last param.** On `/orgs/:org/users` the verbs typed `ctx.params.org` as `string | undefined`.
 - `ingenium-compat`: Passport session logins and `session.regenerate()` were lost, because each wrapped middleware had its own copy of the request state. State is now shared between `ctx.state` and `req`.
 - `ingenium-compat`: `body-parser` 2.x, and so Express 5's `express.json()`, skipped every body. `cookie-session` never set its cookie. `express-validator` `param()` always failed (`req.params` added). `http-proxy-middleware` failed on `req.connection`.
@@ -77,6 +79,7 @@ has the details.
 
 ### Known limits
 
+- **A middleware that decides from `ctx.path` by hand can be bypassed with a doubled slash.** `//admin/x` reaches the route `/admin/x`, while `ctx.path.startsWith('/admin')` is false for it. This is not new in 0.0.8. Guards mounted on a prefix (`app.use('/admin', guard)`, scopes, mounted routers) are not affected. See [Guard by prefix](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/routing.md#guard-by-prefix-not-by-reading-the-path).
 - No middleware sees the final status of a request that no route answers: the 404 or 405 is decided after the middleware chain returns. `accessLog()` and `observeRequests()` see it; plain middleware and wrapped Express loggers do not.
 - `ingenium migrate` writes a helper file, `express-bridge`, into the project for what the shim does not do itself. It is not updated by `npm update`.
 - The typed client's error results are `unknown`, and its result types rest on trusting the server unless `validateResponse` is on.

@@ -144,7 +144,7 @@ ctx.status(201).set('x-trace-id', 'abc')
 
 ### `set(name: string, value: string | string[]): this`
 
-Set a response header. Header names are stored lowercased internally for case-insensitive lookup. A name or value with a line break throws `IngeniumHeaderInjectionError` (500).
+Set a response header. Header names are stored lowercased internally for case-insensitive lookup. A name or value with a line break throws `IngeniumHeaderInjectionError` (500). So does a value with any other character Node cannot send in a header: a control character, or one outside Latin-1.
 
 ### `setHeader(name: string, value: string | string[]): this`
 

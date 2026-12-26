@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { IngeniumBody, type ParseSchema, type SafeParseSchema } from './body.ts'
 import { makeIngeniumCookies, type IngeniumCookies } from './cookies.ts'
 import { isStandardSchema, type StandardIssue, type StandardSchemaV1 } from '../schema/standard.ts'
+import { isThenable } from '../schema/validate.ts'
 import type { HttpMethod } from '../router/types.ts'
 import type { QueueRegistry } from '../jobs/registry.ts'
 import type { JobHandle } from '../jobs/types.ts'
@@ -76,27 +77,37 @@ function assertHeaderNameSafe(name: string): void {
 }
 
 /**
- * Reject header VALUES containing CR or LF. Accepts a single string or an
- * array — the array form checks each element. `undefined` is allowed (some
- * call sites pass through optionals); empty string is allowed (legitimate).
+ * What Node refuses in a header value when it writes the response: anything
+ * outside tab, printable ASCII and Latin-1. Checked here as well, because at
+ * that point the handler has returned: the client got a bare 500 from the
+ * transport while hooks and the access log had recorded the handler's status.
+ */
+const UNSENDABLE_HEADER_CHAR_RE = /[^\t\x20-\x7e\x80-\xff]/
+
+function assertOneHeaderValueSafe(label: string, v: unknown): void {
+  if (typeof v !== 'string') return
+  if (CRLF_RE.test(v)) {
+    throw new IngeniumHeaderInjectionError(`Header value contains CR/LF (possible header injection): ${label}`)
+  }
+  if (UNSENDABLE_HEADER_CHAR_RE.test(v)) {
+    throw new IngeniumHeaderInjectionError(
+      `Header value contains a character that cannot be sent (control character, or outside Latin-1): ${label}`,
+    )
+  }
+}
+
+/**
+ * Reject header VALUES that would split the response or that Node cannot
+ * send. Accepts a single string or an array, checking each element.
+ * `undefined` is allowed (some call sites pass through optionals); an empty
+ * string is allowed (legitimate).
  */
 function assertHeaderValueSafe(name: string, value: string | string[]): void {
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      const v = value[i]
-      if (typeof v === 'string' && CRLF_RE.test(v)) {
-        throw new IngeniumHeaderInjectionError(
-          `Header value contains CR/LF (possible header injection): ${name}[${i}]`,
-        )
-      }
-    }
+    for (let i = 0; i < value.length; i++) assertOneHeaderValueSafe(`${name}[${i}]`, value[i])
     return
   }
-  if (typeof value === 'string' && CRLF_RE.test(value)) {
-    throw new IngeniumHeaderInjectionError(
-      `Header value contains CR/LF (possible header injection): ${name}`,
-    )
-  }
+  assertOneHeaderValueSafe(name, value)
 }
 
 /**
@@ -244,7 +255,9 @@ function makeIngeniumQuery(raw: string): IngeniumQuery {
         const maybe = schema['~standard'].validate(input)
         // Query parsing is synchronous — async validators are still accepted
         // but throw a clearer error than awaiting at the wire would.
-        if (maybe instanceof Promise) {
+        if (isThenable(maybe)) {
+          // Its rejection has no one to report to.
+          maybe.then(undefined, () => {})
           throw new IngeniumValidationError({
             _: 'async Standard Schema validators are not supported on ctx.query.parse (use ctx.body.json for async)',
           })
@@ -367,6 +380,12 @@ export class IngeniumContext<Params = Record<string, string>> {
    * route's schema.
    */
   _responseFilter: ResponseFilter | null = null
+  /**
+   * @internal The status under which `_responseFilter` last judged a body, 0
+   * for none. A handler can set another status after `ctx.json()`; the route
+   * wrapper compares the two when the handler is done.
+   */
+  _judgedStatus = 0
   /** Free-form per-request state for plugins/middleware (e.g. `ctx.user = ...`). */
   state: Record<string, unknown> = Object.create(null) as Record<string, unknown>
 
@@ -584,6 +603,16 @@ export class IngeniumContext<Params = Record<string, string>> {
   get written(): boolean {
     return this._written
   }
+  /**
+   * `written` was a free name until 0.0.8, and an app may use it for a flag of
+   * its own. Assigning to a getter without a setter throws, which would have
+   * turned every request of such an app into a 500. The assignment makes an
+   * own property that shadows the getter, as it always did; the pool drops a
+   * context that carries one.
+   */
+  set written(value: boolean) {
+    Object.defineProperty(this, 'written', { value, writable: true, enumerable: true, configurable: true })
+  }
 
   /** Set the HTTP status code. Returns `this` for chaining. */
   status(code: number): this {
@@ -663,7 +692,10 @@ export class IngeniumContext<Params = Record<string, string>> {
   redirect(location: string, status = 302): void {
     this._warnDoubleWrite('redirect')
     const target = String(location)
-    assertHeaderValueSafe('location', target)
+    // Line breaks only: what else Node would refuse is escaped just below.
+    if (CRLF_RE.test(target)) {
+      throw new IngeniumHeaderInjectionError('Header value contains CR/LF (possible header injection): location')
+    }
     // The Buffer round trip replaces lone surrogates, which make encodeURIComponent throw.
     this._headers.location = target.replace(NON_URL_CHARS_RE, (chars) =>
       encodeURIComponent(Buffer.from(chars, 'utf8').toString('utf8')),
@@ -800,8 +832,6 @@ export class IngeniumContext<Params = Record<string, string>> {
    * `If-None-Match` matches the computed tag, short-circuits to 304.
    */
   jsonWithEtag(body: unknown, opts?: JsonEtagOptions): void {
-    // Writes the body itself, so it needs the same check as `json()`.
-    if (this._responseFilter !== null) body = this._responseFilter(this as IngeniumContext, opts?.status ?? 200, body)
     respondJsonWithEtag(this, body, opts)
   }
 
@@ -848,6 +878,7 @@ export class IngeniumContext<Params = Record<string, string>> {
     this._lazy = null
     this.valid = EMPTY_VALID
     this._responseFilter = null
+    this._judgedStatus = 0
     this.body._reset()
   }
 }

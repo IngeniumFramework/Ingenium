@@ -576,6 +576,8 @@ app.get('/', () => 'hello')
 
 This is the Koa model. The response is buffered on `ctx` until the chain finishes, so headers can still be set after `await next()`. `app.before(fn)` and `app.after(fn)` are shorthands for filters that never need to call `next()`.
 
+**Guard by prefix, not by reading the path.** `ctx.path` is the path as the client sent it, and the router is more lenient than a string comparison: `//admin/x` reaches the route `/admin/x`. A middleware that decides with `ctx.path.startsWith('/admin')` can be bypassed that way. `app.use('/admin', guard)` and `app.scope('/admin', ...)` hold for every spelling the router accepts. See [routing.md](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/api/routing.md#guard-by-prefix-not-by-reading-the-path).
+
 ### Body parsing
 
 ```ts

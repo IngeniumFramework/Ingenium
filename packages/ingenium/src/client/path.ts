@@ -1,28 +1,59 @@
 /**
- * Remove `(regex)` groups from a route pattern. The regex may contain '/',
- * ':' and '*', as in `:file([^/]+)`, so it has to go before the pattern is
- * split into segments. Nested groups and escaped parentheses are skipped.
+ * Split a route pattern into segments exactly as the server's router does
+ * (`splitPattern` in `router/trie.ts`; a test holds the two together). A
+ * constraint may contain '/', and inside it an escape, a character class and
+ * nested groups each change what the next ')' means. A simpler scan read
+ * `:tag([(a-z]+)/purge` as one segment and called another endpoint.
+ *
+ * A copy and not an import: the router module is not written for browsers.
  */
-function stripConstraints(pattern: string): string {
-  let out = ''
+export function splitPattern(path: string): string[] {
+  const out: string[] = []
   let depth = 0
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!
-    if (depth > 0 && ch === '\\') {
-      i++
+  let inClass = false
+  let current = ''
+  for (let i = 0; i < path.length; i++) {
+    const c = path[i]!
+    // Only a param segment can open a group: '(' elsewhere is literal text.
+    if (depth === 0) {
+      if (c === '/') {
+        out.push(current)
+        current = ''
+        continue
+      }
+      if (c === '(' && current[0] === ':') depth = 1
+    } else if (c === '\\') {
+      current += c + (path[++i] ?? '')
       continue
-    }
-    if (ch === '(') {
+    } else if (inClass) {
+      if (c === ']') inClass = false
+    } else if (c === '[') {
+      inClass = true
+    } else if (c === '(') {
       depth++
-      continue
-    }
-    if (ch === ')' && depth > 0) {
+    } else if (c === ')') {
       depth--
-      continue
     }
-    if (depth === 0) out += ch
+    current += c
   }
+  // An unbalanced group is not a group: the router falls back to a plain split.
+  if (depth !== 0) return path.split('/')
+  out.push(current)
   return out
+}
+
+/** The name of a `:param` segment, as the router's `parseParamSegment` reads it. */
+function paramName(pattern: string, segment: string): { name: string; optional: boolean } {
+  let body = segment.slice(1)
+  const optional = body.endsWith('?')
+  if (optional) body = body.slice(0, -1)
+  const open = body.indexOf('(')
+  if (open !== -1 && body.endsWith(')')) return { name: body.slice(0, open), optional }
+  if (open !== -1 || body.includes(')')) {
+    // The server refuses to register this pattern, so there is no route to call.
+    throw new TypeError(`${pattern}: a constraint must be the last thing in its segment`)
+  }
+  return { name: body, optional }
 }
 
 function encodeSegment(pattern: string, name: string, value: unknown): string {
@@ -47,13 +78,11 @@ function encodeSegment(pattern: string, name: string, value: unknown): string {
  * marker counts only at the start of a segment.
  */
 export function buildPath(pattern: string, params: Readonly<Record<string, unknown>> | undefined): string {
-  const stripped = stripConstraints(pattern)
   const out: string[] = []
-  for (const segment of stripped.split('/')) {
+  for (const segment of splitPattern(pattern)) {
     if (segment.length === 0) continue
     if (segment[0] === ':') {
-      const optional = segment.endsWith('?')
-      const name = optional ? segment.slice(1, -1) : segment.slice(1)
+      const { name, optional } = paramName(pattern, segment)
       const value = params?.[name]
       if (value === undefined || value === null) {
         if (optional) continue

@@ -50,27 +50,60 @@ function fromStandard<T>(result: { issues?: ReadonlyArray<StandardIssue> | undef
 export function runValidator<T>(
   schema: AnyValidator<T>,
   input: unknown,
-): ValidationOutcome<T> | Promise<ValidationOutcome<T>> {
+): ValidationOutcome<T> | PromiseLike<ValidationOutcome<T>> {
   if (isStandardSchema(schema)) {
     const maybe = schema['~standard'].validate(input)
-    if (maybe instanceof Promise) return maybe.then((r) => fromStandard<T>(r as { issues?: ReadonlyArray<StandardIssue>; value?: T }))
-    return fromStandard<T>(maybe as { issues?: ReadonlyArray<StandardIssue>; value?: T })
+    if (isThenable(maybe)) return maybe.then((r) => fromStandard<T>(r as StandardShape<T>))
+    return fromStandard<T>(maybe as StandardShape<T>)
   }
   if (typeof (schema as SafeParseSchema<T>).safeParse === 'function') {
-    const result = (schema as SafeParseSchema<T>).safeParse(input)
-    if (result.success) return { ok: true, value: result.data }
-    const fields: Record<string, string> = {}
-    for (const issue of result.error.issues) fields[issue.path.join('.') || '_'] = issue.message
-    return { ok: false, fields }
+    const result = (schema as SafeParseSchema<T>).safeParse(input) as unknown
+    if (isThenable(result)) return result.then((r) => fromSafeParse<T>(r as SafeParseShape<T>))
+    return fromSafeParse<T>(result as SafeParseShape<T>)
   }
   try {
-    return { ok: true, value: (schema as ParseSchema<T>).parse(input) }
+    const value = (schema as ParseSchema<T>).parse(input) as unknown
+    // An `async parse()` hands back a promise. Passed on as the value, the
+    // handler would run with a promise for input and the rejection would go
+    // unhandled: validation skipped, with no error.
+    if (isThenable(value)) {
+      return value.then(
+        (v): ValidationOutcome<T> => ({ ok: true, value: v as T }),
+        (err): ValidationOutcome<T> => fromThrown(err),
+      )
+    }
+    return { ok: true, value: value as T }
   } catch (err) {
-    // What a schema throws is its validation message. A TypeError or
-    // ReferenceError is a bug inside the schema, and its text describes the
-    // app's code, so production keeps that one back.
-    const bug = err instanceof TypeError || err instanceof ReferenceError
-    const message = bug && !IS_DEV ? undefined : (err as Error | undefined)?.message
-    return { ok: false, fields: { _: message || 'validation failed' } }
+    return fromThrown(err)
   }
+}
+
+type StandardShape<T> = { issues?: ReadonlyArray<StandardIssue>; value?: T }
+type SafeParseShape<T> =
+  | { success: true; data: T }
+  | { success: false; error: { issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; message: string }> } }
+
+/**
+ * Not `instanceof Promise`: a promise from another realm (a `vm` context, a
+ * validator bundled with its own globals) is not an instance of this realm's
+ * `Promise`, and was read as a finished result without issues.
+ */
+export function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return v !== null && (typeof v === 'object' || typeof v === 'function') && typeof (v as { then?: unknown }).then === 'function'
+}
+
+function fromSafeParse<T>(result: SafeParseShape<T>): ValidationOutcome<T> {
+  if (result.success) return { ok: true, value: result.data }
+  const fields: Record<string, string> = {}
+  for (const issue of result.error.issues) fields[issue.path.join('.') || '_'] = issue.message
+  return { ok: false, fields }
+}
+
+function fromThrown(err: unknown): ValidationOutcome<never> {
+  // What a schema throws is its validation message. A TypeError or
+  // ReferenceError is a bug inside the schema, and its text describes the
+  // app's code, so production keeps that one back.
+  const bug = err instanceof TypeError || err instanceof ReferenceError
+  const message = bug && !IS_DEV ? undefined : (err as Error | undefined)?.message
+  return { ok: false, fields: { _: message || 'validation failed' } }
 }
