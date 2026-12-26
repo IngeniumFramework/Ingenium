@@ -315,6 +315,13 @@ export class IngeniumContext<Params = Record<string, string>> {
   rawQuery = ''
   /** Route params, written at trie-match time. */
   params: Params = EMPTY_PARAMS as unknown as Params
+  /**
+   * @internal Pattern of the route that matched, as registered (`/users/:id`),
+   * or `null` when none did. Written only in apps that have a request observer
+   * (`observeRequests`, `accessLog`), which report it instead of the raw path:
+   * a path holds ids, a pattern is one of a fixed set. See ADR 0010.
+   */
+  _route: string | null = null
   /** Lowercased request headers (Node convention). */
   headers: IncomingHttpHeaders = {}
   /** Lazy body accessor. */
@@ -774,6 +781,7 @@ export class IngeniumContext<Params = Record<string, string>> {
     this.path = '/'
     this.rawQuery = ''
     this.params = EMPTY_PARAMS as unknown as Params
+    this._route = null
     this.headers = {}
     this._query = null
     this._cookies = null
