@@ -42,6 +42,8 @@ export interface ModuleInfo {
   isTs: boolean
   eol: string
   syntaxErrors: { line: number; message: string }[]
+  /** The file parses, and the tool still could not work with it (too deep, or a failure of its own). */
+  unanalysable: boolean
   imports: Map<string, ImportBinding>
   /** Every `express()`, `Router()` and their Ingenium counterparts that is given a name. */
   bindings: FrameworkBinding[]
@@ -111,6 +113,41 @@ function requireStatement(ts: TypeScript, declaration: TS.VariableDeclaration): 
   return ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent) ? statement : undefined
 }
 
+/**
+ * How deep the syntax tree of a file may go. Every walk in this command is
+ * recursive; `'a' + 'a' + ...` with two thousand terms is two thousand levels
+ * and ends in a stack overflow. Hand-written code stays far below this.
+ */
+const MAX_DEPTH = 600
+
+class TooDeep extends Error {}
+
+/**
+ * Stands in for a file that could not be read into a tree. It carries a
+ * "syntax error", which is what makes every later step leave the file alone
+ * and makes files that import from it treat what they import as unknown.
+ */
+export function unreadable(ts: TypeScript, rel: string, text: string, why: string): ModuleInfo {
+  return {
+    rel,
+    text,
+    sf: ts.createSourceFile(rel, '', ts.ScriptTarget.Latest, true),
+    isTs: TS_EXTENSIONS.has(extensionOf(rel)),
+    eol: '\n',
+    syntaxErrors: [{ line: 1, message: why }],
+    unanalysable: true,
+    imports: new Map(),
+    bindings: [],
+    bindingOf: () => undefined,
+    isLocal: () => false,
+    functions: new Map(),
+    constants: new Map(),
+    defaultExport: undefined,
+    namedExports: new Map(),
+    identifiers: new Set(),
+  }
+}
+
 export function parseModule(ts: TypeScript, rel: string, text: string): ModuleInfo {
   const ext = extensionOf(rel)
   const isTs = TS_EXTENSIONS.has(ext)
@@ -135,6 +172,7 @@ export function parseModule(ts: TypeScript, rel: string, text: string): ModuleIn
       line: sf.getLineAndCharacterOfPosition(d.start).line + 1,
       message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
     })),
+    unanalysable: false,
     imports: new Map(),
     bindings: [],
     bindingOf: () => undefined,
@@ -148,6 +186,7 @@ export function parseModule(ts: TypeScript, rel: string, text: string): ModuleIn
   if (module.syntaxErrors.length > 0) return module
 
   const declaredTwice = new Set<string>()
+  const reassigned = new Set<string>()
   const pendingCreations: {
     id: TS.Identifier
     value: TS.Expression
@@ -203,8 +242,21 @@ export function parseModule(ts: TypeScript, rel: string, text: string): ModuleIn
     module.imports.set(binding.local, binding)
   }
 
+  let depth = 0
   const visit = (node: TS.Node): void => {
+    if (depth > MAX_DEPTH) throw new TooDeep()
     if (ts.isIdentifier(node)) module.identifiers.add(node.text)
+    // `x = ...`, `x += ...`, `x++`: what the name holds later is not what it was declared with.
+    if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left)) {
+      const op = node.operatorToken.kind
+      if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
+        reassigned.add(node.left.text)
+    } else if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      ts.isIdentifier(node.operand)
+    ) {
+      reassigned.add(node.operand.text)
+    }
 
     if (ts.isVariableDeclaration(node)) {
       const list = node.parent
@@ -330,11 +382,21 @@ export function parseModule(ts: TypeScript, rel: string, text: string): ModuleIn
     }
 
     collectExport(ts, module, node)
+    depth++
     ts.forEachChild(node, visit)
+    depth--
   }
-  visit(sf)
+  try {
+    visit(sf)
+  } catch (err) {
+    // Too deep for the walks of this command (a generated file, a thousand
+    // strings added up). The stack may also give out before the count does.
+    if (!(err instanceof TooDeep) && !(err instanceof RangeError)) throw err
+    return unreadable(ts, rel, text, `it is nested more than ${MAX_DEPTH} levels deep`)
+  }
 
-  for (const name of declaredTwice) {
+  // A function or value behind a name that is assigned again is not known by that name.
+  for (const name of [...declaredTwice, ...reassigned]) {
     module.functions.delete(name)
     module.constants.delete(name)
   }

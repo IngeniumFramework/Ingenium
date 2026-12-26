@@ -29,19 +29,21 @@ import {
   type ModuleInfo,
 } from './source.ts'
 import { wrapperName } from './scan.ts'
+import {
+  bindingAt as findBinding,
+  importedValue as findImported,
+  literalPath as readLiteralPath,
+  registrationsOf,
+  requiredExport,
+  VERBS,
+  type Project,
+  type Registration,
+} from './survey.ts'
 import type { Edit } from './text.ts'
 import type { TypeScript } from './typescript.ts'
 
 /** Stands in for the import path of the bridge until every file is planned and its place is known. */
 export const BRIDGE_SPECIFIER = '\u0000express-bridge\u0000'
-
-export interface Project {
-  ts: TypeScript
-  modules: Map<string, ModuleInfo>
-  /** Maps a relative import to a file of the project, or `'outside'` when it leaves the target folder. */
-  resolve(fromRel: string, specifier: string): string | 'outside' | undefined
-  expressMajor: number | undefined
-}
 
 export type TableEntry =
   | { kind: 'route'; path: string; line: number }
@@ -57,6 +59,14 @@ export interface ModulePlan {
   counts: { bindings: number; routes: number; middleware: number; errorHandlers: number; fallbacks: number }
   /** Functions whose body was judged here; the shape-based scan skips them. */
   judged: Set<TS.Node>
+  /**
+   * Apps and routers that are given something in `use()` the tool cannot
+   * read. What is behind it may be an Express router. Left on a converted app
+   * it would be called as Ingenium middleware and run its own guards and
+   * handlers against a context they were not written for, so the app is not
+   * converted at all. The caller plans again with these kept Express.
+   */
+  pins: { binding: FrameworkBinding; reason: string }[]
   /** Names this file registers routes or middleware on. */
   receivers: Set<string>
   /** A `use()` after the routes that always answers: the app's own 404. */
@@ -80,9 +90,8 @@ export interface ModulePlan {
   }
 }
 
-const VERBS: ReadonlySet<string> = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options'])
-/** Calls that return the app or router in both frameworks, so a chain can continue. */
-const CHAINABLE: ReadonlySet<string> = new Set([...VERBS, 'use'])
+/** Packages whose one export wraps a handler and does nothing but forward its rejection to `next()`. */
+const TRANSPARENT_WRAPPERS: ReadonlySet<string> = new Set(['express-async-handler'])
 const BODY_PARSERS: ReadonlySet<string> = new Set(['json', 'urlencoded', 'raw', 'text'])
 const BUILTINS: ReadonlySet<string> = new Set([...BODY_PARSERS, 'static'])
 
@@ -96,19 +105,11 @@ type Classified =
   | { kind: 'package'; name: string }
   | { kind: 'builtin'; name: string; call: TS.CallExpression }
   | { kind: 'wrapped'; wrapper: string }
+  /** `...handlers`: how many there are is only known at run time. */
+  | { kind: 'spread' }
+  /** A list of handlers behind a name: the tool wraps what it can see in the call. */
+  | { kind: 'array' }
   | { kind: 'opaque'; why: string }
-
-interface Registration {
-  binding: FrameworkBinding
-  /** The binding lives in another file and is imported here. */
-  imported: boolean
-  method: string
-  call: TS.CallExpression
-  /** For `app.route('/x').get(...)`: the argument of `route()`. */
-  routePath: TS.Expression | undefined
-  inRoute: boolean
-  viaChain: boolean
-}
 
 interface Item {
   node: TS.Expression
@@ -153,27 +154,6 @@ function mountsOverlap(a: string | undefined, b: string): boolean {
   return true
 }
 
-/** `/users/:id/` and `/Users/:userId` are the same route to both routers. */
-function routeKey(method: string, path: string): string {
-  return `${method.toUpperCase()} /${segments(path)
-    .map((s) => (s.startsWith(':') ? ':' : s))
-    .join('/')}`
-}
-
-/** Would `pattern` (registered first) have answered a request that `path` is written for? */
-function shadowedBy(pattern: string, path: string): boolean {
-  const [p, r] = [segments(pattern), segments(path)]
-  if (p.length !== r.length) return false
-  let differs = false
-  for (let i = 0; i < p.length; i++) {
-    if (p[i] === r[i]) continue
-    if (!p[i]!.startsWith(':')) return false
-    // A param in the earlier route where the later one is literal.
-    if (!r[i]!.startsWith(':')) differs = true
-  }
-  return differs
-}
-
 function parseBytes(node: TS.Expression | undefined, ts: TypeScript): number | undefined {
   if (node === undefined) return undefined
   if (ts.isNumericLiteral(node)) return Number(node.text)
@@ -194,6 +174,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     importStyle: 'cjs',
     counts: { bindings: 0, routes: 0, middleware: 0, errorHandlers: 0, fallbacks: 0 },
     judged: new Set(),
+    pins: [],
     receivers: new Set(),
     hasCatchAll: false,
     packages: new Set(),
@@ -266,25 +247,8 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
 
   // ───── Who is what ───────────────────────────────────────────────────────
 
-  /** The export of another project file that a local name stands for. */
-  const importedValue = (
-    from: ModuleInfo,
-    name: string,
-  ): { module: ModuleInfo; node: TS.Node } | 'outside' | undefined => {
-    const binding = from.imports.get(name)
-    if (binding === undefined || !binding.source.startsWith('.')) return undefined
-    const target = project.resolve(from.rel, binding.source)
-    if (target === 'outside') return 'outside'
-    const other = target === undefined ? undefined : project.modules.get(target)
-    if (other === undefined) return undefined
-    const node =
-      binding.imported === 'default'
-        ? other.defaultExport
-        : binding.imported === '*'
-          ? undefined
-          : (other.namedExports.get(binding.imported) ?? undefined)
-    return node === undefined ? undefined : { module: other, node }
-  }
+  const importedValue = (from: ModuleInfo, name: string): ReturnType<typeof findImported> =>
+    findImported(project, from, name)
 
   /** The file a relative import leads to, when that file has syntax errors. */
   const brokenImport = (from: ModuleInfo, specifier: string): string | undefined => {
@@ -293,22 +257,8 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     return (project.modules.get(target)?.syntaxErrors.length ?? 0) > 0 ? target : undefined
   }
 
-  /**
-   * The app or router a name stands for, here or in the file it is imported
-   * from. A local declaration of the same name hides an import.
-   */
-  const bindingAt = (
-    from: ModuleInfo,
-    id: TS.Identifier,
-    depth = 0,
-  ): { binding: FrameworkBinding; module: ModuleInfo } | undefined => {
-    const local = from.bindingOf(id)
-    if (local !== undefined) return { binding: local, module: from }
-    if (depth > 4 || from.isLocal(id)) return undefined
-    const value = importedValue(from, id.text)
-    if (value === undefined || value === 'outside' || !ts.isIdentifier(value.node)) return undefined
-    return bindingAt(value.module, value.node, depth + 1)
-  }
+  const bindingAt = (from: ModuleInfo, id: TS.Identifier): ReturnType<typeof findBinding> =>
+    findBinding(project, from, id)
 
   /** The npm package an expression is rooted at: `multer()` for `upload.single('x')`. */
   const packageOf = (from: ModuleInfo, node: TS.Expression, depth = 0): string | undefined => {
@@ -331,15 +281,33 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
 
   const classify = (from: ModuleInfo, node: TS.Node, depth = 0): Classified => {
     if (depth > 4) return { kind: 'opaque', why: 'it is defined too many steps away' }
+    if (ts.isSpreadElement(node)) return { kind: 'spread' }
     if (isFunctionNode(ts, node)) return { kind: 'function', fn: node, module: from }
     if (!ts.isExpression(node as TS.Expression))
       return { kind: 'opaque', why: 'it is not an expression the tool can read' }
     const value = unwrap(ts, node as TS.Expression)
     if (isFunctionNode(ts, value)) return { kind: 'function', fn: value, module: from }
+    if (ts.isArrayLiteralExpression(value)) return { kind: 'array' }
+
+    // `app.use('/users', require('./routes/users'))`: the file, required in place.
+    const inPlace = requiredExport(project, from, value)
+    if (inPlace === 'outside')
+      return { kind: 'opaque', why: 'it is required from outside the folder being migrated' }
+    if (inPlace !== undefined) return classify(inPlace.module, inPlace.node, depth + 1)
 
     if (ts.isCallExpression(value)) {
       const wrapper = wrapperName(ts, from, value)
       if (wrapper !== undefined) return { kind: 'wrapped', wrapper }
+      // asyncHandler(fn) calls fn and passes a rejection to next(): the function inside is what runs.
+      const inner = value.arguments[0]
+      if (
+        value.arguments.length === 1 &&
+        inner !== undefined &&
+        TRANSPARENT_WRAPPERS.has(packageOf(from, unwrap(ts, value.expression)) ?? '')
+      ) {
+        const wrapped = classify(from, inner, depth + 1)
+        if (wrapped.kind === 'function') return wrapped
+      }
       const member = expressMember(ts, from, unwrap(ts, value.expression))
       if (member !== undefined && BUILTINS.has(member)) return { kind: 'builtin', name: member, call: value }
       if (member !== undefined) return { kind: 'opaque', why: `express.${member}() is called in place` }
@@ -405,69 +373,18 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
 
   // ───── Registrations ─────────────────────────────────────────────────────
 
-  const registrationCache = new Map<TS.CallExpression, Registration | undefined>()
-  const registrationOf = (call: TS.CallExpression): Registration | undefined => {
-    if (registrationCache.has(call)) return registrationCache.get(call)
-    let found: Registration | undefined
-    const callee = call.expression
-    if (ts.isPropertyAccessExpression(callee)) {
-      const object = unwrap(ts, callee.expression)
-      const method = callee.name.text
-      if (ts.isIdentifier(object)) {
-        const owner = bindingAt(module, object)
-        if (owner !== undefined) {
-          plan.receivers.add(object.text)
-          found = {
-            binding: owner.binding,
-            imported: owner.module !== module,
-            method,
-            call,
-            routePath: undefined,
-            inRoute: false,
-            viaChain: false,
-          }
-        }
-      } else if (ts.isCallExpression(object)) {
-        const inner = registrationOf(object)
-        if (inner !== undefined && inner.method === 'route' && !inner.inRoute) {
-          found = { ...inner, method, call, routePath: object.arguments[0], inRoute: true, viaChain: true }
-        } else if (inner !== undefined && inner.inRoute) {
-          found = { ...inner, method, call, viaChain: true }
-        } else if (inner !== undefined && CHAINABLE.has(inner.method)) {
-          found = { ...inner, method, call, routePath: undefined, inRoute: false, viaChain: true }
-        }
-      }
-    }
-    registrationCache.set(call, found)
-    return found
+  const index = registrationsOf(project, module)
+  const registrationOf = index.of
+  const registrations = index.list
+  for (const reg of registrations) {
+    let root: TS.Expression = reg.call.expression
+    while (ts.isCallExpression(root) || ts.isPropertyAccessExpression(root))
+      root = unwrap(ts, root.expression)
+    if (ts.isIdentifier(root)) plan.receivers.add(root.text)
   }
 
-  const registrations: Registration[] = []
-  const collect = (node: TS.Node): void => {
-    if (ts.isCallExpression(node)) {
-      const reg = registrationOf(node)
-      if (reg !== undefined) registrations.push(reg)
-    }
-    ts.forEachChild(node, collect)
-  }
-  collect(module.sf)
-  // Source order of the method name: in `app.use(a).use(b)` the inner call comes first.
-  const position = (reg: Registration): number =>
-    (reg.call.expression as TS.PropertyAccessExpression).name.getStart(module.sf)
-  registrations.sort((a, b) => position(a) - position(b))
-
-  const literalPath = (node: TS.Expression | undefined): string | undefined => {
-    if (node === undefined) return undefined
-    const value = unwrap(ts, node)
-    if (ts.isStringLiteralLike(value)) return value.text
-    if (ts.isIdentifier(value)) {
-      const constant = module.constants.get(value.text)
-      if (constant !== undefined && ts.isStringLiteralLike(unwrap(ts, constant))) {
-        return (unwrap(ts, constant) as TS.StringLiteralLike).text
-      }
-    }
-    return undefined
-  }
+  const literalPath = (node: TS.Expression | undefined): string | undefined =>
+    readLiteralPath(ts, module, node)
 
   /** Is the first argument of `use()` a path rather than a middleware? */
   const looksLikePath = (node: TS.Expression, argCount: number): boolean => {
@@ -523,6 +440,8 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
   const readsRequestPath = (c: Classified): boolean =>
     (c.kind === 'builtin' && c.name === 'static') || (c.kind === 'package' && c.name === 'serve-static')
 
+  const inStatementList = (statement: TS.Statement): boolean => isListOfStatements(ts, statement.parent)
+
   const isErrorItem = (item: Item): boolean =>
     item.classified.kind === 'function' && item.classified.fn.parameters.length === 4
   const isRouterItem = (item: Item): boolean => item.classified.kind === 'router'
@@ -552,8 +471,14 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
       role,
       onRouter,
       expressMajor: project.expressMajor,
+      resolve: (from, callee) => {
+        const target = classify(from, callee)
+        return target.kind === 'function' ? { fn: target.fn, module: target.module } : undefined
+      },
+      trusted: (from, callee) => VERIFIED_MIDDLEWARE.has(packageOf(from, callee) ?? ''),
     })
     plan.judged.add(classified.fn)
+    for (const helper of verdict.alsoRead) plan.judged.add(helper)
     if (verdict.isAsync) plan.facts.asyncHandler = true
     if (verdict.readsQuery) plan.facts.readsQuery = true
     if (verdict.redirects) plan.facts.redirects = true
@@ -569,8 +494,67 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     return source(item.node).split('\n')[0]!.slice(0, 48)
   }
 
+  /**
+   * Functions among the options of a middleware factory run with the request
+   * too: `rateLimit({ skip: (req) => !req.path.startsWith('/login') })`. The
+   * package is trusted to behave behind the shim; what the project hands it
+   * is the project's own code and is read like a handler, for the things
+   * that are not safe to carry over: a decision by the path or the address,
+   * and a change to the request.
+   *
+   * Which parameter is the request is not known (`setHeaders: (res, path)`),
+   * so each of the first three is tried.
+   */
+  const OPTION_CODES = new Set(['PATH_DECISION', 'ADDRESS_DECISION', 'HOSTNAME_DECISION', 'REQ_REWRITE'])
+  const readOptionCallbacks = (item: Item, problems: Finding[]): void => {
+    const read = new Set<TS.Node>()
+    const found = new Set<string>()
+    const callback = (from: ModuleInfo, fn: FunctionNode): void => {
+      if (read.has(fn)) return
+      read.add(fn)
+      for (let position = 0; position < Math.min(fn.parameters.length, 3); position++) {
+        const verdict = analyzeHandler(ts, from, fn, {
+          role: 'middleware',
+          onRouter: false,
+          expressMajor: project.expressMajor,
+          resolve: (inner, callee) => {
+            const target = classify(inner, callee)
+            return target.kind === 'function' ? { fn: target.fn, module: target.module } : undefined
+          },
+          trusted: (inner, callee) => VERIFIED_MIDDLEWARE.has(packageOf(inner, callee) ?? ''),
+          positions: { req: position, res: undefined, next: undefined },
+        })
+        for (const issue of [...verdict.issues, ...verdict.pending.map((entry) => entry.ifPassedOn)]) {
+          const key = `${issue.code} ${issue.file}:${issue.line}`
+          if (!OPTION_CODES.has(issue.code) || found.has(key)) continue
+          found.add(key)
+          problems.push({ ...issue, severity: 'blocker' })
+        }
+      }
+    }
+    const visit = (node: TS.Node, depth: number): void => {
+      if (isFunctionNode(ts, node)) {
+        callback(module, node)
+        return
+      }
+      if (ts.isIdentifier(node) && isValueReference(ts, node)) {
+        const target = classify(module, node)
+        if (target.kind === 'function') callback(target.module, target.fn)
+        else if (depth < 4) {
+          // `const options = { skip: ... }; app.use(rateLimit(options))`
+          const value = module.constants.get(node.text)
+          if (value !== undefined) visit(value, depth + 1)
+        }
+        return
+      }
+      ts.forEachChild(node, (child) => visit(child, depth))
+    }
+    visit(item.node, 0)
+  }
+
   const noteThirdParty = (item: Item, problems: Finding[], notes: Finding[]): void => {
     const c = item.classified
+    if (c.kind === 'package' || c.kind === 'builtin') readOptionCallbacks(item, problems)
     if (c.kind === 'package') {
       plan.packages.add(c.name)
       const unsupported = UNSUPPORTED_MIDDLEWARE[c.name]
@@ -584,12 +568,12 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
           find('difference', 'MIDDLEWARE_CAVEAT', item.node, `${c.name}: ${caveat}`, DOCS.supportTable),
         )
       } else if (!VERIFIED_MIDDLEWARE.has(c.name)) {
-        notes.push(
+        problems.push(
           find(
-            'review',
+            'blocker',
             'UNVERIFIED_MIDDLEWARE',
             item.node,
-            `${c.name} is not in the support table of Express middleware. It is wrapped; test it before you rely on it.`,
+            `${c.name} is not in the support table of Express middleware, so nobody has compared what it does behind the shim with what it does in Express. It is left as it is. If you have checked it, wrap it yourself: expressCompat(${describeItem(item) === c.name ? `${c.name}()` : '...'}).`,
             DOCS.supportTable,
           ),
         )
@@ -627,13 +611,25 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         }
       }
     } else if (c.kind === 'opaque') {
-      notes.push(
+      problems.push(
         find(
-          'review',
+          'blocker',
           'UNVERIFIED_HANDLER',
           item.node,
-          `${describeItem(item)}: wrapped without reading its code (${c.why}). If it uses a part of req or res the shim lacks, it fails at the first request.`,
+          `${describeItem(item)}: the tool could not read this code (${c.why}), so it cannot tell whether it rewrites the request, decides by the path, or uses a part of req or res the shim lacks. It is left as it is.`,
           DOCS.compat,
+        ),
+      )
+    } else if (c.kind === 'spread' || c.kind === 'array') {
+      problems.push(
+        find(
+          'blocker',
+          'HANDLER_LIST',
+          item.node,
+          c.kind === 'spread'
+            ? `${describeItem(item)}: a spread list of handlers. How many there are is only known at run time, and each needs its own wrapper. Write them out in the call.`
+            : `${describeItem(item)} is an array of handlers behind a name. Write the handlers out in the call.`,
+          DOCS.middleware,
         ),
       )
     }
@@ -761,29 +757,88 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     if (binding.framework === 'express' && binding.blocker !== undefined) continue
 
     const onRouter = binding.kind === 'router'
-    const seenRoutes = new Map<string, string>()
-    const earlierRoutes: { method: string; path: string }[] = []
+    // Where each argument of each use() sits among the routes, in the order
+    // the calls run. `app.use('/api', api, notFound)` is three steps, not one.
+    type Phase =
+      /** No route or router it could come after: it runs before the routes in both frameworks. */
+      | 'before'
+      /** After routes, and nothing after it can answer a request: Express only reaches it when no route did. */
+      | 'after'
+      /** After some routes and before something else that answers: Ingenium has no place for it. */
+      | 'between'
+    const phaseOf = new Map<Item, Phase>()
+    /** Error middleware with nothing but error middleware after it. */
+    const lastInLine = new Map<Item, boolean>()
+    /** A router mounted where earlier routes or routers share its path. */
+    const mountedLate = new Map<Item, boolean>()
+    {
+      interface Step {
+        kind: 'route' | 'mount' | 'middleware' | 'error'
+        /** `undefined`: the path could not be read, so it may be anywhere. */
+        path: string | undefined
+        item: Item | undefined
+      }
+      const steps: Step[] = []
+      for (const entry of entries) {
+        if (entry.type === 'route') steps.push({ kind: 'route', path: entry.path, item: undefined })
+        if (entry.type !== 'use') continue
+        const path = entry.pathNode === undefined ? '' : entry.path
+        for (const item of entry.items) {
+          const c = item.classified
+          // A router that stays Express is still something that answers requests.
+          const kind =
+            c.kind === 'router' || c.kind === 'blocked' ? 'mount' : isErrorItem(item) ? 'error' : 'middleware'
+          steps.push({ kind, path, item })
+        }
+      }
+      const overlapsEarlier = (position: number, prefix: string | undefined): boolean =>
+        prefix === undefined ||
+        steps.slice(0, position).some((step) => {
+          if (step.kind === 'route') return routeUnder(step.path, prefix)
+          return step.kind === 'mount' && mountsOverlap(step.path, prefix)
+        })
+      // From the end: a middleware may only wait for "no route answered" when
+      // everything after it waits for the same thing, or is error middleware.
+      let onlyFallbacksAfter = true
+      let onlyErrorsAfter = true
+      for (let position = steps.length - 1; position >= 0; position--) {
+        const step = steps[position]!
+        if (step.kind === 'error') {
+          lastInLine.set(step.item!, onlyErrorsAfter)
+          continue
+        }
+        onlyErrorsAfter = false
+        if (step.kind === 'middleware') {
+          const phase: Phase = !overlapsEarlier(position, step.path)
+            ? 'before'
+            : onlyFallbacksAfter
+              ? 'after'
+              : 'between'
+          phaseOf.set(step.item!, phase)
+          if (phase !== 'after') onlyFallbacksAfter = false
+          continue
+        }
+        if (step.kind === 'mount') mountedLate.set(step.item!, overlapsEarlier(position, step.path))
+        onlyFallbacksAfter = false
+      }
+    }
 
-    const earlierOverlap = (index: number, prefix: string): boolean =>
-      entries.slice(0, index).some((entry) => {
-        if (entry.type === 'route') return routeUnder(entry.path, prefix)
-        if (entry.type !== 'use' || !entry.items.some(isRouterItem)) return false
-        return entry.pathNode === undefined ? true : mountsOverlap(entry.path, prefix)
+    /**
+     * A registration under a path that is not a plain string cannot be left
+     * on a converted app the way other code can. Ingenium reads `*`, a
+     * pattern or an array as text that no request matches, so the functions
+     * registered there would never run, without an error: a guard written as
+     * `app.get('/admin/*', requireAuth)` would be gone. The app stays Express.
+     */
+    const pinForPath = (at: TS.Node, what: string): void => {
+      if (!convert) return
+      plan.pins.push({
+        binding,
+        reason: `${what} at ${module.rel}:${lineOf(module, at)} has a path that is not a plain string (a wildcard, a pattern, an array, a regular expression, a param in a use() path, or a value the tool cannot read). Express, Ingenium and the two major versions of Express each read these differently, and on Ingenium the functions registered there would silently never run. Write the path out as plain strings and run again`,
       })
-    const laterRouteOrMount = (index: number): boolean =>
-      entries
-        .slice(index + 1)
-        .some((entry) => entry.type === 'route' || (entry.type === 'use' && entry.items.some(isRouterItem)))
-    const laterNonError = (index: number): boolean =>
-      entries
-        .slice(index + 1)
-        .some(
-          (entry) =>
-            entry.type === 'route' ||
-            (entry.type === 'use' && entry.items.some((item) => !isErrorItem(item))),
-        )
+    }
 
-    entries.forEach((entry, index) => {
+    entries.forEach((entry) => {
       const { reg } = entry
       const call = reg.call
       const callee = call.expression as TS.PropertyAccessExpression
@@ -851,25 +906,15 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         return
       }
 
-      if (!local && reg.method !== 'listen') {
-        report(
-          'blocker',
-          'CROSS_FILE_REGISTRATION',
-          call,
-          `${receiver}.${reg.method}() is called on an ${binding.kind} that is created in another file. The tool cannot order it against that file's routes, so it is left as it is.`,
-          DOCS.migrate,
-        )
-        for (const item of entry.items)
-          if (item.classified.kind === 'function') plan.judged.add(item.classified.fn)
-        return
-      }
+      // Anything but listen() on an app from another file blocks the app as a whole (survey.ts).
+      if (!local && reg.method !== 'listen') return
 
-      if (entry.type === 'use') return planUse(entry, index)
+      if (entry.type === 'use') return planUse(entry)
       if (entry.type === 'route') return planRoute(entry)
       return planOther(entry)
     })
 
-    function planUse(entry: Entry, index: number): void {
+    function planUse(entry: Entry): void {
       const { reg, items } = entry
       const call = reg.call
       const callee = call.expression as TS.PropertyAccessExpression
@@ -883,24 +928,14 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
       if (items.length === 0)
         block('USE_SHAPE', call, `${receiver}.use() has no middleware argument the tool can read.`)
       if (entry.pathNode !== undefined && entry.path === undefined) {
-        block(
-          'USE_PATH',
-          entry.pathNode,
-          `${receiver}.use(): the path is not a plain string (an array, a pattern, or a value the tool cannot read).`,
-        )
+        pinForPath(entry.pathNode, `${receiver}.use()`)
       } else if (entry.path !== undefined && !PLAIN_MOUNT_PATH.test(entry.path)) {
         // Ingenium mounts a router under a param path and passes the params
         // on. For middleware the bridge would have to strip a prefix it cannot
         // spell, and patterns mean different things to the two routers.
         const paramsOnly = PLAIN_ROUTE_PATH.test(entry.path)
         if (!paramsOnly || !items.every(isRouterItem)) {
-          block(
-            'USE_PATH',
-            entry.pathNode!,
-            paramsOnly
-              ? `${receiver}.use("${entry.path}"): middleware under a path with params. The bridge cannot remove such a path from req.url the way Express does.`
-              : `${receiver}.use("${entry.path}"): the path uses pattern syntax, which Express and Ingenium read differently.`,
-          )
+          pinForPath(entry.pathNode!, `${receiver}.use()`)
         }
       }
       const paramPath = entry.path !== undefined && entry.path.includes(':')
@@ -911,12 +946,32 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
       const decisions: UseDecision[] = []
       for (const item of items) {
         const c = item.classified
-        if (ts.isArrayLiteralExpression(unwrap(ts, item.node))) {
-          block(
-            'USE_SHAPE',
-            item.node,
-            `${receiver}.use() is given an array of handlers; pass them one by one.`,
-          )
+        const unread =
+          c.kind === 'spread' ||
+          c.kind === 'array' ||
+          c.kind === 'opaque' ||
+          c.kind === 'blocked' ||
+          (c.kind === 'package' &&
+            !VERIFIED_MIDDLEWARE.has(c.name) &&
+            UNSUPPORTED_MIDDLEWARE[c.name] === undefined)
+        if (unread && convert) {
+          const what =
+            c.kind === 'spread' || c.kind === 'array'
+              ? `${describeItem(item)}, a list whose length is only known when the code runs`
+              : c.kind === 'blocked'
+                ? `${describeItem(item)}, which stays Express (${c.reason})`
+                : c.kind === 'package'
+                  ? `${c.name}, a package that is not in the support table of Express middleware`
+                  : c.kind === 'opaque'
+                    ? `${describeItem(item)} (${c.why})`
+                    : describeItem(item)
+          plan.pins.push({
+            binding,
+            reason: `${receiver}.use() at ${module.rel}:${lineOf(module, item.node)} is given ${what}. The tool cannot read what is behind it. It may be an Express router, which would run its own middleware and handlers against an Ingenium context. If it is a plain (req, res, next) function that you have checked, wrap it yourself with expressCompat() and run again`,
+          })
+        }
+        if (c.kind === 'spread' || c.kind === 'array') {
+          noteThirdParty(item, problems, notes)
           decisions.push('keep')
           continue
         }
@@ -935,16 +990,15 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
           continue
         }
         if (c.kind === 'router') {
-          if (routerHasMiddleware(c.module, c.binding) && earlierOverlap(index, prefix)) {
-            notes.push(
-              find(
-                'difference',
-                'MOUNT_OVERLAP',
-                item.node,
-                `Router ${describeItem(item)} has middleware of its own and is mounted after routes under the same path. In Express that middleware runs only for requests the earlier routes did not answer; in Ingenium it runs for every request below ${prefix === '' ? '/' : prefix}, the earlier routes included.`,
-                DOCS.routers,
-              ),
-            )
+          if (routerHasMiddleware(c.module, c.binding) && mountedLate.get(item) === true) {
+            // Middleware that runs for more requests than before is not safe
+            // either: it may be one that grants something (a CORS header, a
+            // req.user for a webhook) and was meant for the router's own
+            // routes only.
+            plan.pins.push({
+              binding,
+              reason: `router ${describeItem(item)} has middleware of its own and is mounted at ${module.rel}:${lineOf(module, item.node)}, after routes or routers under the same path. In Express that middleware runs only for requests the earlier ones did not answer; in Ingenium it would run for every request below ${prefix === '' ? '/' : prefix}, the earlier routes included. Mount the router before them, or move its middleware onto its routes, and run again`,
+            })
           }
           if (paramPath && !c.binding.mergeParams) {
             notes.push(
@@ -975,7 +1029,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
               'Error middleware under a path has no Ingenium counterpart.',
               DOCS.errors,
             )
-          else if (laterNonError(index)) {
+          else if (lastInLine.get(item) !== true) {
             block(
               'ERROR_MIDDLEWARE_POSITION',
               item.node,
@@ -989,16 +1043,12 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         }
 
         // Plain middleware. Where it sits among the routes decides what it becomes.
-        const phase = !earlierOverlap(index, prefix)
-          ? 'before'
-          : laterRouteOrMount(index)
-            ? 'between'
-            : 'after'
+        const phase = phaseOf.get(item) ?? 'between'
         if (phase === 'between') {
           block(
             'MIDDLEWARE_AFTER_ROUTES',
             item.node,
-            `${describeItem(item)} is registered between routes. Express runs it only for the routes below it; Ingenium runs app.use() middleware for all of them. Move it above the routes it should not cover, or pass it to the routes that need it.`,
+            `${describeItem(item)} is registered after some routes and before other routes, routers or middleware. Express runs it for what comes after it only. Ingenium runs app.use() middleware before every route, and what is registered "after the routes" only when no route answered, so neither keeps both halves. Move it above the routes it should not cover, or pass it to the routes that need it.`,
           )
         } else if (phase === 'after' && onRouter) {
           block(
@@ -1019,8 +1069,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         }
 
         if (phase === 'after') decisions.push('fallback')
-        // Without a path, something the tool could not read may be a router: mount() tells at startup.
-        else if (!hasPath) decisions.push(c.kind === 'opaque' ? 'mount' : bridged ? 'handler' : 'compat')
+        else if (!hasPath) decisions.push(bridged ? 'handler' : 'compat')
         else if (!onRouter) decisions.push('mount')
         else if (c.kind === 'function') decisions.push(bridged ? 'handler' : 'compat')
         else {
@@ -1108,7 +1157,12 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         const lineStart = text.lastIndexOf('\n', statement!.getStart(module.sf) - 1) + 1
         const indent = /^[ \t]*/.exec(text.slice(lineStart))![0]
         const lines = decisions.map((decision, i) => wrapText(decision, source(items[i]!.node)) + semicolon)
-        replace(statement!.getStart(module.sf), statement!.end, lines.join(module.eol + indent))
+        // One statement becomes several. As the unbraced body of an `if`, an
+        // `else` or a loop, only the first would stay inside: they get a block.
+        const text2 = inStatementList(statement!)
+          ? lines.join(module.eol + indent)
+          : `{${module.eol}${lines.map((line) => `${indent}  ${line}${module.eol}`).join('')}${indent}}`
+        replace(statement!.getStart(module.sf), statement!.end, text2)
         return
       }
 
@@ -1186,19 +1240,9 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         block('ROUTE_METHOD', call, `${receiver}.del() is the Express 3 name of delete().`)
       }
       if (entry.pathNode === undefined || entry.path === undefined) {
-        block(
-          'ROUTE_PATH',
-          entry.pathNode ?? call,
-          'The route path is not a plain string (an array, a regular expression, or a value the tool cannot read).',
-          DOCS.params,
-        )
+        pinForPath(entry.pathNode ?? call, `${receiver}.${method}()`)
       } else if (!PLAIN_ROUTE_PATH.test(entry.path)) {
-        block(
-          'ROUTE_PATH',
-          entry.pathNode,
-          `Route path "${entry.path}" uses pattern syntax (wildcards, optional or constrained params) or does not start with "/". Express 4, Express 5 and Ingenium each spell these differently; translate it by hand.`,
-          DOCS.params,
-        )
+        pinForPath(entry.pathNode, `${receiver}.${method}()`)
       }
       if (items.length === 0) block('ROUTE_SHAPE', call, 'The route has no handler the tool can read.')
 
@@ -1222,40 +1266,15 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         }
       })
 
-      if (entry.path !== undefined && problems.length === 0) {
-        const key = routeKey(method, entry.path)
-        const previous = seenRoutes.get(key)
-        if (previous !== undefined) {
-          block(
-            'DUPLICATE_ROUTE',
-            call,
-            `${method.toUpperCase()} ${entry.path} is registered twice (first as ${previous}). Express answers with the first, Ingenium with the last. Remove one.`,
-            DOCS.gotchas,
-          )
-        } else {
-          for (const earlier of earlierRoutes) {
-            if (earlier.method === method && shadowedBy(earlier.path, entry.path)) {
-              notes.push(
-                find(
-                  'difference',
-                  'ROUTE_PRECEDENCE',
-                  call,
-                  `${method.toUpperCase()} ${entry.path} comes after ${earlier.path}, which also matches it. Express never reaches this route (first registered wins); Ingenium prefers the literal path, so this handler now answers.`,
-                  DOCS.gotchas,
-                ),
-              )
-            }
-          }
-        }
-      }
+      // Decided for the whole app, across files and routers (survey.ts).
+      const verdict = project.routeBlocks.get(call)
+      if (verdict !== undefined) block(verdict.code, call, verdict.message, verdict.doc)
 
       if (problems.length > 0) {
         plan.findings.push(...problems)
         return
       }
       plan.findings.push(...notes)
-      seenRoutes.set(routeKey(method, entry.path!), entry.path!)
-      earlierRoutes.push({ method, path: entry.path! })
 
       const label = `${method.toUpperCase()} ${entry.path!}`
       // Ingenium takes the handlers as separate arguments, not as an array.
@@ -1302,9 +1321,21 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
         const off = method === 'disable' || (method === 'set' && args[1]?.kind === ts.SyntaxKind.FalseKeyword)
         if (off && (name === 'x-powered-by' || name === 'etag') && statement !== undefined && !reg.viaChain) {
           // Ingenium sends neither header, so the setting has nothing left to switch off.
-          removeStatement(statement)
-          if (name === 'etag') plan.facts.etagOff = true
-          else plan.facts.poweredByOff = true
+          if (inStatementList(statement)) {
+            removeStatement(statement)
+          } else {
+            // The whole body of an `if` or a loop without braces: taking it
+            // out would hand the statement after it to that `if`. An empty
+            // block keeps the shape.
+            replace(statement.getStart(module.sf), statement.end, '{}')
+          }
+          // Only when it is switched off for certain is there no difference to report.
+          const container = statement.parent
+          const unconditional =
+            ts.isSourceFile(container) ||
+            (ts.isBlock(container) && container.parent !== undefined && ts.isFunctionLike(container.parent))
+          if (unconditional && name === 'etag') plan.facts.etagOff = true
+          else if (unconditional) plan.facts.poweredByOff = true
           return
         }
         report(
@@ -1382,6 +1413,15 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
           `${receiver}.listen(): Ingenium takes (port, host?). A missing port, a socket path, a backlog or an options object needs a manual change.`,
         )
         return
+      }
+      if (host === undefined) {
+        report(
+          'difference',
+          'LISTEN_HOST',
+          call,
+          `${receiver}.listen() names no host. Express then listens on every interface; Ingenium listens on 127.0.0.1 only, so other machines (and the port mapping of a container) no longer reach the app. To keep serving them, pass the host: ${receiver}.listen(port, '0.0.0.0'), or '::' for IPv6 as well.`,
+          DOCS.shutdown,
+        )
       }
       if (callback === undefined) return
 
@@ -1525,7 +1565,7 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
     if (ts.isTypeQueryNode(parent)) return
     if (binding.kind === 'app') {
       report(
-        'review',
+        'blocker',
         'APP_ESCAPES',
         id,
         `${id.text} is used as a value here; whatever receives it gets an Ingenium app, not an Express one.`,
@@ -1616,6 +1656,22 @@ export function planModule(project: Project, module: ModuleInfo): ModulePlan {
   }
 }
 
+/**
+ * Is the statement one of a list, so that it can be removed or become several
+ * without changing what the statements around it belong to? The body of an
+ * `if`, `else`, `for` or `while` written without braces is not.
+ */
+function isListOfStatements(ts: TypeScript, parent: TS.Node | undefined): boolean {
+  return (
+    parent !== undefined &&
+    (ts.isSourceFile(parent) ||
+      ts.isBlock(parent) ||
+      ts.isModuleBlock(parent) ||
+      ts.isCaseClause(parent) ||
+      ts.isDefaultClause(parent))
+  )
+}
+
 function usesThis(ts: TypeScript, fn: TS.FunctionExpression): boolean {
   let found = false
   const visit = (node: TS.Node): void => {
@@ -1649,6 +1705,7 @@ function registrationsOfModule(project: Project, other: ModuleInfo): Map<Framewo
         list.push({
           reg: {
             binding,
+            home: other,
             imported: false,
             method: 'use',
             call: node,

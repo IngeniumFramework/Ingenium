@@ -6,18 +6,19 @@
 // could not be converted, and what now answers differently.
 
 import { constants } from 'node:fs'
-import { lstat, open, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { lstat, open, realpath, unlink, type FileHandle } from 'node:fs/promises'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 
-import { bridgeSource, type BridgeFlavor } from './bridge.ts'
+import { bridgeSource, bridgeState, type BridgeFlavor } from './bridge.ts'
 import { pruneExpressImports } from './imports.ts'
 import { addDependencies, readManifest, type Manifest } from './manifest.ts'
-import { BRIDGE_BASENAME, BRIDGE_MARKER, DOCS, NAMES, type Finding } from './model.ts'
-import { BRIDGE_SPECIFIER, planModule, type ModulePlan, type Project, type TableEntry } from './plan.ts'
+import { BRIDGE_BASENAME, DOCS, NAMES, type Finding } from './model.ts'
+import { BRIDGE_SPECIFIER, planModule, type ModulePlan, type TableEntry } from './plan.ts'
 import { renderReport } from './report.ts'
 import { scanLoose, scanWrapped } from './scan.ts'
-import { parseModule, type FrameworkBinding, type ModuleInfo } from './source.ts'
-import { applyEdits, unifiedDiff } from './text.ts'
+import { parseModule, unreadable, type FrameworkBinding, type ModuleInfo } from './source.ts'
+import { settleProject, type Project } from './survey.ts'
+import { applyEdits, printable, unifiedDiff } from './text.ts'
 import { loadTypeScript } from './typescript.ts'
 import { extensionOf, walkProject } from './walk.ts'
 import { assertInsideTarget, assertNoLinkOnTheWay, errorCode, LINK_REFUSED } from '../scaffold.ts'
@@ -41,16 +42,82 @@ export interface MigrateResult {
 
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0
 
-/** Reads a file that the walk saw as a regular file, and refuses if it has become a link since. */
-async function readText(abs: string): Promise<string> {
-  let handle
+const READ_REFUSED = 'refusing to read through a symbolic link'
+
+/**
+ * Opens a file of the project and makes sure, before a byte is read or
+ * written, that the handle is on the file at that place below the target.
+ *
+ * WHY: `O_NOFOLLOW` only looks at the last name of a path. A folder further up
+ * that is swapped for a symbolic link while the command runs sends an open,
+ * for reading or for writing, to another part of the disk. So the real path of
+ * the folder is compared with where the folder has to be, immediately before
+ * the open and again after it, and the opened file is compared (device and
+ * inode) with the file that is at the real place. Content is read or written
+ * only through a handle that passed.
+ *
+ * This narrows the race and does not close it. Closing it takes `openat` on a
+ * directory handle, which Node does not offer: a process that swaps the folder
+ * in, out and in again between three system calls still gets through, and a
+ * new file is created (empty) before the check can run. That empty file is
+ * removed again when it is found outside the target.
+ */
+async function openInside(root: string, rootReal: string, rel: string, flags: number): Promise<FileHandle> {
+  const abs = join(root, rel)
+  const place = join(rootReal, rel)
+  const folderIsReal = async (): Promise<boolean> => {
+    try {
+      return (await realpath(dirname(abs))) === dirname(place)
+    } catch {
+      return false
+    }
+  }
+  const why = flags === constants.O_RDONLY ? READ_REFUSED : LINK_REFUSED
+  const refused = (): Error => new Error(`${why}: a folder on the way to ${abs} is a link`)
+  if (!(await folderIsReal())) throw refused()
+  let handle: FileHandle
   try {
-    handle = await open(abs, constants.O_RDONLY | NO_FOLLOW)
+    handle = await open(abs, flags | NO_FOLLOW)
   } catch (err) {
-    if (errorCode(err) === 'ELOOP' || errorCode(err) === 'EMLINK')
-      throw new Error(`refusing to read through a symbolic link: ${abs}`)
+    if (errorCode(err) === 'ELOOP' || errorCode(err) === 'EMLINK') throw new Error(`${why}: ${abs}`)
     throw err
   }
+  try {
+    const opened = await handle.stat({ bigint: true })
+    const there = (await folderIsReal())
+      ? await lstat(place, { bigint: true }).catch(() => undefined)
+      : undefined
+    if (there === undefined || !there.isFile() || there.dev !== opened.dev || there.ino !== opened.ino) {
+      if ((flags & constants.O_CREAT) !== 0) await removeStray(abs, opened)
+      throw refused()
+    }
+  } catch (err) {
+    await handle.close()
+    throw err
+  }
+  return handle
+}
+
+/**
+ * Takes away the empty file that `O_CREAT` made when the folder turned out to
+ * be a link. Only a file that is provably the one just created (same device
+ * and inode as the handle) is removed: deleting by name alone could be turned
+ * against a file that was there before.
+ */
+async function removeStray(abs: string, opened: { dev: bigint; ino: bigint }): Promise<void> {
+  try {
+    const landed = await realpath(abs)
+    const found = await lstat(landed, { bigint: true })
+    if (found.isFile() && found.size === 0n && found.dev === opened.dev && found.ino === opened.ino)
+      await unlink(landed)
+  } catch {
+    // Nothing to remove, or not ours to remove.
+  }
+}
+
+/** Reads a file that the walk saw as a regular file, and refuses if it, or a folder above it, has become a link since. */
+async function readText(root: string, rootReal: string, rel: string): Promise<string> {
+  const handle = await openInside(root, rootReal, rel, constants.O_RDONLY)
   try {
     return await handle.readFile('utf8')
   } finally {
@@ -126,6 +193,8 @@ export async function migrate(
     await assertNoLinkOnTheWay(options.cwd, root)
   }
 
+  // Where the target really is. Every later open is checked against it.
+  const rootReal = await realpath(root)
   const walk = await walkProject(root)
   const { ts, from: typescriptFrom } = loadTypeScript(root, options.typescript, options.cwd)
 
@@ -136,31 +205,47 @@ export async function migrate(
   ]
   const findings: Finding[] = []
   const modules = new Map<string, ModuleInfo>()
-  let existingBridge: { rel: string; text: string } | undefined
+  let existingBridge: { rel: string; text: string; edited: boolean } | undefined
   for (const rel of walk.files) {
-    const text = await readText(join(root, rel))
-    if (posix.basename(rel).startsWith(`${BRIDGE_BASENAME}.`) && text.startsWith(BRIDGE_MARKER)) {
-      existingBridge = { rel, text }
+    let text: string
+    try {
+      text = await readText(root, rootReal, rel)
+    } catch (err) {
+      // Swapped for a link since the walk listed it. Named, and not read.
+      if (err instanceof Error && err.message.startsWith(READ_REFUSED)) {
+        skipped.push({
+          path: rel,
+          why: 'became a symbolic link, or sits behind one, while the command ran; not read',
+        })
+        continue
+      }
+      throw err
+    }
+    const state = posix.basename(rel).startsWith(`${BRIDGE_BASENAME}.`) ? bridgeState(text) : 'not-a-bridge'
+    if (state !== 'not-a-bridge') {
+      existingBridge = { rel, text, edited: state === 'edited' }
       continue
     }
-    const module = parseModule(ts, rel, text)
-    modules.set(rel, module)
-    if (module.syntaxErrors.length > 0) {
-      const first = module.syntaxErrors[0]!
-      findings.push({
-        code: 'SYNTAX_ERROR',
-        severity: 'blocker',
-        file: rel,
-        line: first.line,
-        message: `Could not be parsed (${first.message}). The file was skipped: nothing in it was converted or checked.`,
-        doc: DOCS.migrate,
-      })
+    let module: ModuleInfo
+    try {
+      module = parseModule(ts, rel, text)
+    } catch (err) {
+      // The parser itself gave up (its own recursion, on input far past what
+      // people write). One file the tool cannot read must not end the run.
+      module = unreadable(
+        ts,
+        rel,
+        text,
+        `the parser failed on it: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
+    modules.set(rel, module)
+    if (module.syntaxErrors.length > 0) findings.push(skippedFile(module))
   }
 
   let manifest: Manifest | undefined
   const manifestRel = 'package.json'
-  if (walk.others.includes(manifestRel)) manifest = readManifest(await readText(join(root, manifestRel)))
+  if (walk.others.includes(manifestRel)) manifest = readManifest(await readText(root, rootReal, manifestRel))
 
   const usesExpress = [...modules.values()].some(
     (module) =>
@@ -176,7 +261,10 @@ export async function migrate(
     const broken = findings.length > 0 ? renderFindingsOnly(findings) : ''
     return {
       exitCode: findings.length > 0 ? 3 : 0,
-      output: `ingenium migrate: ${root}\n  No Express app found in ${walk.files.length} source file${walk.files.length === 1 ? '' : 's'}.\n${broken}`,
+      output:
+        `ingenium migrate: ${printable(root)}\n  No Express app found in ${walk.files.length} source file${walk.files.length === 1 ? '' : 's'}.\n` +
+        skipped.map((file) => `  skipped ${printable(file.path)}: ${file.why}\n`).join('') +
+        broken,
     }
   }
 
@@ -208,16 +296,47 @@ export async function migrate(
     modules,
     resolve: makeResolver(new Set(walk.files)),
     expressMajor: manifest?.expressMajor,
+    routeBlocks: new Map(),
+    registrations: new Map(),
+    pinned: new Map(),
   }
-  const plans: ModulePlan[] = []
-  for (const module of modules.values()) {
-    try {
-      plans.push(planModule(project, module))
-    } catch (err) {
-      // A bug in the command. Stopping here keeps a half-understood project from being rewritten.
-      const message = err instanceof Error ? err.message : String(err)
-      throw new Error(
-        `internal error while reading ${module.rel}: ${message}. Nothing was written. Please report this.`,
+  // A file the planner fails on is taken out and everything is planned again:
+  // what other files concluded about its routers no longer holds. It ends,
+  // because each round takes one file out.
+  let plans: ModulePlan[] = []
+  for (;;) {
+    settleProject(project)
+    plans = []
+    let failed: ModuleInfo | undefined
+    for (const module of modules.values()) {
+      try {
+        plans.push(planModule(project, module))
+      } catch (err) {
+        failed = module
+        setAside(
+          module,
+          `the tool failed on it (${err instanceof Error ? err.message : String(err)}); please report this`,
+        )
+        findings.push(skippedFile(module))
+        break
+      }
+    }
+    if (failed !== undefined) continue
+    // An app that turned out to hold something the planner cannot read stays
+    // Express as a whole. That changes what is mounted where, so plan again.
+    const fresh = new Map<FrameworkBinding, string[]>()
+    for (const pin of plans.flatMap((plan) => plan.pins)) {
+      if (project.pinned.has(pin.binding)) continue
+      const reasons = fresh.get(pin.binding) ?? []
+      if (!reasons.includes(pin.reason)) reasons.push(pin.reason)
+      fresh.set(pin.binding, reasons)
+    }
+    if (fresh.size === 0) break
+    // Every reason found in this round is kept, so that one run names them all.
+    for (const [binding, reasons] of fresh) {
+      project.pinned.set(
+        binding,
+        reasons.length === 1 ? reasons[0]! : reasons.map((reason, i) => `(${i + 1}) ${reason}`).join('. '),
       )
     }
   }
@@ -227,11 +346,21 @@ export async function migrate(
   for (const plan of plans) {
     findings.push(...plan.findings)
     if (plan.module.syntaxErrors.length > 0) continue
-    findings.push(...scanWrapped(ts, plan.module, judged))
-  }
-  for (const plan of plans) {
-    if (plan.module.syntaxErrors.length > 0) continue
-    findings.push(...scanLoose(ts, plan.module, judged, plan.receivers, project.expressMajor))
+    try {
+      const wrapped = scanWrapped(ts, plan.module, judged)
+      const loose = scanLoose(ts, plan.module, judged, plan.receivers, project.expressMajor)
+      findings.push(...wrapped, ...loose)
+    } catch (err) {
+      // Reading only: nothing was planned from this, so the plan stands.
+      findings.push({
+        code: 'NOT_ANALYSED',
+        severity: 'blocker',
+        file: plan.module.rel,
+        line: 1,
+        message: `The tool failed while looking for Express code that is not registered on an app (${err instanceof Error ? err.message : String(err)}). What it converted in this file stands; check the rest by hand, and please report this.`,
+        doc: DOCS.migrate,
+      })
+    }
   }
 
   // ───── The bridge module ───────────────────────────────────────────────
@@ -240,7 +369,25 @@ export async function migrate(
   if (existingBridge !== undefined) {
     const ext = extensionOf(existingBridge.rel)
     const flavor: BridgeFlavor = ext === '.cjs' ? 'cjs' : ext === '.mjs' || ext === '.js' ? 'esm' : 'ts'
-    bridge = { rel: existingBridge.rel, flavor, before: existingBridge.text, after: bridgeSource(flavor) }
+    // A bridge that somebody changed is theirs. It is not refreshed, and the
+    // run says so: code converted now imports it as it is.
+    bridge = {
+      rel: existingBridge.rel,
+      flavor,
+      before: existingBridge.text,
+      after: existingBridge.edited ? existingBridge.text : bridgeSource(flavor),
+    }
+    if (existingBridge.edited && existingBridge.text !== bridgeSource(flavor)) {
+      findings.push({
+        code: 'BRIDGE_EDITED',
+        severity: 'blocker',
+        file: existingBridge.rel,
+        line: 1,
+        message:
+          'This file is not what the command wrote: it was edited, or it comes from another version of the command without a digest in its first line. It is left as it is and was not brought up to date. To get the current bridge, move your changes aside, delete the file and run the command again.',
+        doc: DOCS.migrate,
+      })
+    }
   } else if (importers.length > 0) {
     const typed = importers.filter((plan) => plan.module.isTs)
     const flavor: BridgeFlavor =
@@ -372,7 +519,7 @@ export async function migrate(
   })
 
   if (options.write) {
-    for (const change of changes) await writeChange(root, change)
+    for (const change of changes) await writeChange(root, rootReal, change)
   } else if (changes.length > 0) {
     output += '\n' + changes.map((change) => unifiedDiff(change.rel, change.before, change.after)).join('')
   }
@@ -380,9 +527,32 @@ export async function migrate(
   return { exitCode: findings.some((finding) => finding.severity === 'blocker') ? 3 : 0, output }
 }
 
+/** The report entry for a file that was not read into a tree. */
+function skippedFile(module: ModuleInfo): Finding {
+  const first = module.syntaxErrors[0]!
+  const rest = { severity: 'blocker', file: module.rel, line: first.line, doc: DOCS.migrate } as const
+  const skipped =
+    'The file was skipped: nothing in it was converted or checked, and nothing that other files take from it, or that it imports, is converted either.'
+  if (module.unanalysable) {
+    return { code: 'NOT_ANALYSED', ...rest, message: `Could not be analysed (${first.message}). ${skipped}` }
+  }
+  return { code: 'SYNTAX_ERROR', ...rest, message: `Could not be parsed (${first.message}). ${skipped}` }
+}
+
+/** Takes a file out of the run after the fact: it reads as unparsable from here on. */
+function setAside(module: ModuleInfo, why: string): void {
+  module.syntaxErrors.unshift({ line: 1, message: why })
+  module.unanalysable = true
+  for (const binding of module.bindings) binding.blocker ??= `${module.rel} could not be analysed`
+}
+
 function renderFindingsOnly(findings: readonly Finding[]): string {
+  // Printed without the report renderer, so escaped here.
   return findings
-    .map((finding) => `  ${finding.file}:${finding.line}  ${finding.code}\n      ${finding.message}\n`)
+    .map(
+      (finding) =>
+        `  ${printable(finding.file)}:${finding.line}  ${finding.code}\n      ${printable(finding.message)}\n`,
+    )
     .join('')
 }
 
@@ -393,40 +563,44 @@ function renderFindingsOnly(findings: readonly Finding[]): string {
  */
 async function writeChange(
   root: string,
+  rootReal: string,
   change: { rel: string; before: string | undefined; after: string },
 ): Promise<void> {
   await assertPlainFile(root, change.rel)
   const abs = join(root, change.rel)
   await assertInsideTarget(root, abs)
+  let handle: FileHandle
   try {
-    if (change.before === undefined) {
-      await writeFile(abs, change.after, {
-        encoding: 'utf8',
-        flag: constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW,
-      })
-      return
-    }
+    // Opened read-write and truncated through the handle, because Windows
+    // answers EINVAL to `O_WRONLY | O_TRUNC` as a numeric flag.
+    handle = await openInside(
+      root,
+      rootReal,
+      change.rel,
+      change.before === undefined
+        ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
+        : constants.O_RDWR,
+    )
+  } catch (err) {
+    if (errorCode(err) === 'EEXIST')
+      throw new Error(`${change.rel} appeared while the command was running; it was not overwritten`)
+    throw err
+  }
+  try {
     // One handle for the check and the write: the text that is compared is the
     // text that is replaced, with no moment in between for another file to
-    // take the name. Opened read-write and truncated through the handle,
-    // because Windows answers EINVAL to `O_WRONLY | O_TRUNC` as a numeric flag.
-    const handle = await open(abs, constants.O_RDWR | NO_FOLLOW)
-    try {
+    // take the name.
+    if (change.before !== undefined) {
       if ((await handle.readFile('utf8')) !== change.before) {
         throw new Error(
           `${change.rel} changed while the command was running; nothing was written to it. Run again.`,
         )
       }
       await handle.truncate(0)
-      await handle.write(change.after, 0, 'utf8')
-    } finally {
-      await handle.close()
     }
-  } catch (err) {
-    if (errorCode(err) === 'ELOOP' || errorCode(err) === 'EMLINK') throw new Error(`${LINK_REFUSED}: ${abs}`)
-    if (errorCode(err) === 'EEXIST')
-      throw new Error(`${change.rel} appeared while the command was running; it was not overwritten`)
-    throw err
+    await handle.write(change.after, 0, 'utf8')
+  } finally {
+    await handle.close()
   }
 }
 
@@ -542,16 +716,11 @@ function appWideDifferences(plans: readonly ModulePlan[], expressMajor: number |
   )
   add(
     'ROUTING_SLASHES',
-    'A path with an empty segment (//users, /users//1) reaches the route as if the slashes were single. Express answers such a request with its 404 unless the doubled slash falls on a router mount point.',
+    'A path with an empty segment (//users, /api//users) gets the 404 from every converted route. Express does the same, with one exception that is lost: a doubled slash exactly where a router is mounted (/api//users with app.use("/api", router)) is answered by Express. Once a handler is ported to ctx this protection is gone: Ingenium\'s own router ignores empty segments, so //users reaches /users.',
   )
   add(
     'ROUTING_CASE',
     'Route paths are matched case-sensitively: /Users does not reach a route registered as /users. Express ignores case unless "case sensitive routing" is on. Paths given to app.use() still ignore case.',
-  )
-  add(
-    'ROUTE_ORDER',
-    'Routes are matched by path, the most specific first, not in the order they were registered. Overlaps inside one file are listed above; across files they are not detected.',
-    DOCS.gotchas,
   )
   if (!any((plan) => plan.hasCatchAll)) {
     add(
@@ -612,11 +781,6 @@ function appWideDifferences(plans: readonly ModulePlan[], expressMajor: number |
       DOCS.errorReplies,
     )
   }
-  add(
-    'PARAM_DECODE',
-    'A path param with a malformed percent escape (/users/%zz) reaches the handler undecoded. Express answers 400.',
-    DOCS.params,
-  )
   if (expressMajor !== 5 && any((plan) => plan.facts.readsQuery)) {
     add(
       'QUERY_PARSER',

@@ -10,7 +10,9 @@
 // file is plain code in the user's project: visible in review, and deleted
 // once nothing imports it.
 
-import { BRIDGE_MARKER } from './model.ts'
+import { createHash } from 'node:crypto'
+
+import { BRIDGE_MARKER_END, BRIDGE_MARKER_START } from './model.ts'
 
 export type BridgeFlavor = 'cjs' | 'esm' | 'ts'
 
@@ -20,15 +22,14 @@ export type BridgeFlavor = 'cjs' | 'esm' | 'ts'
  * lines in `/*:: ... *\/` blocks: dropped for JavaScript, uncommented for
  * TypeScript.
  */
-const TEMPLATE = `${BRIDGE_MARKER}
-//
+const TEMPLATE = `//
 // Runs Express-style (req, res, next) code on Ingenium while it waits to be
 // ported to native handlers. Everything goes through expressCompat() from
 // ingenium-compat. This file adds the four things that function leaves out:
 // req.get() and res.cookie(), the mount path Express strips from req.url,
 // middleware registered after the routes, and error middleware.
 /* eslint-disable */
-import { IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } from 'ingenium'
+import { IngeniumBadRequestError, IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } from 'ingenium'
 /*:: import type { IngeniumContext } from 'ingenium' */
 import { expressCompat } from 'ingenium-compat'
 
@@ -137,6 +138,29 @@ function run(ctx /*: IngeniumContext<any> */, next /*: Next */, fn /*: (req: any
   return expressCompat(fn)(ctx, next) /*:: as Promise<void> */
 }
 
+// Ingenium's router ignores empty segments: //admin//users reaches the route
+// for /admin/users. Express matches the path as it was sent and answers such
+// a request with its 404, and a proxy or firewall rule in front of the app
+// that was written for /admin may count on that. So a route that is still
+// Express code does not answer a path with an empty segment either. (Express
+// does answer one where the doubled slash falls exactly on a router's mount
+// point, /api//users. That one case is refused here.)
+//
+// Express decodes every :param before the functions of a route run, and
+// answers 400 when that fails (/users/%zz). Ingenium hands the handler the
+// text as it was sent. A handler written for Express has never seen such a
+// value, so the route answers as it did there. The error reaches the error
+// middleware with status 400, as the one Express raises does.
+function undecodable(ctx /*: IngeniumContext<any> */) /*: boolean */ {
+  if (Object.keys(ctx.params).length === 0) return false
+  try {
+    decodeURIComponent(ctx.path)
+    return false
+  } catch {
+    return true
+  }
+}
+
 /**
  * Wraps a route handler, a route's inline middleware or an \`app.use(fn)\`
  * function. Replace the call with a native \`(ctx) => ...\` handler when you
@@ -147,24 +171,30 @@ export function handler(fn /*: ExpressFunction */) /*: Bridged */ {
   if (fn.length === 4) {
     throw new TypeError('express-bridge: handler() got error middleware (four arguments); register it with onError(app, fn)')
   }
-  return (ctx, next) =>
-    run(ctx, next || fallthrough, (req, res, done) => {
+  return (ctx, next) => {
+    // Only where a route ends: app.use() middleware runs in Express whatever the path looks like.
+    if (next === undefined) {
+      if (ctx.path.indexOf('//') !== -1) return fallthrough()
+      if (undecodable(ctx)) return Promise.reject(new IngeniumBadRequestError('Failed to decode param'))
+    }
+    return run(ctx, next || fallthrough, (req, res, done) => {
       augment(req, res)
       return fn(req, res, done)
     })
+  }
 }
 
 /**
  * For \`app.use('/path', fn)\`: runs \`fn\` with the mount path removed from
  * \`req.url\` and put in \`req.baseUrl\`, as Express does, so that
- * \`express.static()\` under a path finds its files. A Router is returned as it
- * is, because Ingenium mounts routers itself.
+ * \`express.static()\` under a path finds its files. Not for routers: Ingenium
+ * mounts those itself, with app.use(path, router), and handing one to this
+ * function would hide in which order it was meant to run.
  */
-export function mount(prefix /*: string */, fn /*: ExpressFunction | Router */) /*: any */ {
-  if (fn instanceof Router) return fn
+export function mount(prefix /*: string */, fn /*: ExpressFunction */) /*: Bridged */ {
   assertFunction(fn, 'mount()')
   const base = prefix.replace(/\\/+$/, '')
-  if (base === '') return handler(fn /*:: as ExpressFunction */)
+  if (base === '') return handler(fn)
   const lower = base.toLowerCase()
   const bridged /*: Bridged */ = (ctx, next) =>
     run(ctx, next || fallthrough, (req, res, done) => {
@@ -176,14 +206,14 @@ export function mount(prefix /*: string */, fn /*: ExpressFunction | Router */) 
       // Either way fn runs: skipping it here could skip an auth check for a
       // request that Ingenium goes on to route.
       if (url.slice(0, base.length).toLowerCase() !== lower || (after !== '' && after !== '/' && after !== '?')) {
-        return (fn /*:: as ExpressFunction */)(req, res, done)
+        return fn(req, res, done)
       }
       const path = req.path
       const rest = url.slice(base.length)
       req.url = rest.charAt(0) === '/' ? rest : '/' + rest
       req.path = req.url.split('?')[0]
       req.baseUrl = url.slice(0, base.length)
-      return (fn /*:: as ExpressFunction */)(req, res, (err /*:: ?: unknown */) => {
+      return fn(req, res, (err /*:: ?: unknown */) => {
         // Put back before the next handler looks, as Express does.
         req.url = url
         req.path = path
@@ -226,18 +256,12 @@ function boundaryOf(app /*: any */) /*: Boundary */ {
  * own and run, in order, once the routes have had their turn and nothing has
  * been written.
  */
-export function fallback(app /*: any */, prefixOrFn /*: string | ExpressFunction | Router */, maybeFn /*:: ?: ExpressFunction | Router */) /*: void */ {
+export function fallback(app /*: any */, prefixOrFn /*: string | ExpressFunction */, maybeFn /*:: ?: ExpressFunction */) /*: void */ {
   const prefix = typeof prefixOrFn === 'string' ? prefixOrFn : '/'
   const fn = typeof prefixOrFn === 'string' ? maybeFn : prefixOrFn
-  if (fn instanceof Router) {
-    // Routes are matched by path, not by order, so a late mount is just a mount.
-    app.use(prefix, fn)
-    return
-  }
   assertFunction(fn, 'fallback()')
   if ((fn /*:: as ExpressFunction */).length === 4) {
-    onError(app, fn /*:: as ExpressFunction */)
-    return
+    throw new TypeError('express-bridge: fallback() got error middleware (four arguments); register it with onError(app, fn)')
   }
   boundaryOf(app).fallbacks.push(mount(prefix, fn /*:: as ExpressFunction */))
 }
@@ -342,8 +366,8 @@ function toCommonJs(esm: string): string {
   return (
     esm
       .replace(
-        "import { IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } from 'ingenium'",
-        "const { IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } = require('ingenium')",
+        "import { IngeniumBadRequestError, IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } from 'ingenium'",
+        "const { IngeniumBadRequestError, IngeniumError, IngeniumMethodNotAllowedError, IngeniumNotFoundError, Router } = require('ingenium')",
       )
       .replace(
         "import { expressCompat } from 'ingenium-compat'",
@@ -355,9 +379,38 @@ function toCommonJs(esm: string): string {
   )
 }
 
+/** What the marker line of a bridge says about the text below it. */
+function digest(body: string): string {
+  // Line endings are not content: a checkout with autocrlf must not read as an edit.
+  return createHash('sha256').update(body.replace(/\r\n/g, '\n')).digest('hex').slice(0, 16)
+}
+
 /** The generated module, in the module system of the files that import it. */
 export function bridgeSource(flavor: BridgeFlavor): string {
-  if (flavor === 'ts') return toTypeScript(TEMPLATE)
-  const esm = toJavaScript(TEMPLATE)
-  return flavor === 'esm' ? esm : toCommonJs(esm)
+  const body =
+    flavor === 'ts'
+      ? toTypeScript(TEMPLATE)
+      : flavor === 'esm'
+        ? toJavaScript(TEMPLATE)
+        : toCommonJs(toJavaScript(TEMPLATE))
+  return `${BRIDGE_MARKER_START} (sha256:${digest(body)})${BRIDGE_MARKER_END}\n${body}`
+}
+
+/**
+ * Whether a file is a bridge of this command, and whether it still is what the
+ * command wrote.
+ *
+ * WHY a digest in the first line: the file is meant to be read, and what is
+ * read gets edited. A later run that replaced it would silently undo a fix
+ * someone made to it. With the digest the command can tell its own output,
+ * which it may refresh, from a file that has been changed, which it must not.
+ */
+export function bridgeState(text: string): 'not-a-bridge' | 'generated' | 'edited' {
+  const newline = text.indexOf('\n')
+  const first = (newline === -1 ? text : text.slice(0, newline)).replace(/\r$/, '')
+  if (!first.startsWith(BRIDGE_MARKER_START)) return 'not-a-bridge'
+  const stated = /\(sha256:([0-9a-f]{16})\)/.exec(first)?.[1]
+  return stated !== undefined && newline !== -1 && stated === digest(text.slice(newline + 1))
+    ? 'generated'
+    : 'edited'
 }
