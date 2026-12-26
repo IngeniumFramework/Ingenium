@@ -107,6 +107,21 @@ export { compileTrustProxy, resolveForwarded, type TrustProxy, type ForwardedInf
 export { sse, type SseStream, type SseEvent, type SseOptions } from './sse/sse.ts'
 export { startKeepAlive } from './sse/keep-alive.ts'
 
+// ───── Observability: request IDs, access log, request observers ───────────
+export { requestId, type RequestIdOptions } from './observability/request-id.ts'
+export {
+  accessLog,
+  type AccessLogOptions,
+  type AccessLogRecord,
+  type AccessLogger,
+} from './observability/access-log.ts'
+export {
+  observeRequests,
+  type RequestObserver,
+  type RequestOutcome,
+  type RequestSummary,
+} from './observability/observe.ts'
+
 // ───── Rate-limit middleware ───────────────────────────────────────────────
 export { rateLimit } from './rate-limit/middleware.ts'
 export { MemoryStore as RateLimitMemoryStore } from './rate-limit/store.ts'
