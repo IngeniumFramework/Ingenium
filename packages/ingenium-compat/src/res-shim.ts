@@ -56,6 +56,8 @@ interface ResState {
   lengthHint: string | null
   /** See `endWithHeadersOnly`. */
   headersOnly: boolean
+  /** See `reportStatus`. Null while the status is the context's. */
+  reportedStatus: number | null
 }
 
 /**
@@ -104,6 +106,7 @@ export class IngeniumResShim extends Writable {
       keepUnwritten: false,
       lengthHint: null,
       headersOnly: false,
+      reportedStatus: null,
     })
     this.socket = socket ?? createShimSocket(ctx)
     // Newer Node versions let `source.pipe(dest)` skip `dest.write` and call
@@ -122,10 +125,12 @@ export class IngeniumResShim extends Writable {
   // ───── Status (proxied live to the context) ────────────────────────────
 
   get statusCode(): number {
-    return targetOf(this)._statusCode
+    return stateOf(this).reportedStatus ?? targetOf(this)._statusCode
   }
   set statusCode(code: number) {
-    targetOf(this)._statusCode = code
+    const state = stateOf(this)
+    if (state.reportedStatus !== null) state.reportedStatus = code
+    else targetOf(this)._statusCode = code
   }
 
   /** Express-style chainable status setter. */
@@ -450,8 +455,11 @@ function targetOf(res: IngeniumResShim): ResponseTarget {
  * that may run after the context has gone back to the pool.
  */
 export function detachResShim(res: IngeniumResShim): void {
-  const { _statusCode, _headers } = targetOf(res)
-  stateOf(res).detached ??= { _statusCode, _headers: { ..._headers }, _body: { kind: 'none' }, _written: false }
+  const state = stateOf(res)
+  if (state.detached) return
+  const { _headers } = targetOf(res)
+  state.detached = { _statusCode: res.statusCode, _headers: { ..._headers }, _body: { kind: 'none' }, _written: false }
+  state.reportedStatus = null
 }
 
 /** @internal `onStreaming` runs when the context has its final headers and a stream body. */
@@ -503,15 +511,22 @@ export function hasObservers(res: IngeniumResShim): boolean {
  * reaches the context, which already holds the response.
  *
  * Loggers read the status and headers from the shim after it is cut loose, so
- * the snapshot also gets the `Content-Length` that Express would have set and
- * that the adapter adds only on the way out.
+ * the snapshot also gets the `Content-Length` that the adapter adds only on the
+ * way out, and that Express would have set in `res.send()`. Not for a body that
+ * is already encoded: `compression` removes the header, and a logger around it
+ * prints none under Express either. (A logger *inside* a compressor finishes
+ * before the compressor has run, and gets the length the handler wrote.)
  */
 export function finishForObservers(res: IngeniumResShim): void {
   const state = stateOf(res)
   const live = targetOf(res)
   detachResShim(res)
   const seen = state.detached!
-  if (live === state.ctx && seen._headers['content-length'] === undefined) {
+  if (
+    live === state.ctx &&
+    seen._headers['content-length'] === undefined &&
+    seen._headers['content-encoding'] === undefined
+  ) {
     const { _body: body, _statusCode: status } = state.ctx
     if (status !== 204 && status !== 304 && (body.kind === 'string' || body.kind === 'buffer')) {
       seen._headers['content-length'] = String(Buffer.byteLength(body.data))
@@ -537,6 +552,19 @@ export function finishForObservers(res: IngeniumResShim): void {
 export function endWithHeadersOnly(res: IngeniumResShim): void {
   stateOf(res).headersOnly = true
   res.end()
+}
+
+/**
+ * @internal From here on `res.statusCode` is `status`, and the context's own
+ * status is left alone.
+ *
+ * WHY: the middleware is about to be shown a failed request before the error
+ * boundary has chosen its status, and the context still says 200. Writing the
+ * expected status into the context instead would outlive a native middleware
+ * that catches the error and answers by itself.
+ */
+export function reportStatus(res: IngeniumResShim, status: number): void {
+  stateOf(res).reportedStatus = status
 }
 
 /** @internal Has this response been handed to the context as a stream? */

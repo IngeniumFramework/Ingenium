@@ -206,6 +206,21 @@ describe('state mirroring', () => {
     expect(stored).toBeNull()
   })
 
+  it('state is also there on an object that stands in for req', async () => {
+    const ctx = new IngeniumContext()
+    ctx.state['user'] = 'alice'
+    const seen: unknown[] = []
+    await expressCompat((req, _res, next) => {
+      const child = Object.create(req)
+      const proxy = new Proxy(req, {})
+      seen.push(child.user, proxy.user)
+      proxy.role = 'admin'
+      next()
+    })(ctx, async () => {})
+    expect(seen).toEqual(['alice', 'alice'])
+    expect(ctx.state['role']).toBe('admin')
+  })
+
   it('a property that a middleware locked on req is copied, not linked', async () => {
     const ctx = new IngeniumContext()
     await expressCompat((req, _res, next) => {

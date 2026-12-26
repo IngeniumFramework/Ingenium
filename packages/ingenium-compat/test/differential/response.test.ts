@@ -106,6 +106,37 @@ describe('morgan', () => {
     expect(logs.ingenium.lines).toEqual(logs.express.lines)
   })
 
+  it('around compression it prints no content length, as under Express', async () => {
+    const logs = { express: sink(), ingenium: sink() }
+    let side: 'express' | 'ingenium' = 'express'
+    const pair = await bootPair(() => {
+      const { stream } = logs[side]
+      side = 'ingenium'
+      return { use: [mw(morgan(':url :res[content-length] :res[content-encoding]', { stream })), mw(compression())], routes }
+    })
+    await pair.same('/json', { headers: { 'accept-encoding': 'gzip' } })
+    await pair.same('/small', { headers: { 'accept-encoding': 'gzip' } })
+    await Promise.all([logged(logs.express.lines, 2), logged(logs.ingenium.lines, 2)])
+    expect(logs.express.lines).toEqual(['/json - gzip', '/small 4 -'])
+    expect(logs.ingenium.lines).toEqual(logs.express.lines)
+  })
+
+  it('caveat: mounted inside compression, it logs the length before compression', async () => {
+    const logs = { express: sink(), ingenium: sink() }
+    let side: 'express' | 'ingenium' = 'express'
+    const pair = await bootPair(() => {
+      const { stream } = logs[side]
+      side = 'ingenium'
+      return { use: [mw(compression()), mw(morgan(':url :res[content-length]', { stream }))], routes }
+    })
+    const r = await pair.same('/json', { headers: { 'accept-encoding': 'gzip' } })
+    expect(r.headers['content-encoding']).toBe('gzip')
+    await Promise.all([logged(logs.express.lines, 1), logged(logs.ingenium.lines, 1)])
+    expect(logs.express.lines).toEqual(['/json -'])
+    // The logger's turn ends before the compressor's begins.
+    expect(logs.ingenium.lines).toEqual(['/json 4011'])
+  })
+
   it('caveat: a request that fails, or that no route answers, is logged without a status', async () => {
     const logs = { express: sink(), ingenium: sink() }
     let side: 'express' | 'ingenium' = 'express'
@@ -183,7 +214,7 @@ describe('pino-http', () => {
     for (const line of logs.ingenium.slice(1, 4)) expect(typeof line.responseTime).toBe('number')
   })
 
-  it('caveat: a request that fails, or that no route answers, is logged as aborted with no status', async () => {
+  it('caveat: a request that fails, or that no route answers, is logged with no status', async () => {
     const logs = await run()
     expect(logs.express.slice(4).map(gist)).toMatchObject([
       { msg: 'request completed', url: '/missing', status: 404 },
@@ -191,7 +222,7 @@ describe('pino-http', () => {
     ])
     expect(logs.ingenium.slice(4).map(gist)).toMatchObject([
       { msg: 'request aborted', url: '/missing', status: null },
-      { msg: 'request aborted', url: '/boom', status: null },
+      { msg: 'request errored', url: '/boom', status: null },
     ])
   })
 })

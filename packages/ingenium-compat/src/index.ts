@@ -1,7 +1,7 @@
 import { Writable, type Readable } from 'node:stream'
 import { Buffer } from 'node:buffer'
 import type { IngeniumContext, IngeniumMiddleware } from 'ingenium'
-import { toIngeniumError } from './errors.ts'
+import { statusOfError, toIngeniumError } from './errors.ts'
 import { createReqShim, releaseReqShim, syncReqStateBack, IngeniumReqShim } from './req-shim.ts'
 import { abandon, currentDownstream, isOrphaned, runDownstream, type Downstream } from './orphan.ts'
 import {
@@ -14,6 +14,7 @@ import {
   hintContentLength,
   isStreaming,
   keepResShimUnwritten,
+  reportStatus,
   startStreaming,
   IngeniumResShim,
 } from './res-shim.ts'
@@ -140,14 +141,23 @@ export function expressCompat(
 
       /** What the downstream chain threw, while a transformer finishes up. */
       let thrown: { err: unknown } | undefined
+      const finished = (): void => {
+        if (thrown) fail(thrown.err)
+        else ok()
+      }
+      /**
+       * A middleware may destroy `res` instead of ending it, and a destroyed
+       * stream never emits 'finish'. Once the downstream chain is done, its
+       * 'close' has to settle the request as well, or it would never be answered.
+       */
+      const orClosed = (): void => {
+        res.once('close', finished)
+      }
 
       // Resolve once the response is fully written, either by the middleware
       // itself or by the downstream replay below. Fires after `_final`. A
       // response too large to collect resolves as soon as it starts streaming.
-      res.once('finish', () => {
-        if (thrown) fail(thrown.err)
-        else ok()
-      })
+      res.once('finish', finished)
       configureResShim(res, ok)
       // `on`, not `once`: an error event without a listener kills the process.
       res.on('error', fail)
@@ -155,7 +165,9 @@ export function expressCompat(
 
       const afterDownstream = (): void => {
         if (settled) return
-        if (isOver()) {
+        // `destroyed`: the middleware gave up on `res` and went on. Nothing
+        // can be replayed through it; what native code wrote stands.
+        if (isOver() || res.destroyed) {
           ok()
           return
         }
@@ -163,6 +175,7 @@ export function expressCompat(
         if (isTransformer && !res.writableEnded) {
           // Replay the context response through `res` so the middleware's
           // patched write/end (gzip, session save-on-end, …) runs.
+          orClosed()
           replayResponseThroughRes(ctx, res)
           // 'finish' (registered above) resolves once `_final` lands.
           return
@@ -192,6 +205,7 @@ export function expressCompat(
         }
         // 'finish' (registered above) resolves, without round-tripping the
         // body through `res`.
+        orClosed()
         finishForObservers(res)
       }
 
@@ -217,18 +231,22 @@ export function expressCompat(
           // would cut off a response the middleware is still streaming.
           .then(afterDownstream, (err: unknown) => {
             if (settled) return
-            if (isOver() || res.writableEnded) {
+            if (isOver() || res.writableEnded || res.destroyed) {
               fail(err)
               return
             }
             // Under Express the error page goes out through this `res`, so the
             // middleware still gets to finish: express-session saves and sets
             // its cookie, response-time adds its header. Give it that, then
-            // pass the error on.
+            // pass the error on. What it reads as the status is the one the
+            // error will be answered with, not the 200 of a response that is
+            // never sent.
             try {
+              reportStatus(res, statusOfError(err))
               if (res.write !== PRISTINE_WRITE || res.end !== PRISTINE_END) {
                 // 'finish' (registered above) rejects with the error.
                 thrown = { err }
+                orClosed()
                 endWithHeadersOnly(res)
                 return
               }

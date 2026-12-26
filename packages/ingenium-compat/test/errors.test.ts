@@ -35,6 +35,11 @@ describe('errors from Express middleware', () => {
     expect(out).toMatchObject({ timeout: 5000 })
   })
 
+  it('a 5xx that its author marked as safe to expose keeps its message', async () => {
+    const out = (await thrownBy(httpError(503, 'back at 14:00', { expose: true }))) as IngeniumError
+    expect([out.statusCode, out.message]).toEqual([503, 'back at 14:00'])
+  })
+
   it('an error that only happens to carry a status is not passed on as ours', async () => {
     // A failed upstream call (`fetch`, axios) has `status` and no `expose`.
     const upstream = Object.assign(new Error('upstream said no'), { status: 503 })

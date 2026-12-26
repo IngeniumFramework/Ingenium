@@ -58,7 +58,8 @@ table names a version that is not installed or a test that no longer exists.
 4. If the handler **threw**, lets the middleware finish before the error is
    passed on: a transformer gets its `res.end()` (without a body), a middleware
    that hooks the header commit gets its commit. `express-session` saves the
-   session and sets its cookie; `response-time` adds its header.
+   session and sets its cookie; `response-time` adds its header. Meanwhile
+   `res.statusCode` is the status the error is answered with by default.
 
 ## Limits
 

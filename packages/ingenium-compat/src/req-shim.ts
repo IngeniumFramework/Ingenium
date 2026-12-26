@@ -11,6 +11,20 @@ import { IngeniumBadRequestError, type IngeniumContext } from 'ingenium'
 const IS_DEV = process.env.NODE_ENV !== 'production'
 
 /**
+ * Where a shim keeps the state object of its request.
+ *
+ * The object is held directly, not read from `ctx`: a pooled context gets a new
+ * one for its next request, so whatever a middleware writes after its own
+ * request is over lands in an object that nobody else has.
+ *
+ * A symbol on the shim rather than an entry in `REQ_INTERNAL`, because the
+ * accessors below must also work on an object that only stands in for the shim:
+ * `Object.create(req)` and `new Proxy(req, {})` both resolve a property, and
+ * neither is a key of that map. Symbols stay out of `Object.keys(req)`.
+ */
+const STATE = Symbol('ingenium-compat.state')
+
+/**
  * A real `stream.Readable` that presents an Express/`IncomingMessage`-style
  * request surface over a `IngeniumContext`.
  *
@@ -66,6 +80,8 @@ export class IngeniumReqShim extends Readable {
   httpVersionMinor = 1
   complete = false
   socket: ShimSocket
+  /** See `STATE`. */
+  [STATE]: Record<string, unknown>
   // Trust-proxy-aware fields, lifted from ctx so `express-rate-limit` and
   // friends can read `req.ip` directly (no custom keyGenerator needed).
   ip: string
@@ -112,7 +128,8 @@ export class IngeniumReqShim extends Readable {
       linked.add(k)
     }
 
-    REQ_INTERNAL.set(this, { ctx, epoch: ctx._epoch, state, release: null, wired: false, src: null, baseline, linked })
+    this[STATE] = state
+    REQ_INTERNAL.set(this, { ctx, epoch: ctx._epoch, release: null, wired: false, src: null, baseline, linked })
   }
 
   /** Node's older name for `socket`. `http-proxy` and `cookies` still read it. */
@@ -214,13 +231,6 @@ interface ReqInternal {
   /** Detach from the body source. Null when not attached. */
   release: (() => void) | null
   baseline: Set<string>
-  /**
-   * The state object of this request. Held directly, not read from `ctx`: a
-   * pooled context gets a new one for its next request, so whatever a
-   * middleware writes after its own request is over lands in an object that
-   * nobody else has.
-   */
-  state: Record<string, unknown>
   /** Keys that are accessors over `state`, to notice when a middleware deletes one. */
   linked: Set<string>
 }
@@ -247,11 +257,11 @@ function linkFor(key: string): PropertyDescriptor {
     configurable: true,
     enumerable: true,
     get(this: IngeniumReqShim): unknown {
-      return REQ_INTERNAL.get(this)?.state[key]
+      return this[STATE]?.[key]
     },
     set(this: IngeniumReqShim, value: unknown): void {
-      const internal = REQ_INTERNAL.get(this)
-      if (internal) internal.state[key] = value
+      const state = this[STATE]
+      if (state) state[key] = value
     },
   }
   LINK_GETTERS.add(link.get!)
@@ -347,9 +357,10 @@ export function syncReqStateBack(req: IngeniumReqShim, ctx: IngeniumContext): vo
   // outlived the request timeout) must not hand `req.user` to the next request.
   if (ctx._epoch !== internal.epoch) return
   // Native code replaced `ctx.state` as a whole: follow it.
-  if (ctx.state !== internal.state) internal.state = ctx.state
+  if (ctx.state !== req[STATE]) req[STATE] = ctx.state
   if (IS_DEV && warnedRewrites.size < REWRITABLE.length) warnAboutLostRewrites(req, ctx)
-  const { state, linked, baseline } = internal
+  const { linked, baseline } = internal
+  const state = req[STATE]
   for (const k of Object.keys(req)) {
     // `k in prototype`: a patched stream method, not state. `__onFinished`:
     // bookkeeping of the on-finished package, meaningful for this `req` only.

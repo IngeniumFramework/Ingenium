@@ -23,8 +23,9 @@ const CODES: Readonly<Record<number, string>> = {
  * which is the library's own statement that the message is safe for clients.
  *
  * A 5xx other than 500 keeps its status too (`connect-timeout` answers 503, a
- * proxy 504), but never its message: `http-errors` marks those `expose: false`,
- * and the client gets the standard reason phrase instead. The `expose` field
+ * proxy 504). Its message goes with it only when the error says `expose: true`,
+ * which someone has to set by hand: `http-errors` marks a 5xx `expose: false`,
+ * and the client then gets the standard reason phrase instead. The `expose` field
  * has to be there at all, so that an upstream API error that merely carries a
  * `status` (a failed `fetch`) is not passed on to the client as if it were ours.
  *
@@ -49,4 +50,19 @@ export function toIngeniumError(err: unknown): unknown {
     }
   }
   return out
+}
+
+/**
+ * The status the default error boundary answers `err` with.
+ *
+ * WHY here: a middleware that is given its turn on a failed request (see
+ * `endWithHeadersOnly`) reads `res.statusCode`, and the boundary has not run
+ * yet. Without this it saw the 200 of the response that was never sent. An
+ * `app.onError` that picks another status is not known at that point.
+ */
+export function statusOfError(err: unknown): number {
+  const translated = toIngeniumError(err)
+  if (!(translated instanceof IngeniumError)) return 500
+  const status = translated.statusCode
+  return Number.isInteger(status) && status >= 200 && status <= 599 ? status : 500
 }
