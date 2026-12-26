@@ -67,7 +67,7 @@ every file it would change, and touches nothing.
 Running it a second time changes nothing. It prints the same report without the parts
 that are done, so it doubles as the to-do list of the migration.
 
-**It needs TypeScript, 4.5 or later.** The sources are parsed, JavaScript included, with
+**It needs TypeScript, 4.5 up to 6.x (TypeScript 7 ships no parser API; the command says so and asks for an older one).** The sources are parsed, JavaScript included, with
 the `typescript` package, which the CLI does not ship (it has no dependencies). The command
 looks for it in the project, the way Node resolves `require('typescript')` from `dir`,
 and then next to the CLI itself. If neither has it, install it in the project

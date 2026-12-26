@@ -52,7 +52,7 @@ Route params written at trie-match time. Values are URL-decoded, so an unconstra
 
 ### `valid: ValidatedInput`
 
-What the route's `params`, `query` and `body` schemas produced: `ctx.valid.params`, `ctx.valid.query`, `ctx.valid.body`. Typed from the schemas in handlers registered with them. An empty frozen object on routes without schemas. See [route-schemas.md](./route-schemas.md).
+What the route's `params`, `query` and `body` schemas produced: `ctx.valid.params`, `ctx.valid.query`, `ctx.valid.body`. Typed from the schemas in handlers registered with them. A slot without a schema is `undefined`; on a route without schemas all three are, and the object is frozen. See [route-schemas.md](./route-schemas.md).
 
 ### `headers: IncomingHttpHeaders`
 
@@ -158,7 +158,7 @@ Read back a previously-set response header. Lookup is case-insensitive.
 
 ### `written: boolean` (getter)
 
-`true` once a response writer (`json`, `text`, `html`, `send`, `redirect`, `stream`) has been called for this request. Use it in middleware that should act only if nothing has answered yet.
+`true` once a response writer (`json`, `text`, `html`, `send`, `redirect`, `stream`) has been called for this request, by the handler or by the framework when it sends a returned value. It stays `false` when a handler returns nothing (the 204 has no writer call) and when no route matched. Use it in middleware that should act only if nothing has answered yet.
 
 ## Response writers
 

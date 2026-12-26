@@ -380,6 +380,23 @@ describe('OpenAPI from the same schemas', () => {
     })
   })
 
+  it('marks a validator it cannot convert, whatever kind it is, and never serializes it', () => {
+    class Custom {
+      secretRule = 'internal'
+      parse(input: unknown): { ok: true } {
+        void input
+        return { ok: true }
+      }
+    }
+    const app = ingenium()
+    app.post('/x', { body: new Custom(), response: new Custom() }, () => ({ ok: true as const }))
+    const op = generateOpenApi(app, { info: { title: 't', version: '1' } }).paths['/x']!.post!
+    const marker = { 'x-schema-source': 'unknown-untranslated' }
+    expect(op.requestBody?.content['application/json']?.schema).toEqual(marker)
+    expect(op.responses?.['200']?.content?.['application/json']?.schema).toEqual(marker)
+    expect(JSON.stringify(op)).not.toContain('internal')
+  })
+
   it('lets an explicit requestBody and parameter refine what the schema produced', () => {
     const app = ingenium()
     app.post(
@@ -418,6 +435,23 @@ describe('handler types', () => {
     app.get('/off', { response: User, filterResponse: false }, () => ({ anything: true }))
     app.get('/literal', { response: { type: 'object' } }, () => 'text')
     expect(flattenRouter(app.routerJournal).routes).toHaveLength(10)
+  })
+
+  it('types and runs the options inside a scope', async () => {
+    const app = ingenium()
+    app.scope('/orgs/:org', (s) => {
+      s.post('/users', { body: NewUser, response: { 201: User }, tags: ['users'] }, (ctx) => {
+        expectTypeOf(ctx.valid.body).toEqualTypeOf<{ name: string; age?: number | undefined }>()
+        return ctx.json({ id: 1, name: ctx.valid.body.name, extra: true } as { id: number; name: string }, 201)
+      })
+      // @ts-expect-error a missing field, as on the app
+      s.get('/first', { response: User }, () => ({ id: 1 }))
+    })
+    const ok = await app.inject({ method: 'POST', url: '/orgs/7/users', body: { name: 'ada' } })
+    expect(ok.status).toBe(201)
+    expect(ok.json()).toEqual({ id: 1, name: 'ada' })
+    expect((await app.inject({ method: 'POST', url: '/orgs/7/users', body: {} })).status).toBe(422)
+    expect(app.routeDescriptors.get('POST /orgs/:org/users')?.tags).toEqual(['users'])
   })
 
   it('keeps the plain forms typed as before', () => {

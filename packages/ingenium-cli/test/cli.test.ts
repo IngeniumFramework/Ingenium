@@ -346,6 +346,33 @@ describe('ingenium migrate', () => {
     expect(readFileSync(join(dir, 'app.js'), 'utf8')).toBe(APP)
   })
 
+  it('says that TypeScript 7 cannot be used, instead of "not found"', () => {
+    // The native compiler's package: a version, and no parser to call.
+    const fake = (root: string): string => {
+      const dir = join(root, 'node_modules', 'typescript')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        join(dir, 'package.json'),
+        JSON.stringify({ name: 'typescript', version: '7.1.2', exports: { '.': './index.js', './package.json': './package.json' } }),
+      )
+      writeFileSync(join(dir, 'index.js'), "exports.version = '7.1.2'\n")
+      return dir
+    }
+    // Found in the project itself.
+    const dir = project()
+    fake(dir)
+    const inProject = runCli(['migrate'], dir)
+    expect(inProject.status).toBe(1)
+    expect(inProject.stderr).toContain('TypeScript 7.1.2 was found')
+    expect(inProject.stderr).toContain('npm install typescript@5')
+    expect(inProject.stderr).not.toContain('was not found')
+    // Named on the command line.
+    const elsewhere = fake(mkdtempSync(join(workDir, 'ts7-')))
+    const explicit = runCli(['migrate', `--typescript=${elsewhere}`], project())
+    expect(explicit.status).toBe(1)
+    expect(explicit.stderr).toContain('TypeScript 7.1.2 was found')
+  })
+
   it('exits 1 for a --typescript path that holds no compiler', () => {
     const out = runCli(['migrate', `--typescript=${join(workDir, 'nowhere')}`], project())
     expect(out.status).toBe(1)

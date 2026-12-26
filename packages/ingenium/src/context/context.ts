@@ -575,9 +575,10 @@ export class IngeniumContext<Params = Record<string, string>> {
   }
 
   /**
-   * Whether a response writer has been called for this request. For
-   * middleware that must act only if nothing has answered yet, such as a
-   * "not found" page mounted after the routes. A getter on the prototype, so
+   * Whether a response writer has been called for this request, by the
+   * handler or by reflection of its return value. For middleware that must
+   * act only if nothing has answered yet, such as a "not found" page mounted
+   * after the routes. Stays false for a handler that returns nothing. A getter on the prototype, so
    * it adds no field to the pooled instance.
    */
   get written(): boolean {

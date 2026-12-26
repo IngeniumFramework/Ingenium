@@ -15,6 +15,7 @@ Not every part is equally settled:
 | Express compatibility shim | alpha, tested against [this list of middleware](https://github.com/IngeniumFramework/Ingenium/blob/main/docs/express-middleware-support.md) |
 | Route schemas, route contracts and the typed client | experimental, new in 0.0.8 |
 | Request IDs, access log, `ingenium-otel` | experimental, new in 0.0.8 |
+| `ingenium migrate` | experimental, new in 0.0.8 |
 | Background jobs, cron and the Redis queue store | experimental |
 | HTTP/2 transports, WebSockets | experimental |
 | Bun adapter | experimental |

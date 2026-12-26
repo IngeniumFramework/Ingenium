@@ -6,7 +6,7 @@
 
 - **Node.js >= 20**
 - **Bun >= 1.1** as well, to run a project created with `--bun`
-- The **`typescript`** package, 4.5 or later, in the project you run `ingenium migrate`
+- The **`typescript`** package, 4.5 up to 6.x (TypeScript 7 ships no parser API), in the project you run `ingenium migrate`
   on (it is used as the parser, for JavaScript too)
 
 ## Install

@@ -157,22 +157,18 @@ app.get('/admin', {
 }, listAdmins)
 ```
 
-**Schema-conversion caveat.** Inline `response` and `requestBody` accept only raw OpenAPI Schema objects today. Passing a Standard Schema validator or a Zod schema throws `TypeError` at registration time. [`app.describe()`](#openapi) can take some of them.
+**Validators in the options.** `params`, `query`, `body` and `response` take validators, which are run per request and converted for the document; see [route-schemas.md](./route-schemas.md). `requestBody` takes a validator or a raw OpenAPI Schema and is documentation only. Until 0.0.8 a validator in `response` or `requestBody` threw at registration.
 
 ```ts
-// ❌ Throws at registration.
-// app.post('/users', { requestBody: zodSchema }, handler)
+app.post('/users', { body: NewUser, response: { 201: User } }, handler)
 
-// ✅ Works.
+// Documentation only, with a raw schema:
 app.post('/users', {
   requestBody: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
-}, async (ctx) => {
-  const body = await ctx.body.json(zodSchema)    // validators still run at request time
-  return body
-})
+}, handler)
 ```
 
-Validators still run via `ctx.body.json(schema)` — the inline option is purely for OpenAPI spec output.
+`ctx.body.json(schema)` inside the handler keeps working and is independent of the options.
 
 #### `app.onError(handler)`
 

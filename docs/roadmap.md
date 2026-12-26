@@ -14,6 +14,7 @@
 
 - Route schemas, route contracts and the typed client (new in 0.0.8).
 - Request IDs, the access log and `ingenium-otel` (new in 0.0.8).
+- `ingenium migrate` (new in 0.0.8).
 - Background jobs, cron and the Redis queue store.
 - The HTTP/2 transports and WebSockets.
 - The Bun adapter.

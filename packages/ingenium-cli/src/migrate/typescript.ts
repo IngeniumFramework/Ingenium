@@ -12,7 +12,28 @@ export type TypeScript = typeof import('typescript')
 const MIN_MAJOR = 4
 const MIN_MINOR = 5
 
-class TooOld extends Error {}
+/** A compiler was found and cannot be used. Reported as it is, not as "not found". */
+class Unusable extends Error {}
+
+/**
+ * TypeScript 7 is a native compiler. Its npm package exports a version and no
+ * parser, so there is nothing for this command to call. Without this check it
+ * read as "typescript was not found", next to the advice to install it, which
+ * installs 7 again.
+ */
+const FIRST_WITHOUT_API = 7
+
+function versionOf(require: NodeRequire, request: string): string | undefined {
+  try {
+    const manifest = require(isAbsolute(request) ? join(request, 'package.json') : `${request}/package.json`) as {
+      name?: unknown
+      version?: unknown
+    }
+    return manifest.name === 'typescript' && typeof manifest.version === 'string' ? manifest.version : undefined
+  } catch {
+    return undefined
+  }
+}
 
 export interface LoadedTypeScript {
   ts: TypeScript
@@ -49,6 +70,13 @@ export function loadTypeScript(target: string, explicit: string | undefined, cwd
   for (const attempt of attempts) {
     try {
       const require = createRequire(attempt.from)
+      const found = versionOf(require, attempt.request)
+      if (found !== undefined && Number(found.split('.')[0]) >= FIRST_WITHOUT_API) {
+        throw new Unusable(
+          `TypeScript ${found} was found, and it has no parser this command can call: TypeScript 7 and later ship a native compiler without the JavaScript API. ` +
+            'Install TypeScript 5 or 6 in any folder (npm install typescript@5) and pass it with --typescript=/path/to/that/node_modules/typescript',
+        )
+      }
       const resolved = require.resolve(attempt.request)
       const loaded = require(resolved) as TypeScript | { default?: TypeScript }
       const ts = ('createSourceFile' in loaded ? loaded : loaded.default) as TypeScript | undefined
@@ -59,14 +87,14 @@ export function loadTypeScript(target: string, explicit: string | undefined, cwd
       const [major = 0, minor = 0] = String(ts.version).split('.').map(Number)
       if (major < MIN_MAJOR || (major === MIN_MAJOR && minor < MIN_MINOR)) {
         // An old parser would report current syntax as errors and the files as skipped.
-        throw new TooOld(
+        throw new Unusable(
           `TypeScript ${ts.version} at ${resolved} is too old to parse with: ${MIN_MAJOR}.${MIN_MINOR} or later is needed. ` +
             'Pass a newer one with --typescript=/path/to/node_modules/typescript',
         )
       }
       return { ts, from: resolved }
     } catch (err) {
-      if (err instanceof TooOld) throw new Error(err.message)
+      if (err instanceof Unusable) throw new Error(err.message)
       lastError = err instanceof Error ? err.message.split('\n')[0]! : String(err)
     }
   }
@@ -75,7 +103,7 @@ export function loadTypeScript(target: string, explicit: string | undefined, cwd
     explicit !== undefined
       ? `cannot load TypeScript from ${explicit}: ${lastError}`
       : 'the "typescript" package is needed to parse the project (JavaScript included) and was not found.\n' +
-          '  Install it in the project:   npm install --save-dev typescript\n' +
+          '  Install it in the project:   npm install --save-dev typescript@5   (5 or 6; TypeScript 7 has no parser API)\n' +
           '  or point at an existing one: ingenium migrate --typescript=/path/to/node_modules/typescript',
   )
 }

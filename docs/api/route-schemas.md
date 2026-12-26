@@ -44,7 +44,7 @@ A declarator registered under `params`, `query`, `body` or `filterResponse` with
 
 - The schemas run in the order `params`, `query`, `body`, after all middleware of the route and before the handler. A guard that answers 401 does so before the body is parsed.
 - The first failure answers 422 with `IngeniumValidationError` and its `fields` map. The handler does not run.
-- `ctx.valid` holds the outputs. On a route without schemas it is an empty frozen object.
+- `ctx.valid` holds the outputs. A slot without a schema is `undefined`. On a route without schemas it is one shared frozen object whose three slots are `undefined`.
 - `ctx.params`, `ctx.query` and `ctx.body` are unchanged. `ctx.params.org` is still the string from the path.
 
 ## Response
@@ -75,13 +75,13 @@ app.get('/users/:id', { response: User }, (ctx) => ({ id: 1 }))
 - `ctx.valid.params`, `ctx.valid.query` and `ctx.valid.body` have the validators' output types.
 - The handler's return type is the **input** type of the response validator, or `void` for handlers that call `ctx.json()`.
 - A missing or mistyped field is a compile error. An extra field is not: TypeScript accepts a wider object in a return position. The validator removes it at run time.
-- Inside `app.scope()` and plugins the options work the same at run time. The handler there is typed as before, with `ctx.valid` slots of type `unknown`.
+- Inside `app.scope()` and plugins the options work and type the same way. `ctx.params` there also accepts names that the scope prefix may add.
 
 Exported types: `RouteSchema`, `RouteSchemaOptions`, `SchemaHandler`, `SchemaHandlerReturn`, `ResponseBodyOf`, `ValidOf`, `ValidatedInput`, `AnyValidator`, `InferInput`, `InferOutput`.
 
 ## OpenAPI
 
-`generateOpenApi()` converts the validators when it builds the document, in the order described in [app.md](./app.md#openapi). A validator that cannot be converted leaves an `x-schema-source` marker and adds no parameters.
+`generateOpenApi()` converts the validators when it builds the document, in the order described in [app.md](./app.md#openapi). A validator that cannot be converted leaves an `x-schema-source` marker in place of the schema and adds no parameters. It is never serialized itself.
 
 An explicit `requestBody` replaces what `body` would produce. An entry in `parameters` with the same `in` and `name` refines the one generated from `query` or `params`.
 
