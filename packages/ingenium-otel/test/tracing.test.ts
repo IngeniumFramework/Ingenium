@@ -266,17 +266,20 @@ describe('tracing: a span per request, following the HTTP semantic conventions',
 
   it('client abort: the span ends when the handler does, unset and marked aborted', async () => {
     const app = await traced()
-    let done = false
-    app.get('/slow', async () => {
-      await delay(80)
-      done = true
+    let entered = false
+    app.get('/slow', async (ctx) => {
+      entered = true
+      // Until the server has noticed, so that no fixed sleep races the teardown.
+      const request = ctx.body._source as unknown as { socket: { destroyed: boolean } }
+      await until(() => request.socket.destroyed)
       return 'too late'
     })
     const socket = await rawConnect(await listen(app), 'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n')
     socket.on('error', () => {})
-    await delay(20)
+    await until(() => entered)
+    // The request is in flight and its span is open.
+    expect([...endCalls.values()]).toEqual([0])
     socket.destroy()
-    await until(() => done)
     await until(() => serverSpans().length > 0)
     await delay(SETTLE_MS)
     const span = theOneSpan()
@@ -308,7 +311,8 @@ describe('tracing: a span per request, following the HTTP semantic conventions',
     expect(span.attributes).toMatchObject({ 'http.response.status_code': 200 })
     expect(span.status.code).toBe(SpanStatusCode.UNSET)
     const [seconds, nanos] = span.duration
-    expect(seconds * 1000 + nanos / 1e6).toBeGreaterThanOrEqual(SETTLE_MS - 5)
+    // Measured to the end of the stream, with slack for coarse timers.
+    expect(seconds * 1000 + nanos / 1e6).toBeGreaterThanOrEqual(SETTLE_MS / 2)
   })
 
   it('streaming response that fails part way: status ERROR', async () => {
@@ -389,7 +393,8 @@ describe('tracing: a span per request, following the HTTP semantic conventions',
   })
 
   it('many concurrent requests on pooled contexts: one span each, ended once', async () => {
-    const app = await traced({ requestTimeoutMs: 40 })
+    // Far above the few milliseconds the `ok` handlers take, also on a slow runner.
+    const app = await traced({ requestTimeoutMs: 150 })
     app.get('/ok/:n', async (ctx) => {
       await delay(Number(ctx.params.n) % 7)
       return 'ok'

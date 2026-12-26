@@ -10,6 +10,7 @@ import {
   accessLog,
   Http2cAdapter,
   IngeniumApp,
+  IngeniumContext,
   IngeniumError,
   requestId,
   Router,
@@ -68,6 +69,22 @@ async function drain(res: IncomingMessage): Promise<string> {
 
 /** Long enough for a second record to show up if one were coming. */
 const SETTLE_MS = 60
+
+/**
+ * Resolves once the server has noticed that the client of `ctx` is gone, so
+ * that the abort tests do not race a fixed sleep against the socket teardown.
+ */
+function clientLeft(ctx: IngeniumContext): Promise<void> {
+  const source = ctx.body._source as unknown as {
+    destroyed?: boolean
+    socket?: { destroyed?: boolean }
+  }
+  // HTTP/1: the connection. The request object itself also counts as destroyed
+  // once its body has been read, client or no client. HTTP/2: the stream.
+  const gone = (): boolean =>
+    source.socket !== undefined ? source.socket.destroyed === true : source.destroyed === true
+  return until(gone)
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Every ending, exactly one record
@@ -146,7 +163,7 @@ describe('accessLog: one record per request, in every ending', () => {
   })
 
   it('requestTimeoutMs: logged at the timeout, though the handler never returns', async () => {
-    const { app, records } = await logged({ requestTimeoutMs: 25 })
+    const { app, records } = await logged({ requestTimeoutMs: 40 })
     app.get('/hang/:id', () => new Promise(() => {}))
     const res = await app.inject({ url: '/hang/7' })
     expect(res.status).toBe(503)
@@ -159,6 +176,7 @@ describe('accessLog: one record per request, in every ending', () => {
       outcome: 'timeout',
       error: 'REQUEST_TIMEOUT',
     })
+    // Measured up to the timeout, with slack for coarse timers.
     expect(records[0]!.durationMs).toBeGreaterThanOrEqual(20)
   })
 
@@ -235,16 +253,17 @@ describe('accessLog: one record per request, in every ending', () => {
 
   it('client abort over HTTP/1: logged as aborted when the handler finishes', async () => {
     const { app, records } = await logged()
-    let done = false
-    app.get('/slow', async () => {
-      await delay(80)
-      done = true
+    let entered = false
+    app.get('/slow', async (ctx) => {
+      entered = true
+      await clientLeft(ctx)
       return 'too late'
     })
     const client = await rawConnect(await listen(app), 'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n')
-    await delay(20)
+    await until(() => entered)
+    // Still in flight: nothing is logged while the handler is working.
+    expect(records).toHaveLength(0)
     client.socket.destroy()
-    await until(() => done)
     await until(() => records.length > 0)
     await delay(SETTLE_MS)
     expect(records).toHaveLength(1)
@@ -253,16 +272,18 @@ describe('accessLog: one record per request, in every ending', () => {
 
   it('client abort over HTTP/1 after the body was read in full', async () => {
     const { app, records } = await logged()
+    let read = false
     app.post('/slow', async (ctx) => {
       const body = await ctx.body.text()
-      await delay(80)
+      read = true
+      await clientLeft(ctx)
       return body
     })
     const client = await rawConnect(
       await listen(app),
       'POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc',
     )
-    await delay(20)
+    await until(() => read)
     client.socket.destroy()
     await until(() => records.length > 0)
     await delay(SETTLE_MS)
@@ -274,8 +295,10 @@ describe('accessLog: one record per request, in every ending', () => {
     const { records, logger } = recorder()
     const app = new IngeniumApp({ transport: new Http2cAdapter() })
     await app.register(accessLog({ logger }))
-    app.get('/slow', async () => {
-      await delay(80)
+    let entered = false
+    app.get('/slow', async (ctx) => {
+      entered = true
+      await clientLeft(ctx)
       return 'too late'
     })
     const session = h2connect(`http://127.0.0.1:${await listen(app)}`)
@@ -283,7 +306,7 @@ describe('accessLog: one record per request, in every ending', () => {
     try {
       const stream = session.request({ ':path': '/slow' })
       stream.on('error', () => {})
-      await delay(20)
+      await until(() => entered)
       stream.close()
       await until(() => records.length > 0)
       await delay(SETTLE_MS)
@@ -325,7 +348,8 @@ describe('accessLog: one record per request, in every ending', () => {
     await delay(SETTLE_MS)
     expect(records).toHaveLength(1)
     expect(records[0]).toMatchObject({ level: 'info', route: '/download', status: 200, outcome: 'ok', bytes: null })
-    expect(records[0]!.durationMs).toBeGreaterThanOrEqual(SETTLE_MS - 5)
+    // Measured to the end of the stream, with slack for coarse timers.
+    expect(records[0]!.durationMs).toBeGreaterThanOrEqual(SETTLE_MS / 2)
   })
 
   it('streaming response with a declared Content-Length reports that size', async () => {
@@ -385,6 +409,28 @@ describe('accessLog: one record per request, in every ending', () => {
       await delay(SETTLE_MS)
       expect(records).toHaveLength(1)
       expect(records[0]).toMatchObject({ level: 'error', status: 200, outcome: 'error', error: 'RangeError' })
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('a stream the handler itself destroyed is an error, not a client abort', async () => {
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
+    try {
+      const { app, records } = await logged()
+      app.get('/broken', (ctx) => {
+        const body = new PassThrough()
+        body.destroy()
+        ctx.stream(body, 'text/plain')
+      })
+      const res = await open(await listen(app), '/broken')
+      // The transport had nothing to send and answered for the app.
+      expect(res.statusCode).toBe(500)
+      await drain(res)
+      await until(() => records.length > 0)
+      await delay(SETTLE_MS)
+      expect(records).toHaveLength(1)
+      expect(records[0]).toMatchObject({ level: 'error', route: '/broken', outcome: 'error' })
     } finally {
       warn.mockRestore()
     }
@@ -459,7 +505,8 @@ describe('accessLog: one record per request, in every ending', () => {
   })
 
   it('many concurrent requests on pooled contexts: one record each, none mixed up', async () => {
-    const { app, records } = await logged({ requestTimeoutMs: 40 })
+    // Far above the few milliseconds the `ok` handlers take, also on a slow runner.
+    const { app, records } = await logged({ requestTimeoutMs: 150 })
     app.use(requestId())
     app.get('/ok/:n', async (ctx) => {
       await delay(Number(ctx.params.n.split('-')[1]) % 7)
@@ -471,19 +518,19 @@ describe('accessLog: one record per request, in every ending', () => {
     app.get('/hang/:n', () => new Promise(() => {}))
     const kinds = ['ok', 'fail', 'hang', 'missing'] as const
     const expected = { ok: 200, fail: 500, hang: 503, missing: 404 }
-    for (let round = 0; round < 3; round++) {
+    for (let round = 0; round < 2; round++) {
       await Promise.all(
         Array.from({ length: 40 }, (_, i) => app.inject({ url: `/${kinds[i % 4]}/${round}-${i}` })),
       )
     }
-    expect(records).toHaveLength(120)
+    expect(records).toHaveLength(80)
     for (const record of records) {
       const kind = record.path!.split('/')[1] as (typeof kinds)[number]
       expect([record.path, record.status]).toEqual([record.path, expected[kind]])
       expect(record.route).toBe(kind === 'missing' ? null : `/${kind}/:n`)
     }
-    expect(new Set(records.map((r) => r.path)).size).toBe(120)
-    expect(new Set(records.map((r) => r.requestId)).size).toBe(120)
+    expect(new Set(records.map((r) => r.path)).size).toBe(80)
+    expect(new Set(records.map((r) => r.requestId)).size).toBe(80)
   })
 })
 

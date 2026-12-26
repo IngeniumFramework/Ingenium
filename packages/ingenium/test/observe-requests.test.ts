@@ -300,6 +300,28 @@ describe('an app with an observer', () => {
     expect(seen).toEqual(['start', 'end 200', 'start', 'end 500', 'start', 'end 200'])
   })
 
+  it('the seam alone, without the hook observeRequests adds, leaves the fast path too', async () => {
+    // `observeRequests` also registers an onError hook, which by itself would
+    // take the app off the fast path. The wrapper must not depend on that.
+    const order: string[] = []
+    const app = new IngeniumApp()
+    ;(app as unknown as { _wrapDispatch(w: (ctx: IngeniumContext, next: () => Promise<void>) => Promise<void>): void })._wrapDispatch(
+      async (ctx, next) => {
+        order.push('before')
+        await next()
+        order.push(`after ${ctx._statusCode} ${String(ctx._route)}`)
+      },
+    )
+    app.get('/a/:id', () => {
+      order.push('handler')
+      throw new Error('boom')
+    })
+    const res = await app.inject({ url: '/a/1' })
+    expect(res.status).toBe(500)
+    expect(order).toEqual(['before', 'handler', 'after 500 /a/:id'])
+    expect(internals(app)).toMatchObject({ _useFastPath: false, _hasWrappers: true })
+  })
+
   it('validates its arguments', () => {
     const app = new IngeniumApp()
     expect(() => observeRequests(app, {} as never)).toThrow(TypeError)

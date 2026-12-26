@@ -235,9 +235,12 @@ export function observeRequests<S>(target: PluginTarget, observer: RequestObserv
     // transport, which is not the client hanging up.
     if (body.kind === 'stream' && !crashed && !timedOut && !bodyless) {
       const declared = parseContentLength(ctx._headers['content-length'])
+      // Closed before any transport has seen it: the app did that, not a
+      // client, and the transport will answer 500 for it.
+      const deadOnArrival = body.data.destroyed
       watchStream(body.data, (failure) => {
         if (failure === null) end(status >= 500 ? 'error' : 'ok', declared ?? null, request.error)
-        else if (failure === PREMATURE_CLOSE) end('aborted', null, request.error)
+        else if (failure === PREMATURE_CLOSE) end(deadOnArrival ? 'error' : 'aborted', null, request.error)
         else end('error', null, request.thrown ? request.error : failure)
       })
       return
