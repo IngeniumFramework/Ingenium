@@ -107,4 +107,18 @@ describe('ExtractParams follows the runtime parser', () => {
     expectTypeOf<ExtractParams<string>>().toEqualTypeOf<Record<string, string>>()
     expectTypeOf<ExtractParams<'/:a(\\(x)'>>().toEqualTypeOf<Record<string, string>>()
   })
+  it('keeps the names when a literal segment follows the last param', () => {
+    // The literal tail used to turn every property into `never`, and the verbs
+    // then typed the path as one without params: `string | undefined`.
+    expectTypeOf<ExtractParams<'/orgs/:org/users'>>().toEqualTypeOf<{ org: string }>()
+    expectTypeOf<keyof ExtractParams<'/a/:x/b/:y/c'>>().toEqualTypeOf<'x' | 'y'>()
+    const app = ingenium()
+    app.get('/orgs/:org/users', (ctx) => {
+      expectTypeOf(ctx.params.org).toEqualTypeOf<string>()
+      return ctx.params.org
+    })
+    app.get('/static/only', (ctx) => {
+      expectTypeOf(ctx.params).toEqualTypeOf<Record<string, string>>()
+    })
+  })
 })
